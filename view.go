@@ -40,10 +40,12 @@ type app struct {
 	dailyHover     *ui.Signal[string]
 	trendMode       *ui.Signal[int] // 0=柱状, 1=曲线
 	compactChartTab *ui.Signal[int] // 0=热力, 1=趋势 (紧凑模式切换)
-	layoutMode      *ui.Signal[int] // 0=紧凑, 1=舒适
-	themeMode      *ui.Signal[int] // 0=auto, 1=dark, 2=light
-	trayMode       *ui.Signal[int] // 0=today, 1=all, 2=icon-only
-	showDock       *ui.Signal[bool]
+	layoutMode       *ui.Signal[int] // 0=紧凑, 1=舒适
+	themeMode        *ui.Signal[int] // 0=auto, 1=dark, 2=light
+	accentIdx        *ui.Signal[int] // index into accentPresets
+	accentPickerOpen *ui.Signal[bool]
+	trayMode         *ui.Signal[int] // 0=today, 1=all, 2=icon-only
+	showDock         *ui.Signal[bool]
 
 	searchOpen      *ui.Signal[bool]
 	searchQuery     *ui.Signal[string]
@@ -59,6 +61,7 @@ type app struct {
 	quit      func()
 	setDock   func(bool)
 	setLayout func(int)
+	savePrefs func()
 	copyText  func(string)
 	openDir   func(string)
 }
@@ -79,10 +82,12 @@ func newApp(initial *stats.Snapshot) *app {
 		dailyHover:     ui.NewSignal(""),
 		trendMode:       ui.NewSignal(0), // 柱状
 		compactChartTab: ui.NewSignal(0), // 紧凑卡片默认热力
-		layoutMode:      ui.NewSignal(0), // 默认紧凑 (380x560)
-		themeMode:      ui.NewSignal(0), // 默认跟随系统深浅色
-		trayMode:       ui.NewSignal(0), // 菜单栏默认今日
-		showDock:       ui.NewSignal(false),
+		layoutMode:       ui.NewSignal(0), // 默认紧凑 (380x560)
+		themeMode:        ui.NewSignal(0), // 默认跟随系统深浅色
+		accentIdx:        ui.NewSignal(0), // 默认暖橙主题色
+		accentPickerOpen: ui.NewSignal(false),
+		trayMode:         ui.NewSignal(0), // 菜单栏默认今日
+		showDock:         ui.NewSignal(false),
 
 		searchOpen:      ui.NewSignal(false),
 		searchQuery:     ui.NewSignal(""),
@@ -200,7 +205,7 @@ func (a *app) comfyView() {
 
 func (a *app) renderView(standalone bool) {
 	c := ui.Current()
-	c.SetThemes(tokLightTheme(), tokDarkTheme())
+	c.SetThemes(tokLightTheme(a.accentIdx.Peek()), tokDarkTheme(a.accentIdx.Peek()))
 	a.attachContext(c)
 
 	var searchInputEl ui.Element
@@ -218,11 +223,14 @@ func (a *app) renderView(standalone bool) {
 	}
 
 	ui.Effect(func() {
-		switch a.themeMode.Get() {
+		ai := a.accentIdx.Get()
+		tm := a.themeMode.Get()
+		c.SetThemes(tokLightTheme(ai), tokDarkTheme(ai))
+		switch tm {
 		case 1:
-			c.SetTheme(tokDarkTheme())
+			c.SetTheme(tokDarkTheme(ai))
 		case 2:
-			c.SetTheme(tokLightTheme())
+			c.SetTheme(tokLightTheme(ai))
 		default:
 			c.SetTheme(nil)
 		}
@@ -249,6 +257,10 @@ func (a *app) renderView(standalone bool) {
 
 	ui.Shortcut(ui.Cmd, ui.KeyK, a.toggleSearch)
 	ui.Shortcut(0, ui.KeyEscape, func() {
+		if a.accentPickerOpen.Peek() {
+			a.accentPickerOpen.Set(false)
+			return
+		}
 		if a.previewOpen.Peek() {
 			a.previewOpen.Set(false)
 			return
@@ -315,10 +327,11 @@ func (a *app) renderView(standalone bool) {
 				s.Cursor(s.CursorPointer),
 				s.Dynamic(func() s.Attr {
 					if a.searchOpen.Get() {
+						acc := getAccentPreset(a.accentIdx.Get()).Accent
 						return s.Of(
-							s.Background(colorAgy.Alpha(0.16)),
-							s.BorderColor(colorAgy.Alpha(0.45)),
-							s.TextColor(colorAgy),
+							s.Background(acc.Alpha(0.16)),
+							s.BorderColor(acc.Alpha(0.45)),
+							s.TextColor(acc),
 						)
 					}
 					return s.Of(
@@ -409,8 +422,13 @@ func (a *app) renderView(standalone bool) {
 						s.Width(8),
 						s.Height(8),
 						s.Radius(2.5),
-						s.Background(colorAgy),
-						s.Shadow(s.BoxShadow{Blur: 6, Spread: 1, Color: colorAgy.Alpha(0.42)}),
+						s.Dynamic(func() s.Attr {
+							acc := getAccentPreset(a.accentIdx.Get()).Accent
+							return s.Of(
+								s.Background(acc),
+								s.Shadow(s.BoxShadow{Blur: 6, Spread: 1, Color: acc.Alpha(0.42)}),
+							)
+						}),
 					)
 					ui.Text("TokBar").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.LetterSpacing(-0.1))
 				})
@@ -421,6 +439,7 @@ func (a *app) renderView(standalone bool) {
 				ui.Show(func() bool { return !isComfy() }, renderSearchPill)
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(1.5)).Children(func() {
+					accentColorFn := func() s.Color { return getAccentPreset(a.accentIdx.Get()).Accent }
 					ghostIconButton("切换布局", func() string {
 						if isComfy() {
 							return "切回菜单栏紧凑卡片"
@@ -431,7 +450,7 @@ func (a *app) renderView(standalone bool) {
 							return svgLayoutCompact
 						}
 						return svgLayoutComfy
-					}, nil, isComfy, func() {
+					}, nil, isComfy, accentColorFn, func() {
 						next := 1
 						if standalone || a.layoutMode.Peek() == 1 {
 							next = 0
@@ -441,7 +460,47 @@ func (a *app) renderView(standalone bool) {
 							a.setLayout(next)
 						}
 					})
-					ghostIconButton("刷新数据", "刷新 (⌘R)", svgRefresh, a.scanningSig.Get, nil, a.refresh)
+					ghostIconButton("刷新数据", "刷新 (⌘R)", svgRefresh, a.scanningSig.Get, nil, accentColorFn, a.refresh)
+					ui.Button("").
+						Label("切换主题色").
+						Tooltip(func() string {
+							return "主题色：" + getAccentPreset(a.accentIdx.Get()).Name
+						}).
+						Style(
+							s.Width(26),
+							s.Height(26),
+							s.Padding(0),
+							s.Radius(7),
+							s.BorderWidth(0),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Cursor(s.CursorPointer),
+							s.Dynamic(func() s.Attr {
+								acc := getAccentPreset(a.accentIdx.Get()).Accent
+								if a.accentPickerOpen.Get() {
+									return s.Background(acc.Alpha(0.18))
+								}
+								return s.Of(s.Background(s.Transparent), s.Hover(s.Background(colGhostHover)))
+							}),
+						).
+						OnClick(func() {
+							a.accentPickerOpen.Set(!a.accentPickerOpen.Peek())
+						}).
+						Children(func() {
+							ui.Box().Style(
+								s.Width(11),
+								s.Height(11),
+								s.Radius(6),
+								s.Dynamic(func() s.Attr {
+									acc := getAccentPreset(a.accentIdx.Get()).Accent
+									return s.Of(
+										s.Background(acc),
+										s.BorderWidth(1.5),
+										s.BorderColor(s.RGBA(255, 255, 255, 0.72)),
+									)
+								}),
+							)
+						})
 					ghostIconButton("切换主题", func() string {
 						switch a.themeMode.Get() {
 						case 1:
@@ -460,15 +519,18 @@ func (a *app) renderView(standalone bool) {
 						default:
 							return svgAuto
 						}
-					}, nil, nil, func() {
+					}, nil, nil, accentColorFn, func() {
 						a.themeMode.Update(func(v int) int { return (v + 1) % 3 })
+						if a.savePrefs != nil {
+							a.savePrefs()
+						}
 					})
 					ghostIconButton("切换 Dock 图标", func() string {
 						if a.showDock.Get() {
 							return "隐藏 Dock 图标"
 						}
 						return "在 Dock 显示图标"
-					}, svgDock, nil, a.showDock.Get, func() {
+					}, svgDock, nil, a.showDock.Get, accentColorFn, func() {
 						next := !a.showDock.Peek()
 						a.showDock.Set(next)
 						if a.setDock != nil {
@@ -484,6 +546,68 @@ func (a *app) renderView(standalone bool) {
 				ui.Show(isComfy, func() {
 					ui.Spacer()
 					renderSearchPill()
+				})
+			})
+
+			// Optional Row 3: Inline Accent Theme Color Picker
+			ui.Show(a.accentPickerOpen.Get, func() {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Gap(8),
+					s.Background(colCardBg),
+					s.BorderWidth(1),
+					s.BorderColor(colCardBorder),
+					s.Radius(10),
+					s.Padding(6, 10),
+				).Children(func() {
+					ui.Text("主题色").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+						for i, preset := range accentPresets {
+							idx := i
+							p := preset
+							ui.Button("").
+								Label("主题色 " + p.Name).
+								Tooltip(p.Name).
+								Style(
+									s.Width(20),
+									s.Height(20),
+									s.Padding(0),
+									s.Radius(10),
+									s.Align(s.Center),
+									s.Justify(s.Center),
+									s.Cursor(s.CursorPointer),
+									s.Dynamic(func() s.Attr {
+										if a.accentIdx.Get() == idx {
+											return s.Of(
+												s.Background(p.Accent.Alpha(0.20)),
+												s.BorderWidth(1.5),
+												s.BorderColor(p.Accent),
+											)
+										}
+										return s.Of(
+											s.Background(s.Transparent),
+											s.BorderWidth(1),
+											s.BorderColor(s.Transparent),
+											s.Hover(s.Background(colGhostHover)),
+										)
+									}),
+								).
+								OnClick(func() {
+									a.accentIdx.Set(idx)
+									if a.savePrefs != nil {
+										a.savePrefs()
+									}
+								}).
+								Children(func() {
+									ui.Box().Style(s.Width(11), s.Height(11), s.Radius(6), s.Background(p.Accent))
+								})
+						}
+					})
+					ui.Spacer()
+					ui.Text(func() string {
+						return getAccentPreset(a.accentIdx.Get()).Name
+					}).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 				})
 			})
 		})
@@ -523,10 +647,7 @@ func (a *app) renderView(standalone bool) {
 								s.Padding(11, 14),
 								s.Gap(7),
 								s.Dynamic(func() s.Attr {
-									if c.Theme().Dark {
-										return ui.GradientFill(heroGradDark)
-									}
-									return ui.GradientFill(heroGradLight)
+									return ui.GradientFill(heroGradient(c.Theme().Dark, a.accentIdx.Get()))
 								}),
 							)
 							heroCard.Children(func() {
@@ -640,7 +761,7 @@ func (a *app) renderView(standalone bool) {
 										pillGroup(a.heatMode, []pillOption{{Label: "日历"}, {Label: "时段"}}, true)
 									})
 
-									heatmapChart(c, a.currentSourceSnapshot, a.currentSummary, a.sourceIdx, a.heatMetric, a.heatMode, chartLayoutMode, a.heatHover)
+									heatmapChart(c, a.currentSourceSnapshot, a.currentSummary, a.sourceIdx, a.heatMetric, a.heatMode, chartLayoutMode, a.accentIdx, a.heatHover)
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 										ui.Text(func() string {
@@ -652,7 +773,7 @@ func (a *app) renderView(standalone bool) {
 											}
 											return "星期 × 时段"
 										}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-										heatmapLegend(c, a.currentSourceKey)
+										heatmapLegend(c, a.currentSourceKey, a.accentIdx)
 									})
 								})
 
@@ -663,7 +784,7 @@ func (a *app) renderView(standalone bool) {
 										pillGroup(a.trendMode, []pillOption{{Label: "柱状"}, {Label: "曲线"}}, true)
 									})
 
-									dailyStackedChart(c, a.currentSummary, a.sourceIdx, a.trendMode, chartLayoutMode, a.dailyHover)
+									dailyStackedChart(c, a.currentSummary, a.sourceIdx, a.trendMode, chartLayoutMode, a.accentIdx, a.dailyHover)
 
 									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 										ui.Text(func() string {
@@ -672,7 +793,7 @@ func (a *app) renderView(standalone bool) {
 											}
 											return fmt.Sprintf("%d 天有记录", len(a.currentSummary().Days))
 										}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-										trendLegend(a.trendMode)
+										trendLegend(a.trendMode, a.accentIdx)
 									})
 								})
 							})
@@ -690,10 +811,7 @@ func (a *app) renderView(standalone bool) {
 								s.Padding(8, 10),
 								s.Gap(4.5),
 								s.Dynamic(func() s.Attr {
-									if c.Theme().Dark {
-										return ui.GradientFill(heroGradDark)
-									}
-									return ui.GradientFill(heroGradLight)
+									return ui.GradientFill(heroGradient(c.Theme().Dark, a.accentIdx.Get()))
 								}),
 							)
 							heroCard.Children(func() {
@@ -760,7 +878,7 @@ func (a *app) renderView(standalone bool) {
 								ui.Show(
 									func() bool { return a.compactChartTab.Get() == 0 },
 									func() {
-										heatmapChart(c, a.currentSourceSnapshot, a.currentSummary, a.sourceIdx, a.heatMetric, a.heatMode, chartLayoutMode, a.heatHover)
+										heatmapChart(c, a.currentSourceSnapshot, a.currentSummary, a.sourceIdx, a.heatMetric, a.heatMode, chartLayoutMode, a.accentIdx, a.heatHover)
 										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 											ui.Text(func() string {
 												if h := a.heatHover.Get(); h != "" {
@@ -771,11 +889,11 @@ func (a *app) renderView(standalone bool) {
 												}
 												return "星期 × 时段"
 											}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-											heatmapLegend(c, a.currentSourceKey)
+											heatmapLegend(c, a.currentSourceKey, a.accentIdx)
 										})
 									},
 									func() {
-										dailyStackedChart(c, a.currentSummary, a.sourceIdx, a.trendMode, chartLayoutMode, a.dailyHover)
+										dailyStackedChart(c, a.currentSummary, a.sourceIdx, a.trendMode, chartLayoutMode, a.accentIdx, a.dailyHover)
 										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 											ui.Text(func() string {
 												if h := a.dailyHover.Get(); h != "" {
@@ -783,7 +901,7 @@ func (a *app) renderView(standalone bool) {
 												}
 												return fmt.Sprintf("%d 天有记录", len(a.currentSummary().Days))
 											}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-											trendLegend(a.trendMode)
+											trendLegend(a.trendMode, a.accentIdx)
 										})
 									},
 								)
@@ -884,7 +1002,7 @@ func sourceHeaderCaption(sk stats.SourceKey) string {
 	}
 }
 
-func heatmapLegend(c *ui.Context, sourceFn func() stats.SourceKey) {
+func heatmapLegend(c *ui.Context, sourceFn func() stats.SourceKey, accentIdx *ui.Signal[int]) {
 	ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 		ui.Text("少").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 		for step := 0; step < 5; step++ {
@@ -896,18 +1014,19 @@ func heatmapLegend(c *ui.Context, sourceFn func() stats.SourceKey) {
 				s.Dynamic(func() s.Attr {
 					sk := sourceFn()
 					dark := c.Theme().Dark
+					ai := accentIdx.Get()
 					var col s.Color
 					switch st {
 					case 0:
-						col = heatmapColor(0, 1, dark, sk)
+						col = heatmapColor(0, 1, dark, sk, ai)
 					case 1:
-						col = heatmapColor(0.05, 1, dark, sk)
+						col = heatmapColor(0.05, 1, dark, sk, ai)
 					case 2:
-						col = heatmapColor(0.20, 1, dark, sk)
+						col = heatmapColor(0.20, 1, dark, sk, ai)
 					case 3:
-						col = heatmapColor(0.50, 1, dark, sk)
+						col = heatmapColor(0.50, 1, dark, sk, ai)
 					default:
-						col = heatmapColor(0.90, 1, dark, sk)
+						col = heatmapColor(0.90, 1, dark, sk, ai)
 					}
 					return s.Background(col)
 				}),
@@ -917,7 +1036,7 @@ func heatmapLegend(c *ui.Context, sourceFn func() stats.SourceKey) {
 	})
 }
 
-func trendLegend(trendMode *ui.Signal[int]) {
+func trendLegend(trendMode *ui.Signal[int], accentIdx *ui.Signal[int]) {
 	ui.Show(
 		func() bool { return trendMode.Get() == 0 },
 		func() {
@@ -929,7 +1048,17 @@ func trendLegend(trendMode *ui.Signal[int]) {
 		},
 		func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-				legendDot("总", colorAgy)
+				ui.Row().Style(s.Align(s.Center), s.Gap(3)).Children(func() {
+					ui.Box().Style(
+						s.Width(6),
+						s.Height(6),
+						s.Radius(2),
+						s.Dynamic(func() s.Attr {
+							return s.Background(getAccentPreset(accentIdx.Get()).Accent)
+						}),
+					)
+					ui.Text("总").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+				})
 				legendDot("缓", colorCacheRead)
 			})
 		},
@@ -1143,6 +1272,7 @@ func ghostIconButton[T ui.StringValue, S ui.SVGValue](
 	icon S,
 	disabledFn func() bool,
 	activeFn func() bool,
+	accentFn func() s.Color,
 	onClick func(),
 ) {
 	btn := ui.Button("").
@@ -1159,7 +1289,11 @@ func ghostIconButton[T ui.StringValue, S ui.SVGValue](
 			s.Cursor(s.CursorPointer),
 			s.Dynamic(func() s.Attr {
 				if activeFn != nil && activeFn() {
-					return s.Of(s.Background(colorAgy.Alpha(0.18)), s.TextColor(colorAgy))
+					acc := colorAgy
+					if accentFn != nil {
+						acc = accentFn()
+					}
+					return s.Of(s.Background(acc.Alpha(0.18)), s.TextColor(acc))
 				}
 				return s.Of(
 					s.Background(s.Transparent),

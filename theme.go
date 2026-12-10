@@ -41,26 +41,107 @@ var (
 	colGhostHover = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.11))
 	colHairline   = s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(255, 255, 255, 0.10))
 	colBarTrack   = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.08))
+)
 
-	heroGradDark = ui.LinearGradient{
-		Angle: 155,
-		Oklab: true,
-		Stops: []ui.GradientStop{
-			{Color: s.RGBA(224, 99, 36, 0.16), At: 0},
-			{Color: s.RGBA(255, 255, 255, 0.065), At: 0.45},
-			{Color: s.RGBA(255, 255, 255, 0.045), At: 1},
-		},
+type accentThemePreset struct {
+	Key       string
+	Name      string
+	Accent    s.Color
+	Hover     s.Color
+	Pressed   s.Color
+	DarkRamp  [4]s.Color
+	LightRamp [4]s.Color
+}
+
+var accentPresets = []accentThemePreset{
+	{
+		Key:       "orange",
+		Name:      "暖橙",
+		Accent:    s.Hex("#e06324"),
+		Hover:     s.Hex("#ee7030"),
+		Pressed:   s.Hex("#c45118"),
+		DarkRamp:  [4]s.Color{s.Hex("#6e2c0f"), s.Hex("#a84114"), s.Hex("#e06324"), s.Hex("#ff8b47")},
+		LightRamp: [4]s.Color{s.Hex("#fbd3bd"), s.Hex("#f49d70"), s.Hex("#e06324"), s.Hex("#b5400c")},
+	},
+	{
+		Key:       "blue",
+		Name:      "蔚蓝",
+		Accent:    s.Hex("#2563eb"),
+		Hover:     s.Hex("#3b82f6"),
+		Pressed:   s.Hex("#1d4ed8"),
+		DarkRamp:  [4]s.Color{s.Hex("#1e3a8a"), s.Hex("#1d4ed8"), s.Hex("#3b82f6"), s.Hex("#60a5fa")},
+		LightRamp: [4]s.Color{s.Hex("#dbeafe"), s.Hex("#93c5fd"), s.Hex("#2563eb"), s.Hex("#1d4ed8")},
+	},
+	{
+		Key:       "emerald",
+		Name:      "翠绿",
+		Accent:    s.Hex("#10b981"),
+		Hover:     s.Hex("#34d399"),
+		Pressed:   s.Hex("#059669"),
+		DarkRamp:  [4]s.Color{s.Hex("#065f46"), s.Hex("#059669"), s.Hex("#10b981"), s.Hex("#34d399")},
+		LightRamp: [4]s.Color{s.Hex("#bbf7d0"), s.Hex("#6ee7b7"), s.Hex("#10b981"), s.Hex("#047857")},
+	},
+	{
+		Key:       "violet",
+		Name:      "紫罗兰",
+		Accent:    s.Hex("#8b5cf6"),
+		Hover:     s.Hex("#a78bfa"),
+		Pressed:   s.Hex("#7c3aed"),
+		DarkRamp:  [4]s.Color{s.Hex("#4c1d95"), s.Hex("#6d28d9"), s.Hex("#8b5cf6"), s.Hex("#a78bfa")},
+		LightRamp: [4]s.Color{s.Hex("#ddd6fe"), s.Hex("#c4b5fd"), s.Hex("#8b5cf6"), s.Hex("#6d28d9")},
+	},
+	{
+		Key:       "rose",
+		Name:      "玫红",
+		Accent:    s.Hex("#ec4899"),
+		Hover:     s.Hex("#f472b6"),
+		Pressed:   s.Hex("#db2777"),
+		DarkRamp:  [4]s.Color{s.Hex("#831843"), s.Hex("#be185d"), s.Hex("#ec4899"), s.Hex("#f472b6")},
+		LightRamp: [4]s.Color{s.Hex("#fbcfe8"), s.Hex("#f9a8d4"), s.Hex("#ec4899"), s.Hex("#be185d")},
+	},
+	{
+		Key:       "slate",
+		Name:      "石墨",
+		Accent:    s.Hex("#64748b"),
+		Hover:     s.Hex("#94a3b8"),
+		Pressed:   s.Hex("#475569"),
+		DarkRamp:  [4]s.Color{s.Hex("#334155"), s.Hex("#475569"), s.Hex("#64748b"), s.Hex("#94a3b8")},
+		LightRamp: [4]s.Color{s.Hex("#e2e8f0"), s.Hex("#cbd5e1"), s.Hex("#64748b"), s.Hex("#334155")},
+	},
+}
+
+func getAccentPreset(idx int) accentThemePreset {
+	if idx < 0 || idx >= len(accentPresets) {
+		return accentPresets[0]
 	}
-	heroGradLight = ui.LinearGradient{
+	return accentPresets[idx]
+}
+
+func heroGradient(dark bool, accentIdx int) ui.LinearGradient {
+	p := getAccentPreset(accentIdx)
+	if dark {
+		return ui.LinearGradient{
+			Angle: 155,
+			Oklab: true,
+			Stops: []ui.GradientStop{
+				{Color: p.Accent.Alpha(0.17), At: 0},
+				{Color: s.RGBA(255, 255, 255, 0.065), At: 0.45},
+				{Color: s.RGBA(255, 255, 255, 0.045), At: 1},
+			},
+		}
+	}
+	return ui.LinearGradient{
 		Angle: 155,
 		Oklab: true,
 		Stops: []ui.GradientStop{
-			{Color: s.RGBA(224, 99, 36, 0.12), At: 0},
+			{Color: p.Accent.Alpha(0.12), At: 0},
 			{Color: s.RGBA(255, 255, 255, 0.68), At: 0.48},
 			{Color: s.RGBA(255, 255, 255, 0.60), At: 1},
 		},
 	}
+}
 
+var (
 	sourceDarkRamps = map[stats.SourceKey][4]s.Color{
 		stats.SourceAll:      {s.Hex("#6e2c0f"), s.Hex("#a84114"), s.Hex("#e06324"), s.Hex("#ff8b47")},
 		stats.SourceAgy:      {s.Hex("#6e2c0f"), s.Hex("#a84114"), s.Hex("#e06324"), s.Hex("#ff8b47")},
@@ -171,7 +252,7 @@ func sourceLabel(sk stats.SourceKey) string {
 	}
 }
 
-func heatmapColor(val, maxVal float64, dark bool, sk stats.SourceKey) s.Color {
+func heatmapColor(val, maxVal float64, dark bool, sk stats.SourceKey, accentIdx int) s.Color {
 	if val <= 0 || maxVal <= 0 {
 		if dark {
 			return s.RGBA(255, 255, 255, 0.055)
@@ -190,19 +271,27 @@ func heatmapColor(val, maxVal float64, dark bool, sk stats.SourceKey) s.Color {
 	default:
 		idx = 0
 	}
+	if sk == stats.SourceAll {
+		p := getAccentPreset(accentIdx)
+		if dark {
+			return p.DarkRamp[idx]
+		}
+		return p.LightRamp[idx]
+	}
 	if dark {
 		if ramp, ok := sourceDarkRamps[sk]; ok {
 			return ramp[idx]
 		}
-		return sourceDarkRamps[stats.SourceAll][idx]
+		return getAccentPreset(accentIdx).DarkRamp[idx]
 	}
 	if ramp, ok := sourceLightRamps[sk]; ok {
 		return ramp[idx]
 	}
-	return sourceLightRamps[stats.SourceAll][idx]
+	return getAccentPreset(accentIdx).LightRamp[idx]
 }
 
-func tokDarkTheme() *ui.Theme {
+func tokDarkTheme(accentIdx int) *ui.Theme {
+	p := getAccentPreset(accentIdx)
 	t := *ui.DarkTheme()
 	t.Dark = true
 	t.Background = s.Hex("#121216")
@@ -213,17 +302,18 @@ func tokDarkTheme() *ui.Theme {
 	t.BorderStrong = s.RGBA(255, 255, 255, 0.24)
 	t.Text = s.RGBA(255, 255, 255, 0.94)
 	t.TextMuted = s.RGBA(255, 255, 255, 0.56)
-	t.Accent = s.Hex("#e06324")
-	t.AccentHover = s.Hex("#ee7030")
-	t.AccentPressed = s.Hex("#c45118")
+	t.Accent = p.Accent
+	t.AccentHover = p.Hover
+	t.AccentPressed = p.Pressed
 	t.AccentText = s.Hex("#ffffff")
-	t.Focus = s.RGBA(224, 99, 36, 0.65)
+	t.Focus = p.Accent.Alpha(0.65)
 	t.Radius = 8
 	t.Spacing = 4
 	return &t
 }
 
-func tokLightTheme() *ui.Theme {
+func tokLightTheme(accentIdx int) *ui.Theme {
+	p := getAccentPreset(accentIdx)
 	t := *ui.LightTheme()
 	t.Dark = false
 	t.Background = s.Hex("#f6f6f4")
@@ -234,11 +324,11 @@ func tokLightTheme() *ui.Theme {
 	t.BorderStrong = s.RGBA(0, 0, 0, 0.18)
 	t.Text = s.Hex("#141418")
 	t.TextMuted = s.RGBA(20, 20, 24, 0.58)
-	t.Accent = s.Hex("#e06324")
-	t.AccentHover = s.Hex("#ee7030")
-	t.AccentPressed = s.Hex("#c45118")
+	t.Accent = p.Accent
+	t.AccentHover = p.Hover
+	t.AccentPressed = p.Pressed
 	t.AccentText = s.Hex("#ffffff")
-	t.Focus = s.RGBA(224, 99, 36, 0.60)
+	t.Focus = p.Accent.Alpha(0.60)
 	t.Radius = 8
 	t.Spacing = 4
 	return &t

@@ -225,6 +225,20 @@ func TestNativeView(t *testing.T) {
 		t.Fatalf("expected layout switch back to 0 (紧凑), calls=%v", layoutCalls)
 	}
 
+	// Open accent theme picker and select 蔚蓝
+	if err := tt.Click("切换主题色"); err != nil {
+		t.Fatalf("open accent picker: %v", err)
+	}
+	if err := tt.Click("主题色 蔚蓝"); err != nil {
+		t.Fatalf("select blue accent: %v", err)
+	}
+	if a.accentIdx.Peek() != 1 {
+		t.Fatalf("expected accentIdx=1 (蔚蓝), got %d", a.accentIdx.Peek())
+	}
+	if err := tt.Click("切换主题色"); err != nil {
+		t.Fatalf("close accent picker: %v", err)
+	}
+
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("signals read outside bindings at %v", u)
 	}
@@ -504,6 +518,14 @@ func TestRenderVisualPreviews(t *testing.T) {
 		}
 	}
 	snap := stats.BuildSnapshotFromEventsWithMeta(events, 120, 0, now, 28*time.Millisecond, meta)
+	statsSnap := snap
+	if os.Getenv("AGYCOUNT_PREVIEW_REAL") == "1" {
+		realSnap, err := stats.Scan(stats.DefaultSources())
+		if err != nil {
+			t.Fatalf("real local scan failed: %v", err)
+		}
+		statsSnap = realSnap
+	}
 
 	savePNG := func(tt *ui.Tester, name string) {
 		tt.SetScale(4)
@@ -519,14 +541,14 @@ func TestRenderVisualPreviews(t *testing.T) {
 		}
 	}
 
-	// 1. Compact Heatmap mode (380x560, Light theme)
-	a1 := newApp(snap)
+	// 1. Compact Heatmap mode (404x570, Light theme)
+	a1 := newApp(statsSnap)
 	a1.themeMode.Set(2) // Light
 	tt1 := ui.NewTester(a1.view, compactWidth, compactHeight)
 	savePNG(tt1, "preview_compact_heat.png")
 
-	// 2. Compact Curve Trend mode (380x560, Dark theme)
-	a1b := newApp(snap)
+	// 2. Compact Curve Trend mode (404x570, Dark theme)
+	a1b := newApp(statsSnap)
 	a1b.themeMode.Set(1) // Dark
 	a1b.compactChartTab.Set(1)
 	a1b.trendMode.Set(1)
@@ -534,14 +556,14 @@ func TestRenderVisualPreviews(t *testing.T) {
 	savePNG(tt1b, "preview_compact_trend.png")
 
 	// 3. Comfortable Standalone Window + Curve mode (780x700, with macOS traffic-light clearance)
-	a2 := newApp(snap)
+	a2 := newApp(statsSnap)
 	a2.themeMode.Set(2)
 	a2.trendMode.Set(1)
 	tt2 := ui.NewTester(a2.comfyView, comfyWidth, comfyHeight)
 	tt2.SetTitleBar(ui.TitleBar{Height: 38, Left: 76, Bottom: 28})
 	savePNG(tt2, "preview_comfy_curve.png")
 
-	// 4. Compact Cmd+K Search mode (380x560)
+	// 4. Compact Cmd+K Search mode (404x570, sanitized demo sessions to avoid leaking private paths)
 	a3 := newApp(snap)
 	a3.themeMode.Set(1) // Dark
 	a3.searchOpen.Set(true)

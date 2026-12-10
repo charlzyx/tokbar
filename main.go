@@ -585,6 +585,15 @@ func main() {
 	}
 
 	a := newApp(nil)
+	prefs := loadUserPrefs()
+	a.themeMode.Set(prefs.ThemeMode)
+	a.accentIdx.Set(prefs.AccentIdx)
+	a.savePrefs = func() {
+		saveUserPrefs(userPrefs{
+			ThemeMode: a.themeMode.Peek(),
+			AccentIdx: a.accentIdx.Peek(),
+		})
+	}
 	if idx, err := stats.OpenDefaultSearchIndex(); err == nil {
 		a.searchIdx = idx
 	} else {

@@ -122,6 +122,7 @@ func heatmapChart(
 	metricSig *ui.Signal[int],
 	modeSig *ui.Signal[int],
 	layoutMode *ui.Signal[int],
+	accentIdx *ui.Signal[int],
 	hoverSig *ui.Signal[string],
 ) {
 	hoveredIdx := -1
@@ -282,7 +283,7 @@ func heatmapChart(
 							W: cell,
 							H: cell,
 						}
-						fill := heatmapColor(val, maxVal, th.Dark, sk)
+						fill := heatmapColor(val, maxVal, th.Dark, sk, accentIdx.Peek())
 						p.Fill(cellRect, fill, cornerR)
 
 						info := fmt.Sprintf("%s · 无记录", dayStr)
@@ -371,7 +372,7 @@ func heatmapChart(
 							W: cellW,
 							H: cellH,
 						}
-						fill := heatmapColor(v, maxVal, th.Dark, sk)
+						fill := heatmapColor(v, maxVal, th.Dark, sk, accentIdx.Peek())
 						p.Fill(cellRect, fill, 2.5)
 
 						info := fmt.Sprintf(
@@ -412,6 +413,7 @@ func heatmapChart(
 		metricSig.Get()
 		modeSig.Get()
 		layoutMode.Get()
+		accentIdx.Get()
 		hoveredIdx = -1
 		canvas.Repaint()
 	})
@@ -423,6 +425,7 @@ func dailyStackedChart(
 	sourceIdx *ui.Signal[int],
 	modeSig *ui.Signal[int],
 	layoutMode *ui.Signal[int],
+	accentIdx *ui.Signal[int],
 	hoverSig *ui.Signal[string],
 ) {
 	hoveredCol := -1
@@ -604,7 +607,7 @@ func dailyStackedChart(
 
 				accent := sourceColor(sk)
 				if sk == stats.SourceAll {
-					accent = colorAgy
+					accent = getAccentPreset(accentIdx.Peek()).Accent
 				}
 
 				if len(pts) == 1 {
@@ -765,6 +768,7 @@ func dailyStackedChart(
 		sourceIdx.Get()
 		modeSig.Get()
 		layoutMode.Get()
+		accentIdx.Get()
 		hoveredCol = -1
 		canvas.Repaint()
 	})

@@ -390,7 +390,7 @@ func (a *app) searchPanelView(c *ui.Context, cardStyle, mutedText, numAttr s.Att
 								switch h.MatchField {
 								case "user":
 									badgeLabel = "你"
-									badgeColor = colorAgy
+									badgeColor = s.Palette.Accent
 								case "agent":
 									badgeLabel = "AI"
 									badgeColor = colorCacheRead
@@ -422,11 +422,12 @@ func (a *app) searchPanelView(c *ui.Context, cardStyle, mutedText, numAttr s.Att
 								s.Justify(s.Center),
 								s.Gap(3.5),
 								s.Dynamic(func() s.Attr {
+									acc := getAccentPreset(a.accentIdx.Get()).Accent
 									if r.Selected() {
 										return s.Of(
-											s.Background(colorAgy.Alpha(0.16)),
+											s.Background(acc.Alpha(0.16)),
 											s.BorderWidth(1),
-											s.BorderColor(colorAgy.Alpha(0.35)),
+											s.BorderColor(acc.Alpha(0.35)),
 										)
 									}
 									return s.Of(
@@ -520,7 +521,7 @@ func (a *app) searchPanelView(c *ui.Context, cardStyle, mutedText, numAttr s.Att
 										roleColor := colorCacheRead
 										if t.Role == "user" {
 											roleLabel = "你"
-											roleColor = colorAgy
+											roleColor = s.Palette.Accent
 										} else if t.Role == "title" {
 											roleLabel = "标题"
 											roleColor = s.Palette.TextMuted
@@ -567,13 +568,18 @@ func (a *app) searchPanelView(c *ui.Context, cardStyle, mutedText, numAttr s.Att
 					// Primary CTA: Copy Resume Command
 					ui.Button("").Label("复制命令").Style(
 						s.Grow(1),
-						s.Background(colorAgy),
 						s.TextColor(s.Hex("#ffffff")),
 						s.BorderWidth(0),
 						s.Radius(8),
 						s.Padding(5.5, 8),
 						s.Cursor(s.CursorPointer),
-						s.Hover(s.Background(s.Hex("#ea7438"))),
+						s.Dynamic(func() s.Attr {
+							p := getAccentPreset(a.accentIdx.Get())
+							return s.Of(
+								s.Background(p.Accent),
+								s.Hover(s.Background(p.Hover)),
+							)
+						}),
 					).OnClick(func() {
 						a.copySelectedResumeCmd(c, sessionsFromHits(searchResMemo.Peek().Hits))
 					}).Children(func() {
@@ -625,7 +631,8 @@ func (a *app) searchPanelView(c *ui.Context, cardStyle, mutedText, numAttr s.Att
 						s.Cursor(s.CursorPointer),
 						s.Dynamic(func() s.Attr {
 							if a.previewOpen.Get() {
-								return s.Of(s.Background(colorAgy.Alpha(0.18)), s.TextColor(colorAgy))
+								acc := getAccentPreset(a.accentIdx.Get()).Accent
+								return s.Of(s.Background(acc.Alpha(0.18)), s.TextColor(acc))
 							}
 							return s.Of(s.Background(colPillTrack), s.Hover(s.Background(colGhostHover)))
 						}),
