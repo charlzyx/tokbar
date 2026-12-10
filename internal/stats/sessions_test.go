@@ -65,9 +65,9 @@ func TestSessionResumeCommandsAndSearch(t *testing.T) {
 			LastTS:      1700000005,
 		},
 		{
-			ConvKey:     "dots:42",
-			Source:      SourceDots,
-			SessionID:   "42",
+			ConvKey:     "gemini:gem-1",
+			Source:      SourceGemini,
+			SessionID:   "gem-1",
 			TotalTokens: 3000,
 			LastTS:      1700000001,
 		},
@@ -91,8 +91,8 @@ func TestSessionResumeCommandsAndSearch(t *testing.T) {
 	if got := sessions[5].ResumeCommand(); got != "opencode --session oc-1" {
 		t.Fatalf("opencode resume = %q", got)
 	}
-	if got := sessions[6].ResumeCommand(); got != "dots conversation #42" {
-		t.Fatalf("dots resume = %q", got)
+	if got := sessions[6].ResumeCommand(); got != "gemini --resume gem-1" {
+		t.Fatalf("gemini resume = %q", got)
 	}
 
 	// Default recent sort puts codex (300), omp (200), agy (100) first.
@@ -157,26 +157,21 @@ func TestScanMetadataAndPreviewLoading(t *testing.T) {
 	}
 	_ = db.Close()
 
-	// 3. Setup Dots SQLite.
-	dotsDB := filepath.Join(tmp, "dots.sqlite")
-	db2, err := sql.Open("sqlite", dotsDB)
-	if err != nil {
+	// 3. Setup Gemini CLI session JSON.
+	gemDir := filepath.Join(tmp, "gemini", "proj", "chats")
+	if err := os.MkdirAll(gemDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err = db2.Exec(`
-		CREATE TABLE entries (id INTEGER PRIMARY KEY, conversation_id INTEGER, record TEXT);
-		INSERT INTO entries VALUES (1, 7, '{"kind":"dots.user","model":[{"role":"user","content":"Hello Dots"}]}');
-		INSERT INTO entries VALUES (2, 7, '{"kind":"pi.assistant","model":[{"role":"assistant","model":"gemini-3","timestamp":1700000500,"content":[{"type":"text","text":"Hi there!"}],"usage":{"input":50,"output":25}}]}');
-	`)
-	if err != nil {
+	gemFile := filepath.Join(gemDir, "session-7.json")
+	gemJSON := `{"sessionId":"gem-7","startTime":"2026-12-10T01:00:00Z","lastUpdated":"2026-12-10T01:01:00Z","messages":[{"id":"u1","type":"user","content":"Hello Gemini CLI"},{"id":"g1","type":"gemini","model":"gemini-2.5-pro","timestamp":"2026-12-10T01:01:00Z","content":"Hi there!","tokens":{"input":50,"output":25,"cached":0,"thoughts":0,"tool":0,"total":75}}]}`
+	if err := os.WriteFile(gemFile, []byte(gemJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_ = db2.Close()
 
 	snap, err := ScanWithOptions(ScanOptions{
 		OMPDirs:    []string{ompDir},
 		OpenCodeDB: ocDB,
-		DotsDB:     dotsDB,
+		GeminiDirs: []string{filepath.Join(tmp, "gemini")},
 		Now:        time.Date(2026, 12, 10, 10, 0, 0, 0, time.Local),
 	})
 	if err != nil {
@@ -210,12 +205,12 @@ func TestScanMetadataAndPreviewLoading(t *testing.T) {
 		t.Fatalf("unexpected OpenCode preview turns=%+v err=%v", ocTurns, err)
 	}
 
-	dotsS := byKey["dots:7"]
-	if dotsS.Preview != "Hello Dots" || dotsS.TotalTokens != 75 {
-		t.Fatalf("unexpected Dots metadata: %+v", dotsS)
+	gemS := byKey["gemini:gem-7"]
+	if gemS.Preview != "Hello Gemini CLI" || gemS.TotalTokens != 75 {
+		t.Fatalf("unexpected Gemini metadata: %+v", gemS)
 	}
-	dotsTurns, err := LoadSessionPreview(dotsS, 6)
-	if err != nil || len(dotsTurns) != 2 {
-		t.Fatalf("unexpected Dots preview turns=%+v err=%v", dotsTurns, err)
+	gemTurns, err := LoadSessionPreview(gemS, 6)
+	if err != nil || len(gemTurns) != 2 {
+		t.Fatalf("unexpected Gemini preview turns=%+v err=%v", gemTurns, err)
 	}
 }

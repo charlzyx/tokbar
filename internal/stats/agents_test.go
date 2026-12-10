@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func TestClaudeOpenCodeDotsAndSeparatedOMP(t *testing.T) {
+func TestClaudeOpenCodeAndSeparatedOMP(t *testing.T) {
 	memCacheMu.Lock()
 	memCache = emptyDiskCache()
 	memLoaded = false
@@ -50,26 +50,7 @@ func TestClaudeOpenCodeDotsAndSeparatedOMP(t *testing.T) {
 	}
 	_ = ocDB.Close()
 
-	// 3. Dots SQLite DB (pi.assistant + dots.interjection.result, ignore compaction)
-	dotsPath := filepath.Join(t.TempDir(), "dots.sqlite")
-	dotsDB, err := sql.Open("sqlite", dotsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = dotsDB.Exec(`CREATE TABLE entries (id INTEGER PRIMARY KEY, conversation_id INTEGER, head INTEGER, commit_seq INTEGER, record TEXT);`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = dotsDB.Exec(`INSERT INTO entries VALUES
-		(1, 10, NULL, 1, '{"kind":"pi.assistant","model":[{"role":"assistant","model":"group/flash","timestamp":`+strconvInt64(tsMs)+`,"durationMs":1200,"usage":{"input":300,"output":100,"cacheRead":600,"cacheWrite":0,"reasoning":20}}]}'),
-		(2, 10, NULL, 2, '{"kind":"dots.interjection.result","data":{"modelUsage":[{"model":"group/fast","timestamp":`+strconvInt64(tsMs)+`,"usage":{"input":100,"output":50,"cacheRead":200,"cacheWrite":0}}]}}'),
-		(3, 10, NULL, 3, '{"kind":"compaction","model":[{"role":"assistant","model":"ignored","timestamp":`+strconvInt64(tsMs)+`,"usage":{"input":99999,"output":99999,"cacheRead":0,"cacheWrite":0}}]}')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = dotsDB.Close()
-
-	// 4. Separate OMP vs Pi directories
+	// 3. Separate OMP vs Pi directories
 	ompDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ompDir, "omp1.jsonl"), []byte(
 		`{"type":"session","id":"omp-1","timestamp":"`+tsISO+`"}`+"\n"+
@@ -91,7 +72,6 @@ func TestClaudeOpenCodeDotsAndSeparatedOMP(t *testing.T) {
 		PiDirs:     []string{piDir},
 		ClaudeDirs: []string{claudeDir},
 		OpenCodeDB: ocPath,
-		DotsDB:     dotsPath,
 		CachePath:  cachePath,
 		Now:        now,
 	})
@@ -105,16 +85,13 @@ func TestClaudeOpenCodeDotsAndSeparatedOMP(t *testing.T) {
 	if got := snap.BySource[SourceOpenCode].Ranges[RangeAll].Total; got != 2000 {
 		t.Fatalf("opencode total = %d, want 2000 (400+60+40+1500)", got)
 	}
-	if got := snap.BySource[SourceDots].Ranges[RangeAll].Total; got != 1350 {
-		t.Fatalf("dots total = %d, want 1350 (1000+350)", got)
-	}
 	if got := snap.BySource[SourceOMP].Ranges[RangeAll].Total; got != 1000 {
 		t.Fatalf("omp total = %d, want 1000", got)
 	}
 	if got := snap.BySource[SourcePi].Ranges[RangeAll].Total; got != 500 {
 		t.Fatalf("pi total = %d, want 500", got)
 	}
-	if got := snap.BySource[SourceAll].Ranges[RangeAll].Total; got != 9200 {
-		t.Fatalf("combined total = %d, want 9200", got)
+	if got := snap.BySource[SourceAll].Ranges[RangeAll].Total; got != 7850 {
+		t.Fatalf("combined total = %d, want 7850", got)
 	}
 }

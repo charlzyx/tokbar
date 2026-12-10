@@ -14,7 +14,15 @@ var (
 	colorPi       = s.Hex("#ec4899")
 	colorClaude   = s.Hex("#f59e0b")
 	colorOpenCode = s.Hex("#06b6d4")
-	colorDots     = s.Hex("#3b82f6")
+	colorCursor   = s.Hex("#6366f1")
+	colorCopilot  = s.Hex("#14b8a6")
+	colorZed      = s.Hex("#0ea5e9")
+	colorGemini   = s.Hex("#3b82f6")
+	colorCline    = s.Hex("#d946ef")
+	colorRoo      = s.Hex("#f43f5e")
+	colorQwen     = s.Hex("#7c3aed")
+	colorDroid    = s.Hex("#eab308")
+	colorAmp      = s.Hex("#fb7185")
 
 	// Chart stack colors
 	colorInput      = s.Hex("#e06324")
@@ -61,7 +69,15 @@ var (
 		stats.SourcePi:       {s.Hex("#831843"), s.Hex("#be185d"), s.Hex("#ec4899"), s.Hex("#f472b6")},
 		stats.SourceClaude:   {s.Hex("#78350f"), s.Hex("#b45309"), s.Hex("#f59e0b"), s.Hex("#fbbf24")},
 		stats.SourceOpenCode: {s.Hex("#164e63"), s.Hex("#0e7490"), s.Hex("#06b6d4"), s.Hex("#22d3ee")},
-		stats.SourceDots:     {s.Hex("#1e3a8a"), s.Hex("#1d4ed8"), s.Hex("#3b82f6"), s.Hex("#60a5fa")},
+		stats.SourceCursor:   {s.Hex("#312e81"), s.Hex("#4338ca"), s.Hex("#6366f1"), s.Hex("#818cf8")},
+		stats.SourceCopilot:  {s.Hex("#134e4a"), s.Hex("#0f766e"), s.Hex("#14b8a6"), s.Hex("#2dd4bf")},
+		stats.SourceZed:      {s.Hex("#0c4a6e"), s.Hex("#0369a1"), s.Hex("#0ea5e9"), s.Hex("#38bdf8")},
+		stats.SourceGemini:   {s.Hex("#1e3a8a"), s.Hex("#1d4ed8"), s.Hex("#3b82f6"), s.Hex("#60a5fa")},
+		stats.SourceCline:    {s.Hex("#701a75"), s.Hex("#a21caf"), s.Hex("#d946ef"), s.Hex("#e879f9")},
+		stats.SourceRoo:      {s.Hex("#881337"), s.Hex("#be123c"), s.Hex("#f43f5e"), s.Hex("#fb7185")},
+		stats.SourceQwen:     {s.Hex("#4c1d95"), s.Hex("#6d28d9"), s.Hex("#7c3aed"), s.Hex("#a78bfa")},
+		stats.SourceDroid:    {s.Hex("#713f12"), s.Hex("#a16207"), s.Hex("#eab308"), s.Hex("#facc15")},
+		stats.SourceAmp:      {s.Hex("#881337"), s.Hex("#e11d48"), s.Hex("#fb7185"), s.Hex("#fda4af")},
 	}
 	sourceLightRamps = map[stats.SourceKey][4]s.Color{
 		stats.SourceAll:      {s.Hex("#fbd3bd"), s.Hex("#f49d70"), s.Hex("#e06324"), s.Hex("#b5400c")},
@@ -71,7 +87,15 @@ var (
 		stats.SourcePi:       {s.Hex("#fbcfe8"), s.Hex("#f9a8d4"), s.Hex("#ec4899"), s.Hex("#be185d")},
 		stats.SourceClaude:   {s.Hex("#fde68a"), s.Hex("#fcd34d"), s.Hex("#f59e0b"), s.Hex("#b45309")},
 		stats.SourceOpenCode: {s.Hex("#cffafe"), s.Hex("#67e8f9"), s.Hex("#06b6d4"), s.Hex("#0e7490")},
-		stats.SourceDots:     {s.Hex("#dbeafe"), s.Hex("#93c5fd"), s.Hex("#3b82f6"), s.Hex("#1d4ed8")},
+		stats.SourceCursor:   {s.Hex("#e0e7ff"), s.Hex("#a5b4fc"), s.Hex("#6366f1"), s.Hex("#4338ca")},
+		stats.SourceCopilot:  {s.Hex("#ccfbf1"), s.Hex("#5eead4"), s.Hex("#14b8a6"), s.Hex("#0f766e")},
+		stats.SourceZed:      {s.Hex("#e0f2fe"), s.Hex("#7dd3fc"), s.Hex("#0ea5e9"), s.Hex("#0369a1")},
+		stats.SourceGemini:   {s.Hex("#dbeafe"), s.Hex("#93c5fd"), s.Hex("#3b82f6"), s.Hex("#1d4ed8")},
+		stats.SourceCline:    {s.Hex("#fae8ff"), s.Hex("#f0abfc"), s.Hex("#d946ef"), s.Hex("#a21caf")},
+		stats.SourceRoo:      {s.Hex("#ffe4e6"), s.Hex("#fda4af"), s.Hex("#f43f5e"), s.Hex("#be123c")},
+		stats.SourceQwen:     {s.Hex("#ede9fe"), s.Hex("#c4b5fd"), s.Hex("#7c3aed"), s.Hex("#5b21b6")},
+		stats.SourceDroid:    {s.Hex("#fef9c3"), s.Hex("#fde047"), s.Hex("#eab308"), s.Hex("#a16207")},
+		stats.SourceAmp:      {s.Hex("#ffe4e6"), s.Hex("#fecdd3"), s.Hex("#fb7185"), s.Hex("#e11d48")},
 	}
 )
 
@@ -87,8 +111,24 @@ func sourceColor(sk stats.SourceKey) s.Color {
 		return colorClaude
 	case stats.SourceOpenCode:
 		return colorOpenCode
-	case stats.SourceDots:
-		return colorDots
+	case stats.SourceCursor:
+		return colorCursor
+	case stats.SourceCopilot:
+		return colorCopilot
+	case stats.SourceZed:
+		return colorZed
+	case stats.SourceGemini:
+		return colorGemini
+	case stats.SourceCline:
+		return colorCline
+	case stats.SourceRoo:
+		return colorRoo
+	case stats.SourceQwen:
+		return colorQwen
+	case stats.SourceDroid:
+		return colorDroid
+	case stats.SourceAmp:
+		return colorAmp
 	default:
 		return colorAgy
 	}
@@ -108,8 +148,24 @@ func sourceLabel(sk stats.SourceKey) string {
 		return "Claude"
 	case stats.SourceOpenCode:
 		return "OpenCode"
-	case stats.SourceDots:
-		return "Dots"
+	case stats.SourceCursor:
+		return "Cursor"
+	case stats.SourceCopilot:
+		return "Copilot"
+	case stats.SourceZed:
+		return "Zed"
+	case stats.SourceGemini:
+		return "Gemini"
+	case stats.SourceCline:
+		return "Cline"
+	case stats.SourceRoo:
+		return "Roo"
+	case stats.SourceQwen:
+		return "Qwen"
+	case stats.SourceDroid:
+		return "Droid"
+	case stats.SourceAmp:
+		return "Amp"
 	default:
 		return "全部"
 	}
@@ -146,7 +202,7 @@ func heatmapColor(val, maxVal float64, dark bool, sk stats.SourceKey) s.Color {
 	return sourceLightRamps[stats.SourceAll][idx]
 }
 
-func dotsDarkTheme() *ui.Theme {
+func tokDarkTheme() *ui.Theme {
 	t := *ui.DarkTheme()
 	t.Dark = true
 	t.Background = s.Hex("#121216")
@@ -167,7 +223,7 @@ func dotsDarkTheme() *ui.Theme {
 	return &t
 }
 
-func dotsLightTheme() *ui.Theme {
+func tokLightTheme() *ui.Theme {
 	t := *ui.LightTheme()
 	t.Dark = false
 	t.Background = s.Hex("#f6f6f4")

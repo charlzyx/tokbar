@@ -36,7 +36,7 @@
 
 ## 主要特性
 
-- **多客户端汇总**：支持 Antigravity、Codex（含 `.zst` 归档解包）、OMP、Pi、Claude Code、OpenCode、Dots，一键切换汇总或单客户端视图。
+- **15 款多客户端汇总**：支持 Antigravity、Codex（含 `.zst` 归档解包）、Claude Code、Cursor、GitHub Copilot、Zed、Gemini CLI、Cline、Roo Code（含 Kilo Code）、OMP、Pi、OpenCode、Qwen Code、Factory Droid、Amp；顶栏自动隐藏本机无数据的客户端，保持清爽不拥挤。
 - **双窗口形态**：
   - 菜单栏紧凑卡片（`404 × 570`）：支持顶栏拖动、点击外部自动收起、状态栏实时显示今日/总计 Token。
   - 独立舒适窗口（`780 × 700`）：原生红绿灯、自由缩放、失焦不关闭、可选显示 Dock 图标。

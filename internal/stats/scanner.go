@@ -36,16 +36,26 @@ const (
 	SourceAll      SourceKey = "all"
 	SourceAgy      SourceKey = "agy"
 	SourceCodex    SourceKey = "codex"
+	SourceClaude   SourceKey = "claude"
+	SourceCursor   SourceKey = "cursor"
+	SourceCopilot  SourceKey = "copilot"
+	SourceZed      SourceKey = "zed"
+	SourceGemini   SourceKey = "gemini"
+	SourceCline    SourceKey = "cline"
+	SourceRoo      SourceKey = "roo"
 	SourceOMP      SourceKey = "omp"
 	SourcePi       SourceKey = "pi"
-	SourceClaude   SourceKey = "claude"
 	SourceOpenCode SourceKey = "opencode"
-	SourceDots     SourceKey = "dots"
+	SourceQwen     SourceKey = "qwen"
+	SourceDroid    SourceKey = "droid"
+	SourceAmp      SourceKey = "amp"
 )
 
 // AllSourceKeys lists sources in display order.
 var AllSourceKeys = []SourceKey{
-	SourceAll, SourceAgy, SourceCodex, SourceOMP, SourcePi, SourceClaude, SourceOpenCode, SourceDots,
+	SourceAll,
+	SourceAgy, SourceCodex, SourceClaude, SourceCursor, SourceCopilot, SourceZed, SourceGemini,
+	SourceCline, SourceRoo, SourceOMP, SourcePi, SourceOpenCode, SourceQwen, SourceDroid, SourceAmp,
 }
 
 // ModelUsage holds aggregated token counts for a model.
@@ -223,24 +233,23 @@ type diskCache struct {
 	PiEntries       map[string]cachedDBEntry
 	ClaudeEntries   map[string]cachedDBEntry
 	OpenCodeEntries map[string]cachedDBEntry
-	DotsEntries     map[string]cachedDBEntry
+	CursorEntries   map[string]cachedDBEntry
+	CopilotEntries  map[string]cachedDBEntry
+	ZedEntries      map[string]cachedDBEntry
+	GeminiEntries   map[string]cachedDBEntry
+	ClineEntries    map[string]cachedDBEntry
+	RooEntries      map[string]cachedDBEntry
+	QwenEntries     map[string]cachedDBEntry
+	DroidEntries    map[string]cachedDBEntry
+	AmpEntries      map[string]cachedDBEntry
 }
 
-const cacheVersion = 5
+const cacheVersion = 7
 
 var (
 	memCacheMu sync.Mutex
-	memCache   = diskCache{
-		Version:         cacheVersion,
-		AgyEntries:      map[string]cachedDBEntry{},
-		CodexEntries:    map[string]cachedDBEntry{},
-		OMPEntries:      map[string]cachedDBEntry{},
-		PiEntries:       map[string]cachedDBEntry{},
-		ClaudeEntries:   map[string]cachedDBEntry{},
-		OpenCodeEntries: map[string]cachedDBEntry{},
-		DotsEntries:     map[string]cachedDBEntry{},
-	}
-	memLoaded bool
+	memCache   = emptyDiskCache()
+	memLoaded  bool
 )
 
 // DefaultSources returns the standard Antigravity conversation DB directories.
@@ -260,34 +269,52 @@ func defaultCacheFilePath() string {
 	if err != nil || dir == "" {
 		dir = os.TempDir()
 	}
-	return filepath.Join(dir, "agycount", "db_cache_v5.gob")
+	return filepath.Join(dir, "agycount", "db_cache_v7.gob")
 }
 
 // ScanOptions configures which local agent data sources are scanned.
 type ScanOptions struct {
-	AgyDirs    []string
-	CodexDir   string
-	OMPDirs    []string
-	PiDirs     []string
-	ClaudeDirs []string
-	OpenCodeDB string
-	DotsDB     string
-	CachePath  string
-	Now        time.Time
+	AgyDirs        []string
+	CodexDir       string
+	OMPDirs        []string
+	PiDirs         []string
+	ClaudeDirs     []string
+	OpenCodeDB     string
+	CursorStateDB  string
+	CursorChatDirs []string
+	CopilotDirs    []string
+	ZedDB          string
+	GeminiDirs     []string
+	ClineDirs      []string
+	RooDirs        []string
+	QwenDirs       []string
+	DroidDirs      []string
+	AmpDirs        []string
+	CachePath      string
+	Now            time.Time
 }
 
-// DefaultScanOptions returns the standard local directories and databases for all 7 agents.
+// DefaultScanOptions returns the standard local directories and databases for all 15 agents.
 func DefaultScanOptions() ScanOptions {
 	return ScanOptions{
-		AgyDirs:    DefaultSources(),
-		CodexDir:   DefaultCodexDir(),
-		OMPDirs:    DefaultOMPDirs(),
-		PiDirs:     DefaultPiDirs(),
-		ClaudeDirs: DefaultClaudeDirs(),
-		OpenCodeDB: DefaultOpenCodeDB(),
-		DotsDB:     DefaultDotsDB(),
-		CachePath:  defaultCacheFilePath(),
-		Now:        time.Now(),
+		AgyDirs:        DefaultSources(),
+		CodexDir:       DefaultCodexDir(),
+		OMPDirs:        DefaultOMPDirs(),
+		PiDirs:         DefaultPiDirs(),
+		ClaudeDirs:     DefaultClaudeDirs(),
+		OpenCodeDB:     DefaultOpenCodeDB(),
+		CursorStateDB:  DefaultCursorStateDB(),
+		CursorChatDirs: DefaultCursorChatDirs(),
+		CopilotDirs:    DefaultCopilotDirs(),
+		ZedDB:          DefaultZedDB(),
+		GeminiDirs:     DefaultGeminiDirs(),
+		ClineDirs:      DefaultClineDirs(),
+		RooDirs:        DefaultRooDirs(),
+		QwenDirs:       DefaultQwenDirs(),
+		DroidDirs:      DefaultDroidDirs(),
+		AmpDirs:        DefaultAmpDirs(),
+		CachePath:      defaultCacheFilePath(),
+		Now:            time.Now(),
 	}
 }
 
@@ -462,11 +489,45 @@ func ScanWithOptions(opts ScanOptions) (*Snapshot, error) {
 	allEvents = append(allEvents, ocEvents...)
 	decodeErrors += ocErrs
 
-	dotsEvents, dotsMeta, dotsErrs, dotsDirty, newDotsMap := scanDots(opts.DotsDB, cache.DotsEntries)
-	allEvents = append(allEvents, dotsEvents...)
-	decodeErrors += dotsErrs
+	cursorEvents, cursorMeta, cursorErrs, cursorDirty, newCursorMap := scanCursor(opts.CursorStateDB, opts.CursorChatDirs, cache.CursorEntries)
+	allEvents = append(allEvents, cursorEvents...)
+	decodeErrors += cursorErrs
 
-	if opts.CachePath != "" && (agyDirty || codexDirty || ompDirty || piDirty || claudeDirty || ocDirty || dotsDirty) {
+	copilotEvents, copilotMeta, copilotErrs, copilotDirty, newCopilotMap := scanCopilot(opts.CopilotDirs, cache.CopilotEntries)
+	allEvents = append(allEvents, copilotEvents...)
+	decodeErrors += copilotErrs
+
+	zedEvents, zedMeta, zedErrs, zedDirty, newZedMap := scanZed(opts.ZedDB, cache.ZedEntries)
+	allEvents = append(allEvents, zedEvents...)
+	decodeErrors += zedErrs
+
+	geminiEvents, geminiMeta, geminiErrs, geminiDirty, newGeminiMap := scanGemini(opts.GeminiDirs, cache.GeminiEntries)
+	allEvents = append(allEvents, geminiEvents...)
+	decodeErrors += geminiErrs
+
+	clineEvents, clineMeta, clineErrs, clineDirty, newClineMap := scanClineFamily(SourceCline, opts.ClineDirs, cache.ClineEntries)
+	allEvents = append(allEvents, clineEvents...)
+	decodeErrors += clineErrs
+
+	rooEvents, rooMeta, rooErrs, rooDirty, newRooMap := scanClineFamily(SourceRoo, opts.RooDirs, cache.RooEntries)
+	allEvents = append(allEvents, rooEvents...)
+	decodeErrors += rooErrs
+
+	qwenEvents, qwenMeta, qwenErrs, qwenDirty, newQwenMap := scanQwen(opts.QwenDirs, cache.QwenEntries)
+	allEvents = append(allEvents, qwenEvents...)
+	decodeErrors += qwenErrs
+
+	droidEvents, droidMeta, droidErrs, droidDirty, newDroidMap := scanDroid(opts.DroidDirs, cache.DroidEntries)
+	allEvents = append(allEvents, droidEvents...)
+	decodeErrors += droidErrs
+
+	ampEvents, ampMeta, ampErrs, ampDirty, newAmpMap := scanAmp(opts.AmpDirs, cache.AmpEntries)
+	allEvents = append(allEvents, ampEvents...)
+	decodeErrors += ampErrs
+
+	anyDirty := agyDirty || codexDirty || ompDirty || piDirty || claudeDirty || ocDirty ||
+		cursorDirty || copilotDirty || zedDirty || geminiDirty || clineDirty || rooDirty || qwenDirty || droidDirty || ampDirty
+	if opts.CachePath != "" && anyDirty {
 		saveCache(opts.CachePath, diskCache{
 			Version:         cacheVersion,
 			AgyEntries:      newAgyCache,
@@ -475,39 +536,27 @@ func ScanWithOptions(opts ScanOptions) (*Snapshot, error) {
 			PiEntries:       newPiMap,
 			ClaudeEntries:   newClaudeMap,
 			OpenCodeEntries: newOCMap,
-			DotsEntries:     newDotsMap,
+			CursorEntries:   newCursorMap,
+			CopilotEntries:  newCopilotMap,
+			ZedEntries:      newZedMap,
+			GeminiEntries:   newGeminiMap,
+			ClineEntries:    newClineMap,
+			RooEntries:      newRooMap,
+			QwenEntries:     newQwenMap,
+			DroidEntries:    newDroidMap,
+			AmpEntries:      newAmpMap,
 		})
 	}
 
 	metaMap := readAgySummaries(opts.AgyDirs)
-	for _, m := range codexRes.Meta {
-		if m.ConvKey != "" {
-			metaMap[m.ConvKey] = m
-		}
-	}
-	for _, m := range ompRes.Meta {
-		if m.ConvKey != "" {
-			metaMap[m.ConvKey] = m
-		}
-	}
-	for _, m := range piRes.Meta {
-		if m.ConvKey != "" {
-			metaMap[m.ConvKey] = m
-		}
-	}
-	for _, m := range claudeRes.Meta {
-		if m.ConvKey != "" {
-			metaMap[m.ConvKey] = m
-		}
-	}
-	for _, m := range ocMeta {
-		if m.ConvKey != "" {
-			metaMap[m.ConvKey] = m
-		}
-	}
-	for _, m := range dotsMeta {
-		if m.ConvKey != "" {
-			metaMap[m.ConvKey] = m
+	for _, list := range [][]SessionMeta{
+		codexRes.Meta, ompRes.Meta, piRes.Meta, claudeRes.Meta, ocMeta,
+		cursorMeta, copilotMeta, zedMeta, geminiMeta, clineMeta, rooMeta, qwenMeta, droidMeta, ampMeta,
+	} {
+		for _, m := range list {
+			if m.ConvKey != "" {
+				metaMap[m.ConvKey] = m
+			}
 		}
 	}
 
@@ -517,8 +566,10 @@ func ScanWithOptions(opts ScanOptions) (*Snapshot, error) {
 			switch snap.Sessions[i].Source {
 			case SourceOpenCode:
 				snap.Sessions[i].SourcePath = opts.OpenCodeDB
-			case SourceDots:
-				snap.Sessions[i].SourcePath = opts.DotsDB
+			case SourceZed:
+				snap.Sessions[i].SourcePath = opts.ZedDB
+			case SourceCursor:
+				snap.Sessions[i].SourcePath = opts.CursorStateDB
 			}
 		}
 	}
@@ -1035,7 +1086,15 @@ func emptyDiskCache() diskCache {
 		PiEntries:       map[string]cachedDBEntry{},
 		ClaudeEntries:   map[string]cachedDBEntry{},
 		OpenCodeEntries: map[string]cachedDBEntry{},
-		DotsEntries:     map[string]cachedDBEntry{},
+		CursorEntries:   map[string]cachedDBEntry{},
+		CopilotEntries:  map[string]cachedDBEntry{},
+		ZedEntries:      map[string]cachedDBEntry{},
+		GeminiEntries:   map[string]cachedDBEntry{},
+		ClineEntries:    map[string]cachedDBEntry{},
+		RooEntries:      map[string]cachedDBEntry{},
+		QwenEntries:     map[string]cachedDBEntry{},
+		DroidEntries:    map[string]cachedDBEntry{},
+		AmpEntries:      map[string]cachedDBEntry{},
 	}
 }
 
@@ -1059,8 +1118,32 @@ func normalizeDiskCache(dc *diskCache) {
 	if dc.OpenCodeEntries == nil {
 		dc.OpenCodeEntries = map[string]cachedDBEntry{}
 	}
-	if dc.DotsEntries == nil {
-		dc.DotsEntries = map[string]cachedDBEntry{}
+	if dc.CursorEntries == nil {
+		dc.CursorEntries = map[string]cachedDBEntry{}
+	}
+	if dc.CopilotEntries == nil {
+		dc.CopilotEntries = map[string]cachedDBEntry{}
+	}
+	if dc.ZedEntries == nil {
+		dc.ZedEntries = map[string]cachedDBEntry{}
+	}
+	if dc.GeminiEntries == nil {
+		dc.GeminiEntries = map[string]cachedDBEntry{}
+	}
+	if dc.ClineEntries == nil {
+		dc.ClineEntries = map[string]cachedDBEntry{}
+	}
+	if dc.RooEntries == nil {
+		dc.RooEntries = map[string]cachedDBEntry{}
+	}
+	if dc.QwenEntries == nil {
+		dc.QwenEntries = map[string]cachedDBEntry{}
+	}
+	if dc.DroidEntries == nil {
+		dc.DroidEntries = map[string]cachedDBEntry{}
+	}
+	if dc.AmpEntries == nil {
+		dc.AmpEntries = map[string]cachedDBEntry{}
 	}
 }
 
@@ -1102,7 +1185,15 @@ func cloneDiskCache(dc diskCache) diskCache {
 		PiEntries:       cloneEntryMap(dc.PiEntries),
 		ClaudeEntries:   cloneEntryMap(dc.ClaudeEntries),
 		OpenCodeEntries: cloneEntryMap(dc.OpenCodeEntries),
-		DotsEntries:     cloneEntryMap(dc.DotsEntries),
+		CursorEntries:   cloneEntryMap(dc.CursorEntries),
+		CopilotEntries:  cloneEntryMap(dc.CopilotEntries),
+		ZedEntries:      cloneEntryMap(dc.ZedEntries),
+		GeminiEntries:   cloneEntryMap(dc.GeminiEntries),
+		ClineEntries:    cloneEntryMap(dc.ClineEntries),
+		RooEntries:      cloneEntryMap(dc.RooEntries),
+		QwenEntries:     cloneEntryMap(dc.QwenEntries),
+		DroidEntries:    cloneEntryMap(dc.DroidEntries),
+		AmpEntries:      cloneEntryMap(dc.AmpEntries),
 	}
 }
 

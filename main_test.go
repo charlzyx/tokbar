@@ -85,10 +85,10 @@ func mockSnapshot() *stats.Snapshot {
 			CacheRead: 850_000,
 		},
 		{
-			Source:    stats.SourceDots,
-			ConvKey:   "dots:d1",
+			Source:    stats.SourceCursor,
+			ConvKey:   "cursor:cur1",
 			Timestamp: now.Unix(),
-			Model:     "group/flash",
+			Model:     "claude-sonnet-4",
 			Input:     250_000,
 			Output:    50_000,
 			CacheRead: 700_000,
@@ -148,7 +148,10 @@ func TestNativeView(t *testing.T) {
 		{"Pi", "2.0M"},
 		{"Claude", "3.0M"},
 		{"OpenCode", "1.0M"},
-		{"Dots", "1.0M"},
+		{"Cursor", "1.0M"},
+	}
+	if tt.HasText("Amp") {
+		t.Fatalf("expected 0-session source Amp to be auto-hidden from top pill strip")
 	}
 	for _, tc := range checks {
 		if err := tt.Click(tc.pill); err != nil {
@@ -468,8 +471,10 @@ func TestRenderVisualPreviews(t *testing.T) {
 		{stats.SourceOMP, "deepseek-v4-pro", 4_500_000},
 		{stats.SourcePi, "coder", 2_200_000},
 		{stats.SourceClaude, "claude-opus", 1_400_000},
+		{stats.SourceCursor, "claude-sonnet-4", 1_900_000},
+		{stats.SourceCopilot, "gpt-5.3-codex", 1_200_000},
+		{stats.SourceGemini, "gemini-2.5-pro", 1_100_000},
 		{stats.SourceOpenCode, "gpt-5", 800_000},
-		{stats.SourceDots, "flash", 950_000},
 	}
 	for d := 0; d < 160; d++ {
 		ts := now.Add(-time.Duration(d*24) * time.Hour).Unix()

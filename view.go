@@ -200,7 +200,7 @@ func (a *app) comfyView() {
 
 func (a *app) renderView(standalone bool) {
 	c := ui.Current()
-	c.SetThemes(dotsLightTheme(), dotsDarkTheme())
+	c.SetThemes(tokLightTheme(), tokDarkTheme())
 	a.attachContext(c)
 
 	var searchInputEl ui.Element
@@ -220,9 +220,9 @@ func (a *app) renderView(standalone bool) {
 	ui.Effect(func() {
 		switch a.themeMode.Get() {
 		case 1:
-			c.SetTheme(dotsDarkTheme())
+			c.SetTheme(tokDarkTheme())
 		case 2:
-			c.SetTheme(dotsLightTheme())
+			c.SetTheme(tokLightTheme())
 		default:
 			c.SetTheme(nil)
 		}
@@ -364,10 +364,23 @@ func (a *app) renderView(standalone bool) {
 
 	ui.Column().Style(rootStyle).Children(func() {
 		pillOpts := make([]pillOption, 0, len(stats.AllSourceKeys))
-		for _, sk := range stats.AllSourceKeys {
+		for i, sk := range stats.AllSourceKeys {
+			idx := i
+			srcKey := sk
 			opt := pillOption{Label: sourceLabel(sk)}
 			if sk != stats.SourceAll {
 				opt.Dot = sourceColor(sk)
+				opt.Visible = func() bool {
+					if a.sourceIdx.Get() == idx {
+						return true
+					}
+					snap := a.snapSig.Get()
+					if snap == nil {
+						return false
+					}
+					ss := snap.BySource[srcKey]
+					return ss.Ranges[stats.RangeAll].Total > 0 || ss.ActiveSessions > 0
+				}
 			}
 			pillOpts = append(pillOpts, opt)
 		}
@@ -848,8 +861,24 @@ func sourceHeaderCaption(sk stats.SourceKey) string {
 		return "Claude Code"
 	case stats.SourceOpenCode:
 		return "OpenCode"
-	case stats.SourceDots:
-		return "Dots"
+	case stats.SourceCursor:
+		return "Cursor"
+	case stats.SourceCopilot:
+		return "GitHub Copilot"
+	case stats.SourceZed:
+		return "Zed"
+	case stats.SourceGemini:
+		return "Gemini CLI"
+	case stats.SourceCline:
+		return "Cline"
+	case stats.SourceRoo:
+		return "Roo Code"
+	case stats.SourceQwen:
+		return "Qwen Code"
+	case stats.SourceDroid:
+		return "Factory Droid"
+	case stats.SourceAmp:
+		return "Amp"
 	default:
 		return "总消耗"
 	}
@@ -992,8 +1021,9 @@ func modelsCard(a *app, cardStyle, mutedText, numAttr s.Attr, compact bool) {
 }
 
 type pillOption struct {
-	Label string
-	Dot   s.Color
+	Label   string
+	Dot     s.Color
+	Visible func() bool
 }
 
 func sourcePillStrip(selected *ui.Signal[int], opts []pillOption, layoutMode *ui.Signal[int]) {
@@ -1003,9 +1033,12 @@ func sourcePillStrip(selected *ui.Signal[int], opts []pillOption, layoutMode *ui
 		s.Padding(2.5),
 		s.Gap(1),
 		s.Align(s.Center),
+		s.MinWidth(0),
+		s.Shrink(1),
+		s.Overflow(s.ScrollX),
 		s.Dynamic(func() s.Attr {
 			if layoutMode.Get() == 0 {
-				return s.Of(s.Width(s.Fill), s.Overflow(s.ScrollX))
+				return s.Width(s.Fill)
 			}
 			return s.Attr{}
 		}),
@@ -1013,37 +1046,44 @@ func sourcePillStrip(selected *ui.Signal[int], opts []pillOption, layoutMode *ui
 		for i, opt := range opts {
 			idx := i
 			option := opt
-			ui.Button("").
-				Label(option.Label).
-				Style(
-					s.BorderWidth(0),
-					s.Radius(6),
-					s.Cursor(s.CursorPointer),
-					s.Dynamic(func() s.Attr {
-						pad := s.Padding(3, 6)
-						if layoutMode.Get() == 0 {
-							pad = s.Padding(3, 4.5)
-						}
-						if selected.Get() == idx {
-							return s.Of(pad, s.Background(colPillActive), s.TextColor(s.Palette.Text))
-						}
-						return s.Of(
-							pad,
-							s.Background(s.Transparent),
-							s.TextColor(s.Palette.TextMuted),
-							s.Hover(s.Background(colGhostHover), s.TextColor(s.Palette.Text)),
-						)
-					}),
-				).
-				OnClick(func() { selected.Set(idx) }).
-				Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(3)).Children(func() {
-						if option.Dot.IsSet() {
-							ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(option.Dot))
-						}
-						ui.Text(option.Label).Style(s.FontSize(11), s.FontWeight(s.Medium), s.SingleLine(true))
+			renderBtn := func() {
+				ui.Button("").
+					Label(option.Label).
+					Style(
+						s.BorderWidth(0),
+						s.Radius(6),
+						s.Cursor(s.CursorPointer),
+						s.Dynamic(func() s.Attr {
+							pad := s.Padding(3, 6)
+							if layoutMode.Get() == 0 {
+								pad = s.Padding(3, 4.5)
+							}
+							if selected.Get() == idx {
+								return s.Of(pad, s.Background(colPillActive), s.TextColor(s.Palette.Text))
+							}
+							return s.Of(
+								pad,
+								s.Background(s.Transparent),
+								s.TextColor(s.Palette.TextMuted),
+								s.Hover(s.Background(colGhostHover), s.TextColor(s.Palette.Text)),
+							)
+						}),
+					).
+					OnClick(func() { selected.Set(idx) }).
+					Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(3)).Children(func() {
+							if option.Dot.IsSet() {
+								ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(option.Dot))
+							}
+							ui.Text(option.Label).Style(s.FontSize(11), s.FontWeight(s.Medium), s.SingleLine(true))
+						})
 					})
-				})
+			}
+			if option.Visible != nil {
+				ui.Show(option.Visible, renderBtn)
+			} else {
+				renderBtn()
+			}
 		}
 	})
 }

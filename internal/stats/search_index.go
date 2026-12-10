@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1149,8 +1148,20 @@ func extractSessionBodies(src SourceKey, sourcePath, sessionID string) (string, 
 		return extractCodexBodies(sourcePath)
 	case SourceOpenCode:
 		return extractOpenCodeBodies(sourcePath, sessionID)
-	case SourceDots:
-		return extractDotsBodies(sourcePath, sessionID)
+	case SourceCursor:
+		return extractCursorBodies(sourcePath, sessionID)
+	case SourceCopilot:
+		return extractCopilotBodies(sourcePath)
+	case SourceZed:
+		return extractZedBodies(sourcePath, sessionID)
+	case SourceGemini:
+		return extractGeminiBodies(sourcePath)
+	case SourceCline, SourceRoo:
+		return extractClineBodies(sourcePath)
+	case SourceQwen, SourceDroid:
+		return extractGenericJSONLBodies(sourcePath)
+	case SourceAmp:
+		return extractAmpBodies(sourcePath)
 	default:
 		return "", ""
 	}
@@ -1349,63 +1360,6 @@ func extractOpenCodeBodies(dbPath, sessionID string) (string, string) {
 				appendCapped(&userB, d.Text, maxIndexedBodyBytes)
 			} else if role == "assistant" {
 				appendCapped(&agentB, d.Text, maxIndexedBodyBytes)
-			}
-		}
-	}
-	return userB.String(), agentB.String()
-}
-
-func extractDotsBodies(dbPath, sessionID string) (string, string) {
-	cid, err := strconv.ParseInt(sessionID, 10, 64)
-	if err != nil {
-		return "", ""
-	}
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		return "", ""
-	}
-	defer db.Close()
-	_, _ = db.Exec("PRAGMA query_only = ON;")
-	_, _ = db.Exec("PRAGMA busy_timeout = 2000;")
-
-	rows, err := db.Query(`SELECT record FROM entries WHERE conversation_id = ? ORDER BY id ASC`, cid)
-	if err != nil {
-		return "", ""
-	}
-	defer rows.Close()
-
-	var userB, agentB strings.Builder
-	for rows.Next() {
-		var recStr string
-		if rows.Scan(&recStr) != nil {
-			continue
-		}
-		var rec struct {
-			Kind  string `json:"kind"`
-			Model []struct {
-				Role    string          `json:"role"`
-				Content json.RawMessage `json:"content"`
-			} `json:"model"`
-			Data *struct {
-				Text string `json:"text"`
-			} `json:"data"`
-		}
-		if json.Unmarshal([]byte(recStr), &rec) != nil {
-			continue
-		}
-		switch rec.Kind {
-		case "posy.user":
-			if rec.Data != nil {
-				appendCapped(&userB, rec.Data.Text, maxIndexedBodyBytes)
-			}
-		case "pi.user", "dots.user", "pi.assistant":
-			for _, m := range rec.Model {
-				txt := extractContentText(m.Content)
-				if m.Role == "user" || (m.Role == "" && rec.Kind != "pi.assistant") {
-					appendCapped(&userB, txt, maxIndexedBodyBytes)
-				} else {
-					appendCapped(&agentB, txt, maxIndexedBodyBytes)
-				}
 			}
 		}
 	}

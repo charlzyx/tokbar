@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -120,8 +119,20 @@ func (s SessionInfo) ResumeCommand() string {
 		cmd = "claude --resume " + shellQuote(sid)
 	case SourceOpenCode:
 		cmd = "opencode --session " + shellQuote(sid)
-	case SourceDots:
-		return "dots conversation #" + sid
+	case SourceCursor:
+		cmd = "cursor ."
+	case SourceCopilot, SourceCline, SourceRoo:
+		cmd = "code ."
+	case SourceZed:
+		cmd = "zed ."
+	case SourceGemini:
+		cmd = "gemini --resume " + shellQuote(sid)
+	case SourceQwen:
+		cmd = "qwen --resume " + shellQuote(sid)
+	case SourceDroid:
+		cmd = "droid --resume " + shellQuote(sid)
+	case SourceAmp:
+		cmd = "amp threads continue " + shellQuote(sid)
 	default:
 		return sid
 	}
@@ -390,8 +401,20 @@ func LoadSessionPreview(s SessionInfo, maxTurns int) ([]PreviewTurn, error) {
 		turns, err = loadCodexPreview(s.SourcePath, maxTurns)
 	case SourceOpenCode:
 		turns, err = loadOpenCodePreview(s.SourcePath, s.SessionID, maxTurns)
-	case SourceDots:
-		turns, err = loadDotsPreview(s.SourcePath, s.SessionID, maxTurns)
+	case SourceCursor:
+		turns, err = loadCursorPreview(s.SourcePath, s.SessionID, maxTurns)
+	case SourceCopilot:
+		turns, err = loadCopilotPreview(s.SourcePath, maxTurns)
+	case SourceZed:
+		turns, err = loadZedPreview(s.SourcePath, s.SessionID, maxTurns)
+	case SourceGemini:
+		turns, err = loadGeminiPreview(s.SourcePath, maxTurns)
+	case SourceCline, SourceRoo:
+		turns, err = loadClinePreview(s.SourcePath, maxTurns)
+	case SourceQwen, SourceDroid:
+		turns, err = loadGenericJSONLPreview(s.SourcePath, maxTurns)
+	case SourceAmp:
+		turns, err = loadAmpPreview(s.SourcePath, maxTurns)
 	}
 
 	if len(turns) > 0 {
@@ -626,77 +649,6 @@ func loadOpenCodePreview(dbPath, sessionID string, maxTurns int) ([]PreviewTurn,
 		if json.Unmarshal([]byte(dataStr), &d) == nil {
 			if txt := collapseWhitespace(d.Text); txt != "" {
 				turns = append(turns, PreviewTurn{Role: role, Text: truncateRunes(txt, 320)})
-			}
-		}
-	}
-	return turns, nil
-}
-
-func loadDotsPreview(dbPath, sessionID string, maxTurns int) ([]PreviewTurn, error) {
-	if dbPath == "" || sessionID == "" {
-		return nil, nil
-	}
-	cid, err := strconv.ParseInt(sessionID, 10, 64)
-	if err != nil {
-		return nil, nil
-	}
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-
-	_, _ = db.Exec("PRAGMA query_only = ON;")
-	_, _ = db.Exec("PRAGMA busy_timeout = 2000;")
-
-	rows, err := db.Query(`SELECT record FROM entries WHERE conversation_id = ? ORDER BY id ASC`, cid)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var turns []PreviewTurn
-	for rows.Next() && len(turns) < maxTurns {
-		var recStr string
-		if err := rows.Scan(&recStr); err != nil {
-			continue
-		}
-		var rec struct {
-			Kind  string `json:"kind"`
-			Model []struct {
-				Role    string          `json:"role"`
-				Content json.RawMessage `json:"content"`
-			} `json:"model"`
-			Data *struct {
-				Text string `json:"text"`
-			} `json:"data"`
-		}
-		if json.Unmarshal([]byte(recStr), &rec) != nil {
-			continue
-		}
-		switch rec.Kind {
-		case "posy.user":
-			if rec.Data != nil {
-				if txt := collapseWhitespace(rec.Data.Text); txt != "" {
-					turns = append(turns, PreviewTurn{Role: "user", Text: truncateRunes(txt, 320)})
-				}
-			}
-		case "pi.user", "dots.user", "pi.assistant":
-			for _, m := range rec.Model {
-				if txt := collapseWhitespace(extractContentText(m.Content)); txt != "" {
-					role := m.Role
-					if role == "" {
-						if rec.Kind == "pi.assistant" {
-							role = "assistant"
-						} else {
-							role = "user"
-						}
-					}
-					turns = append(turns, PreviewTurn{Role: role, Text: truncateRunes(txt, 320)})
-					if len(turns) >= maxTurns {
-						break
-					}
-				}
 			}
 		}
 	}
