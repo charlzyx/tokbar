@@ -216,7 +216,7 @@ func (a *app) updateTrayText(snap *stats.Snapshot) {
 		a.tray.SetTitle(" " + stats.CompactTokens(today.Total))
 	}
 	a.tray.SetToolTip(fmt.Sprintf(
-		"Toki — 今日 %s · 总计 %s (命中率 %.1f%%)",
+		"TokBar — 今日 %s · 总计 %s (命中率 %.1f%%)",
 		stats.CompactTokens(today.Total),
 		stats.CompactTokens(all.Total),
 		all.CacheHitRate,
@@ -370,14 +370,14 @@ func (a *app) ready() {
 		Icon:           trayIcon(),
 		IconIsTemplate: true,
 		Title:          " …",
-		ToolTip:        "Toki — 点击查看 Token 统计与会话记录",
+		ToolTip:        "TokBar — 点击查看 Token 统计与会话记录",
 	})
 	if err != nil {
 		log.Fatal("tray: ", err)
 	}
 
 	a.win = mygo.NewWindow(mygo.WindowOptions{
-		Title:             "Toki",
+		Title:             "TokBar",
 		Width:             compactWidth,
 		Height:            compactHeight,
 		Hidden:            true,
@@ -408,7 +408,7 @@ func (a *app) ready() {
 	})
 
 	a.comfyWin = mygo.NewWindow(mygo.WindowOptions{
-		Title:                "Toki",
+		Title:                "TokBar",
 		Width:                comfyWidth,
 		Height:               comfyHeight,
 		MinWidth:             660,
@@ -470,7 +470,7 @@ func (a *app) ready() {
 				Click:   func(*mygo.MenuItem, *mygo.Window) { a.applyDockVisible(!curDock) },
 			},
 			mygo.Separator(),
-			{Label: "退出 Toki", Role: mygo.RoleQuit},
+			{Label: "退出 TokBar", Role: mygo.RoleQuit},
 		})
 	}
 
@@ -593,7 +593,7 @@ func main() {
 	a.copyText = mygo.Clipboard.WriteText
 	a.openDir = openDirectory
 	a.setLayout = a.applyLayoutMode
-	mygo.App.SetName("Toki")
+	mygo.App.SetName("TokBar")
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	mygo.App.OnActivate(func(hasVisibleWindows bool) {
 		if !hasVisibleWindows {

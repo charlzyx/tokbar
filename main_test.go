@@ -99,7 +99,7 @@ func mockSnapshot() *stats.Snapshot {
 			ConvKey:   "agy:conv-1",
 			SessionID: "conv-1",
 			Title:     "Menu bar token tracker",
-			CWD:       "/Users/dev/toki",
+			CWD:       "/Users/dev/tokbar",
 		},
 		"codex:t1": {
 			ConvKey:   "codex:t1",
@@ -134,7 +134,7 @@ func TestNativeView(t *testing.T) {
 	tt.SetNativeGlass(true)
 
 	// 25.5M + 14.5M + 10.0M + 2.0M + 3.0M + 1.0M + 1.0M = 57.0M
-	if !tt.HasText("Toki") || !tt.HasText("57.0M") {
+	if !tt.HasText("TokBar") || !tt.HasText("57.0M") {
 		t.Fatalf("expected combined total 57.0M in view, got texts: %q", tt.Texts())
 	}
 
@@ -427,12 +427,12 @@ func TestWindowDragTitleBarAndWholeScroll(t *testing.T) {
 	ttComfy.SetTitleBar(ui.TitleBar{Height: 38, Left: 76, Bottom: 28})
 	ttComfy.Frame()
 
-	brandRect, ok := ttComfy.Find("Toki")
+	brandRect, ok := ttComfy.Find("TokBar")
 	if !ok {
-		t.Fatalf("expected Toki brand in Comfortable view")
+		t.Fatalf("expected TokBar brand in Comfortable view")
 	}
 	if brandRect.X < 76 {
-		t.Fatalf("expected Toki (X=%.1f) to clear traffic lights Left=76", brandRect.X)
+		t.Fatalf("expected TokBar (X=%.1f) to clear traffic lights Left=76", brandRect.X)
 	}
 	comfyDragPt := ui.Point{X: 360, Y: 20}
 	if !ttComfy.DragRegionAt(comfyDragPt) {
@@ -494,7 +494,7 @@ func TestRenderVisualPreviews(t *testing.T) {
 				SessionID: ck,
 				Title:     "会话示例 · " + s.model,
 				Preview:   "排查菜单栏液态玻璃与热力图布局比例",
-				CWD:       "/Users/dev/toki",
+				CWD:       "/Users/dev/tokbar",
 			}
 		}
 	}

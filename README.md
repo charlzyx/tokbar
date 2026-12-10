@@ -1,11 +1,11 @@
 <div align="center">
-  <img src="resources/icon.png" width="84" height="84" alt="Toki App Icon" />
-  <h1>Toki</h1>
+  <img src="resources/icon.png" width="84" height="84" alt="TokBar App Icon" />
+  <h1>TokBar</h1>
   <p>原生 macOS 菜单栏 &amp; 独立窗口 AI Coding Agent Token 统计与 <code>⌘K</code> 会话检索工具</p>
   <p>
-    <a href="https://toki-mac.pages.dev"><strong>官网主页</strong></a>
+    <a href="https://tokbar.pages.dev"><strong>官网主页</strong></a>
     ·
-    <a href="https://github.com/charlzyx/toki/releases"><strong>下载 DMG</strong></a>
+    <a href="https://github.com/charlzyx/tokbar/releases"><strong>下载 DMG</strong></a>
   </p>
 </div>
 
@@ -14,7 +14,7 @@
 ## 界面预览
 
 <p align="center">
-  <img src="site/screenshots/comfy-dashboard.png" width="760" alt="Toki 独立舒适窗口" />
+  <img src="site/screenshots/comfy-dashboard.png" width="760" alt="TokBar 独立舒适窗口" />
 </p>
 
 <table>
@@ -50,14 +50,14 @@
 
 ## macOS 安装
 
-1. 从 [Releases](https://github.com/charlzyx/toki/releases) 下载最新的 `.dmg` 镜像并打开，将 `Toki.app` 拖入 `/Applications`（应用程序）目录。
-2. 由于本地构建使用 ad-hoc 签名、未经过 Apple 公证，首次打开若系统提示**“Toki 已损坏，无法打开”**或**“无法验证开发者”**，请在终端执行以下命令清除隔离属性：
+1. 从 [Releases](https://github.com/charlzyx/tokbar/releases) 下载最新的 `.dmg` 镜像并打开，将 `TokBar.app` 拖入 `/Applications`（应用程序）目录。
+2. 由于本地构建使用 ad-hoc 签名、未经过 Apple 公证，首次打开若系统提示**“TokBar 已损坏，无法打开”**或**“无法验证开发者”**，请在终端执行以下命令清除隔离属性：
 
    ```bash
-   xattr -cr /Applications/Toki.app
+   xattr -cr /Applications/TokBar.app
    ```
 
-3. 启动 **Toki**：默认常驻顶部菜单栏；右键菜单栏图标可切换显示内容、开启 Dock 图标或打开独立窗口。
+3. 启动 **TokBar**：默认常驻顶部菜单栏；右键菜单栏图标可切换显示内容、开启 Dock 图标或打开独立窗口。
 
 ## 本地开发与构建
 

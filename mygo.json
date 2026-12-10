@@ -1,6 +1,6 @@
 {
-  "name": "Toki",
-  "identifier": "dev.toki.menubar",
+  "name": "TokBar",
+  "identifier": "dev.tokbar.menubar",
   "version": "0.1.0",
   "out": "build",
   "macos": {

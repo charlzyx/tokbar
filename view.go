@@ -399,7 +399,7 @@ func (a *app) renderView(standalone bool) {
 						s.Background(colorAgy),
 						s.Shadow(s.BoxShadow{Blur: 6, Spread: 1, Color: colorAgy.Alpha(0.42)}),
 					)
-					ui.Text("Toki").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.LetterSpacing(-0.1))
+					ui.Text("TokBar").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.LetterSpacing(-0.1))
 				})
 
 				ui.Spacer()
