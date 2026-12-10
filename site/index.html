@@ -719,10 +719,10 @@
 
         <div class="cmd-panel">
           <div class="cmd-bar">
-            <span data-i18n="cmd_label">Terminal</span>
+            <span data-i18n="cmd_label">Homebrew</span>
             <button class="copy-btn" id="copyBtn" type="button" data-i18n="copy">Copy</button>
           </div>
-          <div class="cmd-code" id="xattrCmd">xattr -cr /Applications/TokBar.app</div>
+          <div class="cmd-code" id="xattrCmd">brew install --cask charlzyx/tap/tokbar</div>
         </div>
       </div>
     </section>
@@ -763,11 +763,11 @@
         f4_t: "100% local & instant",
         f4_d: "Incremental mtime scans and on-disk caching run purely on your Mac. Thousands of sessions refresh in milliseconds without uploading anything.",
         inst_title: "Install on macOS",
-        inst_sub: "Ad-hoc signed local build without Apple notarization — clear quarantine once after copying.",
-        inst_1: "Download <strong>tokbar-0.2.0.dmg</strong> and drag <strong>TokBar.app</strong> into <code>/Applications</code>.",
-        inst_2: "If Gatekeeper warns the app is damaged or unidentified, run <code>xattr -cr</code> in Terminal once.",
+        inst_sub: "Install via Homebrew Cask (auto-clears Gatekeeper quarantine), or download the universal DMG.",
+        inst_1: "<strong>Homebrew (Recommended):</strong> run <code>brew install --cask charlzyx/tap/tokbar</code> in Terminal.",
+        inst_2: "<strong>Manual DMG:</strong> download <strong>tokbar-0.2.0.dmg</strong>, drag into <code>/Applications</code>, then run <code>xattr -cr /Applications/TokBar.app</code> once.",
         inst_3: "Launch <strong>TokBar</strong> — it lives in your menu bar and optionally shows in the Dock.",
-        cmd_label: "Terminal",
+        cmd_label: "Homebrew",
         copy: "Copy",
         copied: "Copied"
       },
@@ -795,11 +795,11 @@
         f4_t: "100% 本地扫描与缓存",
         f4_d: "增量 mtime 扫描与本地 SQLite 索引完全离线运行，数千会话毫秒刷新，数据不离开本机。",
         inst_title: "macOS 安装说明",
-        inst_sub: "本地 ad-hoc 签名未经过 Apple 公证，首次拖入「应用程序」后清除一次隔离属性即可。",
-        inst_1: "下载 <strong>tokbar-0.2.0.dmg</strong>，打开并将 <strong>TokBar.app</strong> 拖入 <code>/Applications</code>。",
-        inst_2: "首次打开若提示“已损坏，无法打开”或无法验证开发者，在终端执行一次 <code>xattr -cr</code>。",
+        inst_sub: "推荐使用 Homebrew Cask 一键安装（自动清除隔离属性），或手动下载通用版 DMG。",
+        inst_1: "<strong>Homebrew（推荐）：</strong>在终端执行 <code>brew install --cask charlzyx/tap/tokbar</code> 即可直接打开。",
+        inst_2: "<strong>手动 DMG：</strong>下载 <strong>tokbar-0.2.0.dmg</strong> 拖入 <code>/Applications</code>，首次打开前执行一次 <code>xattr -cr /Applications/TokBar.app</code>。",
         inst_3: "启动 <strong>TokBar</strong>：常驻顶部菜单栏，右键图标可切换显示样式、独立窗口或 Dock 图标。",
-        cmd_label: "终端执行",
+        cmd_label: "Homebrew",
         copy: "复制",
         copied: "已复制"
       }

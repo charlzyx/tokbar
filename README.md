@@ -50,6 +50,16 @@
 
 ## macOS 安装
 
+### 方式一：Homebrew（推荐）
+
+```bash
+brew install --cask charlzyx/tap/tokbar
+```
+
+（Cask 已内置 `postflight` 自动清除隔离属性，安装完成后可直接从应用程序或聚光灯启动。）
+
+### 方式二：手动下载 DMG
+
 1. 从 [Releases](https://github.com/charlzyx/tokbar/releases) 下载最新的 `.dmg` 镜像并打开，将 `TokBar.app` 拖入 `/Applications`（应用程序）目录。
 2. 由于本地构建使用 ad-hoc 签名、未经过 Apple 公证，首次打开若系统提示**“TokBar 已损坏，无法打开”**或**“无法验证开发者”**，请在终端执行以下命令清除隔离属性：
 
