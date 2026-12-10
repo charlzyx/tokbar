@@ -1,0 +1,11 @@
+{
+  "name": "Toki",
+  "identifier": "dev.toki.menubar",
+  "version": "0.1.0",
+  "out": "build",
+  "macos": {
+    "infoPlist": {
+      "LSUIElement": true
+    }
+  }
+}

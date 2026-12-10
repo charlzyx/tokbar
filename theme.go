@@ -1,0 +1,189 @@
+package main
+
+import (
+	"agycount/internal/stats"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
+
+var (
+	// Source accents
+	colorAgy      = s.Hex("#e06324")
+	colorCodex    = s.Hex("#10b981")
+	colorOMP      = s.Hex("#8b5cf6")
+	colorPi       = s.Hex("#ec4899")
+	colorClaude   = s.Hex("#f59e0b")
+	colorOpenCode = s.Hex("#06b6d4")
+	colorDots     = s.Hex("#3b82f6")
+
+	// Chart stack colors
+	colorInput      = s.Hex("#e06324")
+	colorOutput     = s.Hex("#f2a679")
+	colorCacheRead  = s.Hex("#5b9bf8")
+	colorCacheWrite = s.Hex("#64748b")
+	colorTotalOnly  = s.Hex("#10b981")
+
+	// Adaptive frosted glass surfaces over macOS Liquid Glass
+	colRootBg     = s.LightDark(s.RGBA(246, 246, 244, 0.88), s.RGBA(18, 18, 22, 0.84))
+	colRootBorder = s.LightDark(s.RGBA(0, 0, 0, 0.10), s.RGBA(255, 255, 255, 0.14))
+	colCardBg     = s.LightDark(s.RGBA(255, 255, 255, 0.56), s.RGBA(255, 255, 255, 0.07))
+	colCardBorder = s.LightDark(s.RGBA(255, 255, 255, 0.65), s.RGBA(255, 255, 255, 0.14))
+	colPillTrack  = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.085))
+	colPillActive = s.LightDark(s.RGBA(255, 255, 255, 0.88), s.RGBA(255, 255, 255, 0.17))
+	colGhostHover = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.11))
+	colHairline   = s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(255, 255, 255, 0.10))
+	colBarTrack   = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.08))
+
+	heroGradDark = ui.LinearGradient{
+		Angle: 155,
+		Oklab: true,
+		Stops: []ui.GradientStop{
+			{Color: s.RGBA(224, 99, 36, 0.16), At: 0},
+			{Color: s.RGBA(255, 255, 255, 0.065), At: 0.45},
+			{Color: s.RGBA(255, 255, 255, 0.045), At: 1},
+		},
+	}
+	heroGradLight = ui.LinearGradient{
+		Angle: 155,
+		Oklab: true,
+		Stops: []ui.GradientStop{
+			{Color: s.RGBA(224, 99, 36, 0.12), At: 0},
+			{Color: s.RGBA(255, 255, 255, 0.68), At: 0.48},
+			{Color: s.RGBA(255, 255, 255, 0.60), At: 1},
+		},
+	}
+
+	sourceDarkRamps = map[stats.SourceKey][4]s.Color{
+		stats.SourceAll:      {s.Hex("#6e2c0f"), s.Hex("#a84114"), s.Hex("#e06324"), s.Hex("#ff8b47")},
+		stats.SourceAgy:      {s.Hex("#6e2c0f"), s.Hex("#a84114"), s.Hex("#e06324"), s.Hex("#ff8b47")},
+		stats.SourceCodex:    {s.Hex("#065f46"), s.Hex("#059669"), s.Hex("#10b981"), s.Hex("#34d399")},
+		stats.SourceOMP:      {s.Hex("#4c1d95"), s.Hex("#6d28d9"), s.Hex("#8b5cf6"), s.Hex("#a78bfa")},
+		stats.SourcePi:       {s.Hex("#831843"), s.Hex("#be185d"), s.Hex("#ec4899"), s.Hex("#f472b6")},
+		stats.SourceClaude:   {s.Hex("#78350f"), s.Hex("#b45309"), s.Hex("#f59e0b"), s.Hex("#fbbf24")},
+		stats.SourceOpenCode: {s.Hex("#164e63"), s.Hex("#0e7490"), s.Hex("#06b6d4"), s.Hex("#22d3ee")},
+		stats.SourceDots:     {s.Hex("#1e3a8a"), s.Hex("#1d4ed8"), s.Hex("#3b82f6"), s.Hex("#60a5fa")},
+	}
+	sourceLightRamps = map[stats.SourceKey][4]s.Color{
+		stats.SourceAll:      {s.Hex("#fbd3bd"), s.Hex("#f49d70"), s.Hex("#e06324"), s.Hex("#b5400c")},
+		stats.SourceAgy:      {s.Hex("#fbd3bd"), s.Hex("#f49d70"), s.Hex("#e06324"), s.Hex("#b5400c")},
+		stats.SourceCodex:    {s.Hex("#bbf7d0"), s.Hex("#6ee7b7"), s.Hex("#10b981"), s.Hex("#047857")},
+		stats.SourceOMP:      {s.Hex("#ddd6fe"), s.Hex("#c4b5fd"), s.Hex("#8b5cf6"), s.Hex("#6d28d9")},
+		stats.SourcePi:       {s.Hex("#fbcfe8"), s.Hex("#f9a8d4"), s.Hex("#ec4899"), s.Hex("#be185d")},
+		stats.SourceClaude:   {s.Hex("#fde68a"), s.Hex("#fcd34d"), s.Hex("#f59e0b"), s.Hex("#b45309")},
+		stats.SourceOpenCode: {s.Hex("#cffafe"), s.Hex("#67e8f9"), s.Hex("#06b6d4"), s.Hex("#0e7490")},
+		stats.SourceDots:     {s.Hex("#dbeafe"), s.Hex("#93c5fd"), s.Hex("#3b82f6"), s.Hex("#1d4ed8")},
+	}
+)
+
+func sourceColor(sk stats.SourceKey) s.Color {
+	switch sk {
+	case stats.SourceCodex:
+		return colorCodex
+	case stats.SourceOMP:
+		return colorOMP
+	case stats.SourcePi:
+		return colorPi
+	case stats.SourceClaude:
+		return colorClaude
+	case stats.SourceOpenCode:
+		return colorOpenCode
+	case stats.SourceDots:
+		return colorDots
+	default:
+		return colorAgy
+	}
+}
+
+func sourceLabel(sk stats.SourceKey) string {
+	switch sk {
+	case stats.SourceAgy:
+		return "Agy"
+	case stats.SourceCodex:
+		return "Codex"
+	case stats.SourceOMP:
+		return "OMP"
+	case stats.SourcePi:
+		return "Pi"
+	case stats.SourceClaude:
+		return "Claude"
+	case stats.SourceOpenCode:
+		return "OpenCode"
+	case stats.SourceDots:
+		return "Dots"
+	default:
+		return "全部"
+	}
+}
+
+func heatmapColor(val, maxVal float64, dark bool, sk stats.SourceKey) s.Color {
+	if val <= 0 || maxVal <= 0 {
+		if dark {
+			return s.RGBA(255, 255, 255, 0.055)
+		}
+		return s.RGBA(0, 0, 0, 0.055)
+	}
+	ratio := val / maxVal
+	idx := 0
+	switch {
+	case ratio >= 0.68:
+		idx = 3
+	case ratio >= 0.36:
+		idx = 2
+	case ratio >= 0.12:
+		idx = 1
+	default:
+		idx = 0
+	}
+	if dark {
+		if ramp, ok := sourceDarkRamps[sk]; ok {
+			return ramp[idx]
+		}
+		return sourceDarkRamps[stats.SourceAll][idx]
+	}
+	if ramp, ok := sourceLightRamps[sk]; ok {
+		return ramp[idx]
+	}
+	return sourceLightRamps[stats.SourceAll][idx]
+}
+
+func dotsDarkTheme() *ui.Theme {
+	t := *ui.DarkTheme()
+	t.Dark = true
+	t.Background = s.Hex("#121216")
+	t.Surface = s.RGBA(255, 255, 255, 0.05)
+	t.SurfaceHover = s.RGBA(255, 255, 255, 0.09)
+	t.SurfacePressed = s.RGBA(255, 255, 255, 0.14)
+	t.Border = s.RGBA(255, 255, 255, 0.12)
+	t.BorderStrong = s.RGBA(255, 255, 255, 0.24)
+	t.Text = s.RGBA(255, 255, 255, 0.94)
+	t.TextMuted = s.RGBA(255, 255, 255, 0.56)
+	t.Accent = s.Hex("#e06324")
+	t.AccentHover = s.Hex("#ee7030")
+	t.AccentPressed = s.Hex("#c45118")
+	t.AccentText = s.Hex("#ffffff")
+	t.Focus = s.RGBA(224, 99, 36, 0.65)
+	t.Radius = 8
+	t.Spacing = 4
+	return &t
+}
+
+func dotsLightTheme() *ui.Theme {
+	t := *ui.LightTheme()
+	t.Dark = false
+	t.Background = s.Hex("#f6f6f4")
+	t.Surface = s.RGBA(255, 255, 255, 0.85)
+	t.SurfaceHover = s.RGBA(0, 0, 0, 0.05)
+	t.SurfacePressed = s.RGBA(0, 0, 0, 0.09)
+	t.Border = s.RGBA(0, 0, 0, 0.08)
+	t.BorderStrong = s.RGBA(0, 0, 0, 0.18)
+	t.Text = s.Hex("#141418")
+	t.TextMuted = s.RGBA(20, 20, 24, 0.58)
+	t.Accent = s.Hex("#e06324")
+	t.AccentHover = s.Hex("#ee7030")
+	t.AccentPressed = s.Hex("#c45118")
+	t.AccentText = s.Hex("#ffffff")
+	t.Focus = s.RGBA(224, 99, 36, 0.60)
+	t.Radius = 8
+	t.Spacing = 4
+	return &t
+}
