@@ -1,0 +1,845 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Toki — Native macOS Token Monitor &amp; ⌘K Session Search</title>
+  <meta name="description" content="Pure Go + MyGo native macOS menu bar &amp; desktop token monitor with VibrancyGlass Liquid Glass and SQLite FTS5 + BM25 session search for AI coding agents." />
+  <meta name="theme-color" content="#0d0e12" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)" />
+  <link rel="icon" type="image/png" href="/icon.png" />
+
+  <!-- OpenGraph -->
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://toki-mac.pages.dev/" />
+  <meta property="og:title" content="Toki — Native macOS Token Monitor &amp; ⌘K Session Search" />
+  <meta property="og:description" content="Pure Go, zero WebView. Track Antigravity, Codex, OMP, Pi, Claude Code, OpenCode &amp; Dots tokens and search past chats in milliseconds." />
+  <meta property="og:image" content="https://toki-mac.pages.dev/og.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+
+  <!-- Twitter / X -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:url" content="https://toki-mac.pages.dev/" />
+  <meta name="twitter:title" content="Toki — Native macOS Token Monitor &amp; ⌘K Session Search" />
+  <meta name="twitter:description" content="Pure Go, zero WebView. Native Liquid Glass menu bar popover &amp; desktop window for AI coding agent tokens and full-text session search." />
+  <meta name="twitter:image" content="https://toki-mac.pages.dev/og.png" />
+
+  <style>
+    :root {
+      --bg: #f6f6f8;
+      --bg-card: rgba(255, 255, 255, 0.72);
+      --bg-card-solid: #ffffff;
+      --bg-pill: rgba(0, 0, 0, 0.045);
+      --border: rgba(0, 0, 0, 0.085);
+      --text: #111216;
+      --muted: #5a5e6b;
+      --accent: #e86f33;
+      --accent-hover: #d85f23;
+      --accent-soft: rgba(232, 111, 51, 0.12);
+      --shadow: 0 24px 60px -18px rgba(15, 18, 28, 0.16), 0 4px 16px rgba(15, 18, 28, 0.06);
+      --code-bg: #16181f;
+      --code-text: #f3f4f6;
+      color-scheme: light;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0c0d11;
+      --bg-card: rgba(25, 27, 34, 0.72);
+      --bg-card-solid: #171920;
+      --bg-pill: rgba(255, 255, 255, 0.06);
+      --border: rgba(255, 255, 255, 0.11);
+      --text: #f3f4f7;
+      --muted: #9ca2b0;
+      --accent: #f07b42;
+      --accent-hover: #fb8a53;
+      --accent-soft: rgba(240, 123, 66, 0.16);
+      --shadow: 0 32px 80px -20px rgba(0, 0, 0, 0.65), 0 4px 20px rgba(0, 0, 0, 0.4);
+      --code-bg: rgba(255, 255, 255, 0.06);
+      --code-text: #f3f4f7;
+      color-scheme: dark;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    /* Ambient Liquid Glass backdrop */
+    .ambient {
+      position: fixed;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
+      background:
+        radial-gradient(60% 45% at 18% 6%, rgba(232, 111, 51, 0.16), transparent 70%),
+        radial-gradient(50% 45% at 84% 16%, rgba(59, 130, 246, 0.13), transparent 70%),
+        radial-gradient(45% 40% at 50% 88%, rgba(16, 185, 129, 0.08), transparent 70%);
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    .container {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 0 22px;
+    }
+
+    /* Sticky Glass Nav */
+    header {
+      position: sticky;
+      top: 14px;
+      z-index: 40;
+      margin: 14px auto 0;
+      max-width: 1036px;
+      padding: 0 14px;
+    }
+    .nav-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 14px;
+      border-radius: 16px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(22px) saturate(160%);
+      -webkit-backdrop-filter: blur(22px) saturate(160%);
+      box-shadow: 0 10px 30px -12px rgba(0, 0, 0, 0.14);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+    }
+    .brand img {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      object-fit: cover;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+    .nav-links a {
+      padding: 6px 10px;
+      border-radius: 9px;
+      transition: background .15s, color .15s;
+    }
+    .nav-links a:hover {
+      background: var(--bg-pill);
+      color: var(--text);
+    }
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--bg-pill);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform .12s, background .15s;
+    }
+    .icon-btn:hover { background: var(--accent-soft); border-color: var(--accent); }
+    .btn-sm-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 13px;
+      border-radius: 9px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 12.5px;
+      font-weight: 600;
+      transition: background .15s, transform .12s;
+    }
+    .btn-sm-primary:hover { background: var(--accent-hover); transform: translateY(-1px); }
+
+    /* Hero */
+    .hero {
+      padding: 58px 0 36px;
+      text-align: center;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--muted);
+      backdrop-filter: blur(16px);
+      margin-bottom: 20px;
+    }
+    .badge-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--accent);
+      box-shadow: 0 0 10px var(--accent);
+    }
+    h1 {
+      font-size: clamp(36px, 5.5vw, 58px);
+      font-weight: 800;
+      letter-spacing: -0.035em;
+      line-height: 1.08;
+      max-width: 780px;
+      margin: 0 auto 16px;
+    }
+    .hero p.lead {
+      font-size: clamp(16px, 2vw, 19px);
+      color: var(--muted);
+      max-width: 650px;
+      margin: 0 auto 28px;
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      padding: 12px 22px;
+      border-radius: 13px;
+      background: var(--accent);
+      color: #fff;
+      font-weight: 650;
+      font-size: 15px;
+      box-shadow: 0 14px 32px -10px rgba(232, 111, 51, 0.55);
+      transition: background .15s, transform .12s;
+    }
+    .btn-primary:hover { background: var(--accent-hover); transform: translateY(-1px); }
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 20px;
+      border-radius: 13px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      font-weight: 600;
+      font-size: 15px;
+      backdrop-filter: blur(16px);
+      transition: border-color .15s, transform .12s;
+    }
+    .btn-secondary:hover { border-color: var(--accent); transform: translateY(-1px); }
+
+    .meta-note {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-bottom: 24px;
+    }
+
+    .agents-strip {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      margin: 0 auto 38px;
+      max-width: 720px;
+    }
+    .agent-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      font-weight: 500;
+    }
+    .agent-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+    }
+
+    /* Interactive Screenshot Stage */
+    .stage-wrap {
+      max-width: 960px;
+      margin: 0 auto;
+    }
+    .tabs {
+      display: inline-flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 4px;
+      padding: 4px;
+      border-radius: 12px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(16px);
+      margin-bottom: 20px;
+    }
+    .tab-btn {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: background .15s, color .15s;
+    }
+    .tab-btn.active {
+      background: var(--accent);
+      color: #fff;
+    }
+    .tab-btn:not(.active):hover {
+      background: var(--bg-pill);
+      color: var(--text);
+    }
+
+    .stage-box {
+      padding: clamp(16px, 3vw, 34px);
+      border-radius: 26px;
+      background:
+        radial-gradient(70% 80% at 20% 20%, rgba(232, 111, 51, 0.14), transparent 70%),
+        radial-gradient(70% 80% at 80% 80%, rgba(59, 130, 246, 0.14), transparent 70%),
+        var(--bg-card);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(20px);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    .shot-frame {
+      position: relative;
+      display: inline-block;
+      border-radius: 18px;
+      overflow: hidden;
+      box-shadow: 0 28px 60px -16px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.14);
+      transition: max-width .22s ease;
+    }
+    .shot-frame.wide { max-width: 760px; width: 100%; }
+    .shot-frame.compact { max-width: 390px; width: 100%; }
+    .shot-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    .traffic-lights {
+      position: absolute;
+      top: 15px;
+      left: 16px;
+      display: flex;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .traffic-lights span {
+      width: 11px;
+      height: 11px;
+      border-radius: 999px;
+      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.15);
+    }
+    .traffic-lights .tl-r { background: #ff5f57; }
+    .traffic-lights .tl-y { background: #febc2e; }
+    .traffic-lights .tl-g { background: #28c840; }
+    .shot-caption {
+      margin-top: 14px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    /* Bento Features */
+    section.section {
+      padding: 64px 0 16px;
+    }
+    .section-head {
+      text-align: center;
+      max-width: 620px;
+      margin: 0 auto 32px;
+    }
+    .section-head h2 {
+      font-size: clamp(24px, 3.2vw, 34px);
+      font-weight: 760;
+      letter-spacing: -0.025em;
+      margin-bottom: 8px;
+    }
+    .section-head p {
+      color: var(--muted);
+      font-size: 15px;
+    }
+
+    .bento {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .card {
+      padding: 22px 24px;
+      border-radius: 20px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(18px);
+    }
+    .card-kicker {
+      display: inline-block;
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--accent);
+      margin-bottom: 8px;
+    }
+    .card h3 {
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      margin-bottom: 8px;
+    }
+    .card p {
+      font-size: 14px;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+
+    /* Install Block */
+    .install-card {
+      padding: 28px;
+      border-radius: 22px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(18px);
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 24px;
+      align-items: center;
+    }
+    .steps-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      font-size: 14.5px;
+    }
+    .steps-list li {
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+    }
+    .step-num {
+      flex: 0 0 24px;
+      height: 24px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 12.5px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 1px;
+    }
+    .cmd-box {
+      padding: 16px;
+      border-radius: 14px;
+      background: var(--code-bg);
+      color: var(--code-text);
+      border: 1px solid var(--border);
+    }
+    .cmd-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: #9ca3af;
+      margin-bottom: 10px;
+    }
+    .cmd-line {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13.5px;
+      word-break: break-all;
+      color: #fb923c;
+    }
+    .copy-btn {
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: var(--accent); border-color: var(--accent); }
+
+    footer {
+      padding: 48px 0 40px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    footer a {
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    @media (max-width: 780px) {
+      .nav-links { display: none; }
+      .bento { grid-template-columns: 1fr; }
+      .install-card { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="ambient"></div>
+
+  <header>
+    <nav class="nav-bar">
+      <a href="#" class="brand">
+        <img src="/icon.png" alt="Toki Icon" />
+        <span>Toki</span>
+      </a>
+      <div class="nav-links">
+        <a href="#preview" data-i18n="nav_preview">Preview</a>
+        <a href="#features" data-i18n="nav_features">Features</a>
+        <a href="#install" data-i18n="nav_install">Install</a>
+        <a href="https://github.com/charlzyx/toki" target="_blank" rel="noreferrer">GitHub</a>
+      </div>
+      <div class="nav-actions">
+        <button class="icon-btn" id="langBtn" type="button">中文</button>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">◐</button>
+        <a class="btn-sm-primary" href="https://github.com/charlzyx/toki/releases/download/v0.1.0/toki-0.1.0.dmg" data-i18n="nav_dl">Download</a>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="badge">
+        <span class="badge-dot"></span>
+        <span data-i18n="badge">Pure Go · MyGo Native GPU UI · macOS Liquid Glass</span>
+      </div>
+      <h1 data-i18n="hero_title">All your AI coding tokens &amp; chats in one tiny glass bar.</h1>
+      <p class="lead" data-i18n="hero_lead">
+        Zero WebView. Native macOS menu bar popover &amp; standalone desktop window with daily heatmaps, smooth curves, model breakdowns, and instant ⌘K SQLite FTS5 session search.
+      </p>
+
+      <div class="cta-row">
+        <a class="btn-primary" href="https://github.com/charlzyx/toki/releases/download/v0.1.0/toki-0.1.0.dmg">
+          <span data-i18n="cta_dl">Download Toki v0.1.0 (.dmg)</span>
+        </a>
+        <a class="btn-secondary" href="https://github.com/charlzyx/toki" target="_blank" rel="noreferrer">
+          <span data-i18n="cta_gh">Star on GitHub</span>
+        </a>
+      </div>
+      <div class="meta-note" data-i18n="meta_note">
+        macOS Universal (Apple Silicon + Intel) · 15.0 MB · Open Source
+      </div>
+
+      <div class="agents-strip">
+        <span class="agent-pill"><span class="agent-dot" style="background:#e86f33"></span>Antigravity</span>
+        <span class="agent-pill"><span class="agent-dot" style="background:#10b981"></span>Codex</span>
+        <span class="agent-pill"><span class="agent-dot" style="background:#8b5cf6"></span>OMP</span>
+        <span class="agent-pill"><span class="agent-dot" style="background:#ec4899"></span>Pi</span>
+        <span class="agent-pill"><span class="agent-dot" style="background:#f59e0b"></span>Claude Code</span>
+        <span class="agent-pill"><span class="agent-dot" style="background:#06b6d4"></span>OpenCode</span>
+        <span class="agent-pill"><span class="agent-dot" style="background:#3b82f6"></span>Dots</span>
+      </div>
+
+      <div id="preview" class="stage-wrap">
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" type="button" data-tab="comfy" data-i18n="tab_comfy">Standalone Window</button>
+          <button class="tab-btn" type="button" data-tab="heat" data-i18n="tab_heat">Menu Bar · Heatmap</button>
+          <button class="tab-btn" type="button" data-tab="trend" data-i18n="tab_trend">Menu Bar · Curve</button>
+          <button class="tab-btn" type="button" data-tab="search" data-i18n="tab_search">⌘K Session Search</button>
+        </div>
+
+        <div class="stage-box">
+          <div class="shot-frame wide" id="shotFrame">
+            <div class="traffic-lights" id="trafficLights">
+              <span class="tl-r"></span><span class="tl-y"></span><span class="tl-g"></span>
+            </div>
+            <img id="shotImg" src="/screenshots/comfy-dashboard.png" alt="Toki screenshot" />
+          </div>
+          <div class="shot-caption" id="shotCaption">Standalone desktop window with native macOS traffic lights, 2-column dashboard &amp; whole-body smooth scroll</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="section-head">
+        <h2 data-i18n="feat_heading">Crafted to feel truly native</h2>
+        <p data-i18n="feat_sub">No Electron memory overhead. Built natively with Go and MyGo GPU surfaces.</p>
+      </div>
+
+      <div class="bento">
+        <div class="card">
+          <span class="card-kicker" data-i18n="f1_k">7 Coding Agents</span>
+          <h3 data-i18n="f1_t">Unified Local Telemetry</h3>
+          <p data-i18n="f1_d">Parses local logs from Antigravity, Codex (including .zst archives), OMP, Pi, Claude Code, OpenCode, and Dots. Track input, output, cache hit rate, streaks, and models at a glance.</p>
+        </div>
+
+        <div class="card">
+          <span class="card-kicker" data-i18n="f2_k">⌘K Full-Text Search</span>
+          <h3 data-i18n="f2_t">SQLite FTS5 + BM25 Ranking</h3>
+          <p data-i18n="f2_d">Automatic CJK/English tokenization prioritizing user prompts and assistant replies. Preview full conversation turns on demand and copy the exact CLI resume command with Enter.</p>
+        </div>
+
+        <div class="card">
+          <span class="card-kicker" data-i18n="f3_k">Dual Window UX</span>
+          <h3 data-i18n="f3_t">Popover + Standalone Window</h3>
+          <p data-i18n="f3_d">Keep a compact 404×570 menu bar card for quick checks, or pop it out into a resizable 780×700 window with native traffic lights, VibrancyGlass blur, and scrollbar-free whole-body scroll.</p>
+        </div>
+
+        <div class="card">
+          <span class="card-kicker" data-i18n="f4_k">Zero Cloud Upload</span>
+          <h3 data-i18n="f4_t">100% Local &amp; Fast</h3>
+          <p data-i18n="f4_d">All scanning, caching, and indexing run locally on your Mac with incremental mtime checks — cold refreshes across thousands of sessions finish in milliseconds.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="section">
+      <div class="section-head">
+        <h2 data-i18n="inst_heading">Install on macOS</h2>
+        <p data-i18n="inst_sub">Signed ad-hoc without Apple notarization — clear quarantine once after dragging to Applications.</p>
+      </div>
+
+      <div class="install-card">
+        <ol class="steps-list">
+          <li>
+            <span class="step-num">1</span>
+            <span data-i18n="inst_s1">Download <strong>toki-0.1.0.dmg</strong> from GitHub Releases and drag <strong>Toki.app</strong> into <code>/Applications</code>.</span>
+          </li>
+          <li>
+            <span class="step-num">2</span>
+            <span data-i18n="inst_s2">If macOS warns that the app is damaged or from an unidentified developer, run the <code>xattr -cr</code> command in Terminal once.</span>
+          </li>
+          <li>
+            <span class="step-num">3</span>
+            <span data-i18n="inst_s3">Launch <strong>Toki</strong> from Applications or Spotlight — it lives quietly in your menu bar and supports optional Dock visibility.</span>
+          </li>
+        </ol>
+
+        <div class="cmd-box">
+          <div class="cmd-top">
+            <span data-i18n="cmd_label">Terminal (one-time)</span>
+            <button class="copy-btn" id="copyBtn" type="button" data-i18n="copy">Copy</button>
+          </div>
+          <div class="cmd-line" id="xattrCmd">xattr -cr /Applications/Toki.app</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container">
+    <p>
+      <strong>Toki</strong> ·
+      <a href="https://github.com/charlzyx/toki" target="_blank" rel="noreferrer">GitHub</a> ·
+      <a href="https://github.com/charlzyx/toki/releases" target="_blank" rel="noreferrer">Releases</a>
+    </p>
+  </footer>
+
+  <script>
+    const i18n = {
+      en: {
+        nav_preview: "Preview",
+        nav_features: "Features",
+        nav_install: "Install",
+        nav_dl: "Download",
+        badge: "Pure Go · MyGo Native GPU UI · macOS Liquid Glass",
+        hero_title: "All your AI coding tokens & chats in one tiny glass bar.",
+        hero_lead: "Zero WebView. Native macOS menu bar popover & standalone desktop window with daily heatmaps, smooth curves, model breakdowns, and instant ⌘K SQLite FTS5 session search.",
+        cta_dl: "Download Toki v0.1.0 (.dmg)",
+        cta_gh: "Star on GitHub",
+        meta_note: "macOS Universal (Apple Silicon + Intel) · 15.0 MB · Open Source",
+        tab_comfy: "Standalone Window",
+        tab_heat: "Menu Bar · Heatmap",
+        tab_trend: "Menu Bar · Curve",
+        tab_search: "⌘K Session Search",
+        feat_heading: "Crafted to feel truly native",
+        feat_sub: "No Electron memory overhead. Built natively with Go and MyGo GPU surfaces.",
+        f1_k: "7 Coding Agents",
+        f1_t: "Unified Local Telemetry",
+        f1_d: "Parses local logs from Antigravity, Codex (including .zst archives), OMP, Pi, Claude Code, OpenCode, and Dots. Track input, output, cache hit rate, streaks, and models at a glance.",
+        f2_k: "⌘K Full-Text Search",
+        f2_t: "SQLite FTS5 + BM25 Ranking",
+        f2_d: "Automatic CJK/English tokenization prioritizing user prompts and assistant replies. Preview full conversation turns on demand and copy the exact CLI resume command with Enter.",
+        f3_k: "Dual Window UX",
+        f3_t: "Popover + Standalone Window",
+        f3_d: "Keep a compact 404×570 menu bar card for quick checks, or pop it out into a resizable 780×700 window with native traffic lights, VibrancyGlass blur, and scrollbar-free whole-body scroll.",
+        f4_k: "Zero Cloud Upload",
+        f4_t: "100% Local & Fast",
+        f4_d: "All scanning, caching, and indexing run locally on your Mac with incremental mtime checks — cold refreshes across thousands of sessions finish in milliseconds.",
+        inst_heading: "Install on macOS",
+        inst_sub: "Signed ad-hoc without Apple notarization — clear quarantine once after dragging to Applications.",
+        inst_s1: "Download <strong>toki-0.1.0.dmg</strong> from GitHub Releases and drag <strong>Toki.app</strong> into <code>/Applications</code>.",
+        inst_s2: "If macOS warns that the app is damaged or from an unidentified developer, run <code>xattr -cr</code> in Terminal once.",
+        inst_s3: "Launch <strong>Toki</strong> from Applications or Spotlight — it lives quietly in your menu bar and supports optional Dock visibility.",
+        cmd_label: "Terminal (one-time)",
+        copy: "Copy",
+        copied: "Copied!"
+      },
+      zh: {
+        nav_preview: "界面预览",
+        nav_features: "核心特性",
+        nav_install: "安装说明",
+        nav_dl: "下载",
+        badge: "纯 Go + MyGo 原生 GPU 渲染 · macOS 液态玻璃",
+        hero_title: "在一个原生玻璃浮窗里，看清所有 AI Coding 用量与对话。",
+        hero_lead: "零 WebView。同时支持菜单栏紧凑卡片与独立舒适窗口，内置活跃热力图、趋势曲线、模型用量排行，以及 ⌘K SQLite FTS5 全文会话检索。",
+        cta_dl: "下载 Toki v0.1.0 (.dmg)",
+        cta_gh: "GitHub 仓库",
+        meta_note: "macOS 通用包 (Apple Silicon + Intel) · 15.0 MB · 开源",
+        tab_comfy: "独立舒适窗口",
+        tab_heat: "菜单栏 · 热力图",
+        tab_trend: "菜单栏 · 趋势曲线",
+        tab_search: "⌘K 会话搜索",
+        feat_heading: "为 macOS 原生质感而生",
+        feat_sub: "无 Electron 内存包袱，纯 Go 驱动 MyGo GPU 原生绘制。",
+        f1_k: "7 款 Coding Agent",
+        f1_t: "多端用量一屏汇总",
+        f1_d: "本地解析 Antigravity、Codex（含 .zst 归档解包）、OMP、Pi、Claude Code、OpenCode、Dots，缓存命中率、连续活跃天数与模型榜单直观呈现。",
+        f2_k: "⌘K 全文检索",
+        f2_t: "SQLite FTS5 + BM25 排序",
+        f2_d: "支持中英文自动分词，用户提问与 AI 回复权重优先；支持按相关/最近/用量排序、对话正文按需预览与 Enter 一键复制 CLI 恢复命令。",
+        f3_k: "双窗口交互",
+        f3_t: "菜单栏浮窗 + 独立桌面窗口",
+        f3_d: "平时 404×570 菜单栏轻巧查看；需要细看时展开为带原生红绿灯、可自由缩放的 780×700 独立窗口，支持顶栏拖动与主体隐藏滚动条丝滑滚动。",
+        f4_k: "数据不出本机",
+        f4_t: "100% 本地扫描与毫秒刷新",
+        f4_d: "全量扫描、解包缓存与增量 FTS5 索引均在本地完成，数千会话秒级增量同步，无任何云端上传。",
+        inst_heading: "macOS 安装说明",
+        inst_sub: "本地 ad-hoc 签名未经过 Apple 公证，首次放入「应用程序」后清除一次隔离属性即可。",
+        inst_s1: "从 GitHub Releases 下载 <strong>toki-0.1.0.dmg</strong>，打开并将 <strong>Toki.app</strong> 拖入 <code>/Applications</code>。",
+        inst_s2: "若打开时系统提示“已损坏，无法打开”或无法验证开发者，在终端执行一次右侧的 <code>xattr -cr</code> 命令。",
+        inst_s3: "启动 <strong>Toki</strong>：默认常驻顶部菜单栏，可右键菜单栏图标切到独立窗口或开启 Dock 图标。",
+        cmd_label: "终端执行（仅首次）",
+        copy: "复制",
+        copied: "已复制!"
+      }
+    };
+
+    const tabsData = {
+      comfy: {
+        src: "/screenshots/comfy-dashboard.png",
+        cls: "wide",
+        tl: true,
+        cap_en: "Standalone desktop window with native macOS traffic lights, 2-column dashboard & whole-body smooth scroll",
+        cap_zh: "带原生红绿灯的独立舒适窗口：支持自由缩放、顶栏拖动与隐藏滚动条整体顺滑浏览"
+      },
+      heat: {
+        src: "/screenshots/compact-heat.png",
+        cls: "compact",
+        tl: false,
+        cap_en: "Menu bar popover (Light mode) with 22-week activity heatmap, hover tooltip & client filter",
+        cap_zh: "菜单栏紧凑卡片（浅色跟随系统）：22 周热力图、悬停详情与多客户端一键切换"
+      },
+      trend: {
+        src: "/screenshots/compact-trend.png",
+        cls: "compact",
+        tl: false,
+        cap_en: "Menu bar popover (Dark mode) switched to smooth cubic curve trend view",
+        cap_zh: "菜单栏紧凑卡片（深色模式）：平滑趋势曲线视图与模型排行自然露头提示"
+      },
+      search: {
+        src: "/screenshots/compact-search.png",
+        cls: "compact",
+        tl: false,
+        cap_en: "⌘K instant session search backed by local SQLite FTS5 + BM25 ranking & resume command copy",
+        cap_zh: "⌘K 会话全文检索：本地 SQLite FTS5 + BM25 排序、一键复制 CLI 恢复命令或打开目录"
+      }
+    };
+
+    let curLang = (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
+    let curTab = "comfy";
+
+    const sysDark = window.matchMedia("(prefers-color-scheme: dark)");
+    let theme = localStorage.getItem("toki_theme") || (sysDark.matches ? "dark" : "light");
+
+    function applyTheme() {
+      document.documentElement.setAttribute("data-theme", theme);
+      document.getElementById("themeBtn").textContent = theme === "dark" ? "☀" : "☾";
+    }
+
+    function applyLang() {
+      const dict = i18n[curLang];
+      document.documentElement.lang = curLang === "zh" ? "zh-CN" : "en";
+      document.getElementById("langBtn").textContent = curLang === "zh" ? "EN" : "中文";
+      document.querySelectorAll("[data-i18n]").forEach((el) => {
+        const key = el.getAttribute("data-i18n");
+        if (dict[key]) el.innerHTML = dict[key];
+      });
+      applyTab(curTab);
+    }
+
+    function applyTab(name) {
+      curTab = name;
+      const item = tabsData[name];
+      document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.getAttribute("data-tab") === name);
+      });
+      const frame = document.getElementById("shotFrame");
+      frame.className = "shot-frame " + item.cls;
+      document.getElementById("trafficLights").style.display = item.tl ? "flex" : "none";
+      document.getElementById("shotImg").src = item.src;
+      document.getElementById("shotCaption").textContent = curLang === "zh" ? item.cap_zh : item.cap_en;
+    }
+
+    document.getElementById("themeBtn").addEventListener("click", () => {
+      theme = theme === "dark" ? "light" : "dark";
+      localStorage.setItem("toki_theme", theme);
+      applyTheme();
+    });
+
+    document.getElementById("langBtn").addEventListener("click", () => {
+      curLang = curLang === "en" ? "zh" : "en";
+      applyLang();
+    });
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applyTab(btn.getAttribute("data-tab")));
+    });
+
+    document.getElementById("copyBtn").addEventListener("click", async () => {
+      const text = document.getElementById("xattrCmd").textContent.trim();
+      try {
+        await navigator.clipboard.writeText(text);
+        const b = document.getElementById("copyBtn");
+        b.textContent = i18n[curLang].copied;
+        setTimeout(() => { b.textContent = i18n[curLang].copy; }, 1600);
+      } catch (_) {}
+    });
+
+    applyTheme();
+    applyLang();
+  </script>
+</body>
+</html>

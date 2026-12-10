@@ -501,6 +501,7 @@ func TestRenderVisualPreviews(t *testing.T) {
 	snap := stats.BuildSnapshotFromEventsWithMeta(events, 120, 0, now, 28*time.Millisecond, meta)
 
 	savePNG := func(tt *ui.Tester, name string) {
+		tt.SetScale(2)
 		tt.Frame()
 		f, err := os.Create(filepath.Join(outDir, name))
 		if err != nil {

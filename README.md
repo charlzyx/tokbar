@@ -1,8 +1,38 @@
-# Toki
-
-原生 macOS 菜单栏 & 独立窗口工具，用于本地统计多款 AI Coding Agent 的 Token 消耗，并支持 `⌘K` 全局会话全文检索。
+<div align="center">
+  <img src="resources/icon.png" width="84" height="84" alt="Toki App Icon" />
+  <h1>Toki</h1>
+  <p>原生 macOS 菜单栏 &amp; 独立窗口 AI Coding Agent Token 统计与 <code>⌘K</code> 会话检索工具</p>
+  <p>
+    <a href="https://toki-mac.pages.dev"><strong>官网主页</strong></a>
+    ·
+    <a href="https://github.com/charlzyx/toki/releases"><strong>下载 DMG</strong></a>
+  </p>
+</div>
 
 基于纯 Go + [MyGo](https://mygo.run) 原生 GPU 渲染（零 WebView），支持系统级 `VibrancyGlass` 液态玻璃与浅色/深色自动跟随。
+
+## 界面预览
+
+<p align="center">
+  <img src="site/screenshots/comfy-dashboard.png" width="760" alt="Toki 独立舒适窗口" />
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="site/screenshots/compact-heat.png" alt="菜单栏紧凑卡片 · 热力图（浅色）" /><br />
+      <sub>菜单栏卡片 · 热力图</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="site/screenshots/compact-trend.png" alt="菜单栏紧凑卡片 · 趋势曲线（深色）" /><br />
+      <sub>菜单栏卡片 · 曲线视图</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="site/screenshots/compact-search.png" alt="⌘K 全文会话搜索" /><br />
+      <sub>⌘K 会话全文检索</sub>
+    </td>
+  </tr>
+</table>
 
 ## 主要特性
 
