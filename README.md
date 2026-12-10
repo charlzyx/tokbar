@@ -14,7 +14,7 @@
 ## 界面预览
 
 <p align="center">
-  <img src="site/screenshots/comfy-dashboard.png" width="760" alt="TokBar 独立舒适窗口" />
+  <img src="site/screenshots/comfy-dashboard.png" width="780" alt="TokBar 独立舒适窗口" />
 </p>
 
 <table>
