@@ -3,6 +3,7 @@ package stats
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -47,23 +49,27 @@ type SearchResult struct {
 
 // SearchIndex manages the persistent SQLite FTS5 + BM25 index for all local agent sessions.
 type SearchIndex struct {
-	db      *sql.DB
-	dbPath  string
-	writeMu sync.Mutex
+	db            *sql.DB
+	dbPath        string
+	legacyV1Path  string
+	writeMu       sync.Mutex
+	cachedIndexed atomic.Int64
+	cachedTotal   atomic.Int64
+	statsLoaded   atomic.Bool
 }
 
 const (
-	searchSchemaVersion = "1"
+	searchSchemaVersion = "2"
 	maxIndexedBodyBytes = 16 * 1024
 )
 
-// DefaultSearchIndexPath returns ~/Library/Caches/agycount/search_index_v1.sqlite.
+// DefaultSearchIndexPath returns ~/Library/Caches/agycount/search_index_v2.sqlite.
 func DefaultSearchIndexPath() string {
 	dir, err := os.UserCacheDir()
 	if err != nil || dir == "" {
 		dir = os.TempDir()
 	}
-	return filepath.Join(dir, "agycount", "search_index_v1.sqlite")
+	return filepath.Join(dir, "agycount", "search_index_v2.sqlite")
 }
 
 // OpenDefaultSearchIndex opens or initializes the default persistent FTS5 index DB.
@@ -76,7 +82,8 @@ func OpenSearchIndex(dbPath string) (*SearchIndex, error) {
 	if dbPath == "" {
 		dbPath = ":memory:"
 	}
-	if dbPath != ":memory:" {
+	isMem := dbPath == ":memory:" || strings.Contains(dbPath, ":memory:")
+	if !isMem {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 			return nil, err
 		}
@@ -86,7 +93,7 @@ func OpenSearchIndex(dbPath string) (*SearchIndex, error) {
 	if err != nil {
 		return nil, err
 	}
-	if dbPath == ":memory:" || strings.Contains(dbPath, ":memory:") {
+	if isMem {
 		db.SetMaxOpenConns(1)
 	} else {
 		db.SetMaxOpenConns(4)
@@ -95,11 +102,13 @@ func OpenSearchIndex(dbPath string) (*SearchIndex, error) {
 	pragmas := []string{
 		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA temp_store = MEMORY;",
+		"PRAGMA cache_size = -16384;",
 	}
-	if dbPath != ":memory:" {
+	if !isMem {
 		pragmas = append(pragmas,
 			"PRAGMA journal_mode = WAL;",
 			"PRAGMA synchronous = NORMAL;",
+			"PRAGMA journal_size_limit = 33554432;",
 		)
 	}
 	for _, p := range pragmas {
@@ -109,11 +118,22 @@ func OpenSearchIndex(dbPath string) (*SearchIndex, error) {
 		}
 	}
 
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS index_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);`); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
+	var existingVer string
+	_ = db.QueryRow(`SELECT v FROM index_meta WHERE k = 'schema_version'`).Scan(&existingVer)
+	if existingVer != "" && existingVer != searchSchemaVersion {
+		_, _ = db.Exec(`
+			DROP TABLE IF EXISTS sessions_fts;
+			DROP TABLE IF EXISTS sessions_body;
+			DROP TABLE IF EXISTS sessions_doc;
+		`)
+	}
+
 	schema := `
-	CREATE TABLE IF NOT EXISTS index_meta (
-		k TEXT PRIMARY KEY,
-		v TEXT NOT NULL
-	);
 	CREATE TABLE IF NOT EXISTS sessions_doc (
 		doc_id       INTEGER PRIMARY KEY,
 		conv_key     TEXT UNIQUE NOT NULL,
@@ -124,8 +144,6 @@ func OpenSearchIndex(dbPath string) (*SearchIndex, error) {
 		cwd          TEXT NOT NULL,
 		model        TEXT NOT NULL,
 		source_path  TEXT NOT NULL,
-		user_raw     TEXT NOT NULL,
-		agent_raw    TEXT NOT NULL,
 		responses    INTEGER NOT NULL,
 		input_tok    INTEGER NOT NULL,
 		output_tok   INTEGER NOT NULL,
@@ -139,8 +157,16 @@ func OpenSearchIndex(dbPath string) (*SearchIndex, error) {
 		body_stamp   TEXT NOT NULL,
 		body_indexed INTEGER NOT NULL DEFAULT 0
 	);
+	CREATE TABLE IF NOT EXISTS sessions_body (
+		doc_id    INTEGER PRIMARY KEY,
+		user_raw  TEXT NOT NULL,
+		agent_raw TEXT NOT NULL
+	);
 	CREATE INDEX IF NOT EXISTS idx_sessions_doc_body ON sessions_doc(body_indexed, last_ts DESC);
-	CREATE INDEX IF NOT EXISTS idx_sessions_doc_source_ts ON sessions_doc(source, last_ts DESC);
+	CREATE INDEX IF NOT EXISTS idx_sessions_doc_ts ON sessions_doc(last_ts DESC, total_tokens DESC);
+	CREATE INDEX IF NOT EXISTS idx_sessions_doc_tokens ON sessions_doc(total_tokens DESC, last_ts DESC);
+	CREATE INDEX IF NOT EXISTS idx_sessions_doc_source_ts ON sessions_doc(source, last_ts DESC, total_tokens DESC);
+	CREATE INDEX IF NOT EXISTS idx_sessions_doc_source_tokens ON sessions_doc(source, total_tokens DESC, last_ts DESC);
 	CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
 		conv_key UNINDEXED,
 		user_text,
@@ -155,7 +181,21 @@ func OpenSearchIndex(dbPath string) (*SearchIndex, error) {
 	}
 	_, _ = db.Exec(`INSERT OR REPLACE INTO index_meta(k, v) VALUES ('schema_version', ?)`, searchSchemaVersion)
 
-	return &SearchIndex{db: db, dbPath: dbPath}, nil
+	var legacyV1 string
+	if !isMem && filepath.Base(dbPath) == "search_index_v2.sqlite" {
+		cand := filepath.Join(filepath.Dir(dbPath), "search_index_v1.sqlite")
+		if _, stErr := os.Stat(cand); stErr == nil {
+			legacyV1 = cand
+		}
+	}
+
+	idx := &SearchIndex{
+		db:           db,
+		dbPath:       dbPath,
+		legacyV1Path: legacyV1,
+	}
+	_, _, _ = idx.refreshStats()
+	return idx, nil
 }
 
 // Close closes the underlying SQLite connection safely.
@@ -168,13 +208,28 @@ func (idx *SearchIndex) Close() error {
 	return idx.db.Close()
 }
 
-// Stats returns (indexedBodies, totalDocs).
-func (idx *SearchIndex) Stats() (indexedBodies int, totalDocs int, err error) {
+func (idx *SearchIndex) refreshStats() (indexedBodies int, totalDocs int, err error) {
 	if idx == nil || idx.db == nil {
 		return 0, 0, nil
 	}
 	err = idx.db.QueryRow(`SELECT coalesce(sum(body_indexed), 0), count(*) FROM sessions_doc`).Scan(&indexedBodies, &totalDocs)
+	if err == nil {
+		idx.cachedIndexed.Store(int64(indexedBodies))
+		idx.cachedTotal.Store(int64(totalDocs))
+		idx.statsLoaded.Store(true)
+	}
 	return indexedBodies, totalDocs, err
+}
+
+// Stats returns cached (indexedBodies, totalDocs) without scanning SQLite on hot query paths.
+func (idx *SearchIndex) Stats() (indexedBodies int, totalDocs int, err error) {
+	if idx == nil || idx.db == nil {
+		return 0, 0, nil
+	}
+	if idx.statsLoaded.Load() {
+		return int(idx.cachedIndexed.Load()), int(idx.cachedTotal.Load()), nil
+	}
+	return idx.refreshStats()
 }
 
 func isASCIIWordRune(r rune) bool {
@@ -226,6 +281,9 @@ func SegmentForFTS(s string) string {
 				out.WriteRune(hanBuf[i])
 				out.WriteRune(hanBuf[i+1])
 			}
+			// Emit trailing rune so 1-char CJK prefix queries ("图"*) hit FTS5 directly without LIKE table scans.
+			writeSep()
+			out.WriteRune(hanBuf[n-1])
 		}
 		hanBuf = hanBuf[:0]
 	}
@@ -359,8 +417,6 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 		return 0, 0, nil
 	}
 
-	agyBodies := readAgyFTSBodies(agyDirs)
-
 	idx.writeMu.Lock()
 	defer idx.writeMu.Unlock()
 
@@ -369,22 +425,73 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 		metaSig     string
 		bodyStamp   string
 		bodyIndexed int
-		userRaw     string
-		agentRaw    string
 	}
 	existing := make(map[string]existingRow, len(snap.Sessions))
-	rows, err := idx.db.Query(`SELECT doc_id, conv_key, meta_sig, body_stamp, body_indexed, user_raw, agent_raw FROM sessions_doc`)
+	rows, err := idx.db.Query(`SELECT doc_id, conv_key, meta_sig, body_stamp, body_indexed FROM sessions_doc`)
 	if err != nil {
 		return 0, 0, err
 	}
 	for rows.Next() {
 		var convKey string
 		var r existingRow
-		if err := rows.Scan(&r.docID, &convKey, &r.metaSig, &r.bodyStamp, &r.bodyIndexed, &r.userRaw, &r.agentRaw); err == nil {
+		if err := rows.Scan(&r.docID, &convKey, &r.metaSig, &r.bodyStamp, &r.bodyIndexed); err == nil {
 			existing[convKey] = r
 		}
 	}
 	_ = rows.Close()
+
+	seen := make(map[string]struct{}, len(snap.Sessions))
+	needAgyBodies := false
+	hasDiff := false
+	for _, s := range snap.Sessions {
+		seen[s.ConvKey] = struct{}{}
+		ex, exists := existing[s.ConvKey]
+		if !exists {
+			hasDiff = true
+			if s.Source == SourceAgy {
+				needAgyBodies = true
+			}
+			continue
+		}
+		if s.Source == SourceAgy && ex.bodyIndexed == 0 {
+			needAgyBodies = true
+		}
+		if ex.metaSig != computeMetaSig(s) || ex.bodyStamp != sessionBodyStamp(s) {
+			hasDiff = true
+			if s.Source == SourceAgy {
+				needAgyBodies = true
+			}
+		}
+	}
+	if !hasDiff {
+		for ck := range existing {
+			if _, ok := seen[ck]; !ok {
+				hasDiff = true
+				break
+			}
+		}
+	}
+
+	var agyBodies map[string][2]string
+	if needAgyBodies && len(agyDirs) > 0 {
+		agyBodies = readAgyFTSBodies(agyDirs)
+		if !hasDiff && len(agyBodies) > 0 {
+			for _, s := range snap.Sessions {
+				if s.Source == SourceAgy && s.SessionID != "" {
+					if ex, ok := existing[s.ConvKey]; ok && ex.bodyIndexed == 0 {
+						if _, hasBody := agyBodies[s.SessionID]; hasBody {
+							hasDiff = true
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if !hasDiff {
+		return idx.Stats()
+	}
 
 	tx, err := idx.db.Begin()
 	if err != nil {
@@ -396,17 +503,17 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 		}
 	}()
 
-	seen := make(map[string]struct{}, len(snap.Sessions))
-	for _, s := range snap.Sessions {
-		seen[s.ConvKey] = struct{}{}
-	}
-
 	// Remove sessions that no longer exist on disk.
 	delFTS, err := tx.Prepare(`DELETE FROM sessions_fts WHERE rowid = ?`)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer delFTS.Close()
+	delBody, err := tx.Prepare(`DELETE FROM sessions_body WHERE doc_id = ?`)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer delBody.Close()
 	delDoc, err := tx.Prepare(`DELETE FROM sessions_doc WHERE doc_id = ?`)
 	if err != nil {
 		return 0, 0, err
@@ -418,6 +525,9 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 			if _, err = delFTS.Exec(ex.docID); err != nil {
 				return 0, 0, err
 			}
+			if _, err = delBody.Exec(ex.docID); err != nil {
+				return 0, 0, err
+			}
 			if _, err = delDoc.Exec(ex.docID); err != nil {
 				return 0, 0, err
 			}
@@ -427,9 +537,9 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 	insDoc, err := tx.Prepare(`
 		INSERT INTO sessions_doc(
 			conv_key, source, session_id, title, preview, cwd, model, source_path,
-			user_raw, agent_raw, responses, input_tok, output_tok, cache_read, cache_write,
+			responses, input_tok, output_tok, cache_read, cache_write,
 			total_only, total_tokens, first_ts, last_ts, meta_sig, body_stamp, body_indexed
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -438,7 +548,7 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 	updDoc, err := tx.Prepare(`
 		UPDATE sessions_doc SET
 			source = ?, session_id = ?, title = ?, preview = ?, cwd = ?, model = ?, source_path = ?,
-			user_raw = ?, agent_raw = ?, responses = ?, input_tok = ?, output_tok = ?, cache_read = ?,
+			responses = ?, input_tok = ?, output_tok = ?, cache_read = ?,
 			cache_write = ?, total_only = ?, total_tokens = ?, first_ts = ?, last_ts = ?,
 			meta_sig = ?, body_stamp = ?, body_indexed = ?
 		WHERE doc_id = ?`)
@@ -446,6 +556,18 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 		return 0, 0, err
 	}
 	defer updDoc.Close()
+
+	selBody, err := tx.Prepare(`SELECT user_raw, agent_raw FROM sessions_body WHERE doc_id = ?`)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer selBody.Close()
+
+	upsertBody, err := tx.Prepare(`INSERT OR REPLACE INTO sessions_body(doc_id, user_raw, agent_raw) VALUES (?, ?, ?)`)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer upsertBody.Close()
 
 	insFTS, err := tx.Prepare(`
 		INSERT INTO sessions_fts(rowid, conv_key, user_text, agent_text, title_text, meta_text)
@@ -462,7 +584,7 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 
 		var agyPair [2]string
 		hasAgyBody := false
-		if s.Source == SourceAgy && s.SessionID != "" {
+		if s.Source == SourceAgy && s.SessionID != "" && len(agyBodies) > 0 {
 			agyPair, hasAgyBody = agyBodies[s.SessionID]
 		}
 
@@ -473,9 +595,11 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 			}
 		}
 
-		userRaw := ex.userRaw
-		agentRaw := ex.agentRaw
+		var userRaw, agentRaw string
 		bodyIndexed := ex.bodyIndexed
+		if exists && ex.bodyStamp == curStamp && !hasAgyBody {
+			_ = selBody.QueryRow(ex.docID).Scan(&userRaw, &agentRaw)
+		}
 
 		switch {
 		case hasAgyBody:
@@ -502,7 +626,7 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 			docID = ex.docID
 			if _, err = updDoc.Exec(
 				string(s.Source), s.SessionID, s.Title, s.Preview, s.CWD, s.Model, s.SourcePath,
-				userRaw, agentRaw, s.Responses, s.Input, s.Output, s.CacheRead,
+				s.Responses, s.Input, s.Output, s.CacheRead,
 				s.CacheWrite, s.TotalOnly, s.TotalTokens, s.FirstTS, s.LastTS,
 				metaSig, curStamp, bodyIndexed, docID,
 			); err != nil {
@@ -514,7 +638,7 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 		} else {
 			res, iErr := insDoc.Exec(
 				s.ConvKey, string(s.Source), s.SessionID, s.Title, s.Preview, s.CWD, s.Model, s.SourcePath,
-				userRaw, agentRaw, s.Responses, s.Input, s.Output, s.CacheRead, s.CacheWrite,
+				s.Responses, s.Input, s.Output, s.CacheRead, s.CacheWrite,
 				s.TotalOnly, s.TotalTokens, s.FirstTS, s.LastTS, metaSig, curStamp, bodyIndexed,
 			)
 			if iErr != nil {
@@ -524,6 +648,10 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 			if err != nil {
 				return 0, 0, err
 			}
+		}
+
+		if _, err = upsertBody.Exec(docID, userRaw, agentRaw); err != nil {
+			return 0, 0, err
 		}
 
 		if _, err = insFTS.Exec(
@@ -542,26 +670,87 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 		return 0, 0, err
 	}
 
-	return idx.Stats()
+	return idx.refreshStats()
+}
+
+type jobItem struct {
+	docID      int64
+	convKey    string
+	source     SourceKey
+	sessionID  string
+	title      string
+	preview    string
+	cwd        string
+	model      string
+	sourcePath string
+	stamp      string
+}
+
+func loadLegacyV1Bodies(v1Path string, jobs []jobItem) map[string][2]string {
+	if v1Path == "" || len(jobs) == 0 {
+		return nil
+	}
+	if _, err := os.Stat(v1Path); err != nil {
+		return nil
+	}
+	db, err := sql.Open("sqlite", v1Path)
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+	_, _ = db.Exec("PRAGMA query_only = ON;")
+	_, _ = db.Exec("PRAGMA busy_timeout = 1000;")
+
+	stampByKey := make(map[string]string, len(jobs))
+	placeholders := make([]string, len(jobs))
+	args := make([]any, len(jobs))
+	for i, j := range jobs {
+		stampByKey[j.convKey] = j.stamp
+		placeholders[i] = "?"
+		args[i] = j.convKey
+	}
+
+	rows, err := db.Query(
+		`SELECT conv_key, body_stamp, user_raw, agent_raw FROM sessions_doc WHERE body_indexed = 1 AND conv_key IN (`+strings.Join(placeholders, ",")+`)`,
+		args...,
+	)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	out := make(map[string][2]string, len(jobs))
+	for rows.Next() {
+		var ck, stamp, uRaw, aRaw string
+		if rows.Scan(&ck, &stamp, &uRaw, &aRaw) == nil {
+			if wantStamp, ok := stampByKey[ck]; ok && wantStamp == stamp {
+				out[ck] = [2]string{uRaw, aRaw}
+			}
+		}
+	}
+	return out
+}
+
+func (idx *SearchIndex) cleanupLegacyV1AndCheckpoint() {
+	idx.writeMu.Lock()
+	v1 := idx.legacyV1Path
+	idx.legacyV1Path = ""
+	if idx.db != nil && idx.dbPath != ":memory:" && !strings.Contains(idx.dbPath, ":memory:") {
+		_, _ = idx.db.Exec("PRAGMA wal_checkpoint(PASSIVE);")
+	}
+	idx.writeMu.Unlock()
+
+	if v1 != "" {
+		_ = os.Remove(v1)
+		_ = os.Remove(v1 + "-wal")
+		_ = os.Remove(v1 + "-shm")
+	}
 }
 
 // IndexBodyBatch extracts full User + Agent text for up to maxSessions unindexed docs (newest first).
 func (idx *SearchIndex) IndexBodyBatch(maxSessions int) (processed int, remaining int, err error) {
 	if idx == nil || idx.db == nil || maxSessions <= 0 {
 		return 0, 0, nil
-	}
-
-	type jobItem struct {
-		docID      int64
-		convKey    string
-		source     SourceKey
-		sessionID  string
-		title      string
-		preview    string
-		cwd        string
-		model      string
-		sourcePath string
-		stamp      string
 	}
 
 	rows, err := idx.db.Query(`
@@ -585,9 +774,18 @@ func (idx *SearchIndex) IndexBodyBatch(maxSessions int) (processed int, remainin
 	_ = rows.Close()
 
 	if len(jobs) == 0 {
-		_ = idx.db.QueryRow(`SELECT count(*) FROM sessions_doc WHERE body_indexed = 0`).Scan(&remaining)
+		indexed, total, _ := idx.refreshStats()
+		remaining = max(0, total-indexed)
+		if remaining == 0 {
+			idx.cleanupLegacyV1AndCheckpoint()
+		}
 		return 0, remaining, nil
 	}
+
+	idx.writeMu.Lock()
+	v1Path := idx.legacyV1Path
+	idx.writeMu.Unlock()
+	v1Cached := loadLegacyV1Bodies(v1Path, jobs)
 
 	type jobResult struct {
 		job      jobItem
@@ -595,74 +793,105 @@ func (idx *SearchIndex) IndexBodyBatch(maxSessions int) (processed int, remainin
 		agentRaw string
 	}
 
-	workers := min(runtime.NumCPU(), 3)
-	if workers < 1 {
-		workers = 1
-	}
-	jobCh := make(chan jobItem, len(jobs))
-	resCh := make(chan jobResult, len(jobs))
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := range jobCh {
-				uRaw, aRaw := extractSessionBodies(j.source, j.sourcePath, j.sessionID)
-				if uRaw == "" && j.preview != "" {
-					uRaw = capHeadTail(j.preview, maxIndexedBodyBytes)
-				}
-				resCh <- jobResult{job: j, userRaw: uRaw, agentRaw: aRaw}
-			}
-		}()
-	}
-	for _, j := range jobs {
-		jobCh <- j
-	}
-	close(jobCh)
-	wg.Wait()
-	close(resCh)
-
 	results := make([]jobResult, 0, len(jobs))
-	for r := range resCh {
-		results = append(results, r)
+	var pendingJobs []jobItem
+	for _, j := range jobs {
+		if pair, ok := v1Cached[j.convKey]; ok {
+			uRaw, aRaw := pair[0], pair[1]
+			if uRaw == "" && j.preview != "" {
+				uRaw = capHeadTail(j.preview, maxIndexedBodyBytes)
+			}
+			results = append(results, jobResult{job: j, userRaw: uRaw, agentRaw: aRaw})
+		} else {
+			pendingJobs = append(pendingJobs, j)
+		}
+	}
+
+	if len(pendingJobs) > 0 {
+		workers := min(runtime.NumCPU(), 3)
+		if workers < 1 {
+			workers = 1
+		}
+		jobCh := make(chan jobItem, len(pendingJobs))
+		resCh := make(chan jobResult, len(pendingJobs))
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := range jobCh {
+					uRaw, aRaw := extractSessionBodies(j.source, j.sourcePath, j.sessionID)
+					if uRaw == "" && j.preview != "" {
+						uRaw = capHeadTail(j.preview, maxIndexedBodyBytes)
+					}
+					resCh <- jobResult{job: j, userRaw: uRaw, agentRaw: aRaw}
+				}
+			}()
+		}
+		for _, j := range pendingJobs {
+			jobCh <- j
+		}
+		close(jobCh)
+		wg.Wait()
+		close(resCh)
+
+		for r := range resCh {
+			results = append(results, r)
+		}
 	}
 
 	idx.writeMu.Lock()
-	defer idx.writeMu.Unlock()
-
 	tx, err := idx.db.Begin()
 	if err != nil {
+		idx.writeMu.Unlock()
 		return 0, 0, err
 	}
+	commitOK := false
 	defer func() {
-		if err != nil {
+		if !commitOK {
 			_ = tx.Rollback()
 		}
 	}()
 
-	updDoc, err := tx.Prepare(`UPDATE sessions_doc SET user_raw = ?, agent_raw = ?, body_indexed = 1 WHERE doc_id = ?`)
+	updDoc, err := tx.Prepare(`UPDATE sessions_doc SET body_indexed = 1 WHERE doc_id = ?`)
 	if err != nil {
+		idx.writeMu.Unlock()
 		return 0, 0, err
 	}
 	defer updDoc.Close()
 
+	upsertBody, err := tx.Prepare(`INSERT OR REPLACE INTO sessions_body(doc_id, user_raw, agent_raw) VALUES (?, ?, ?)`)
+	if err != nil {
+		idx.writeMu.Unlock()
+		return 0, 0, err
+	}
+	defer upsertBody.Close()
+
 	delFTS, err := tx.Prepare(`DELETE FROM sessions_fts WHERE rowid = ?`)
 	if err != nil {
+		idx.writeMu.Unlock()
 		return 0, 0, err
 	}
 	defer delFTS.Close()
 
 	insFTS, err := tx.Prepare(`INSERT INTO sessions_fts(rowid, conv_key, user_text, agent_text, title_text, meta_text) VALUES (?, ?, ?, ?, ?, ?)`)
 	if err != nil {
+		idx.writeMu.Unlock()
 		return 0, 0, err
 	}
 	defer insFTS.Close()
 
 	for _, r := range results {
-		if _, err = updDoc.Exec(r.userRaw, r.agentRaw, r.job.docID); err != nil {
+		if _, err = updDoc.Exec(r.job.docID); err != nil {
+			idx.writeMu.Unlock()
+			return 0, 0, err
+		}
+		if _, err = upsertBody.Exec(r.job.docID, r.userRaw, r.agentRaw); err != nil {
+			idx.writeMu.Unlock()
 			return 0, 0, err
 		}
 		if _, err = delFTS.Exec(r.job.docID); err != nil {
+			idx.writeMu.Unlock()
 			return 0, 0, err
 		}
 		metaStr := buildMetaText(SessionInfo{
@@ -679,23 +908,39 @@ func (idx *SearchIndex) IndexBodyBatch(maxSessions int) (processed int, remainin
 			SegmentForFTS(r.job.title),
 			SegmentForFTS(metaStr),
 		); err != nil {
+			idx.writeMu.Unlock()
 			return 0, 0, err
 		}
 		processed++
 	}
 
 	if err = tx.Commit(); err != nil {
+		idx.writeMu.Unlock()
 		return 0, 0, err
 	}
+	commitOK = true
+	indexed, total, _ := idx.refreshStats()
+	idx.writeMu.Unlock()
 
-	_ = idx.db.QueryRow(`SELECT count(*) FROM sessions_doc WHERE body_indexed = 0`).Scan(&remaining)
+	remaining = max(0, total-indexed)
+	if remaining == 0 {
+		idx.cleanupLegacyV1AndCheckpoint()
+	}
 	return processed, remaining, nil
 }
 
 // Search queries the SQLite FTS5 index with BM25 weighting prioritizing User messages > Agent replies > Title > Metadata.
 func (idx *SearchIndex) Search(source SourceKey, query string, sortMode SearchSortMode, limit int) (SearchResult, error) {
+	return idx.SearchContext(context.Background(), source, query, sortMode, limit)
+}
+
+// SearchContext is the cancellation-aware variant of Search for off-main-thread UI typing queries.
+func (idx *SearchIndex) SearchContext(ctx context.Context, source SourceKey, query string, sortMode SearchSortMode, limit int) (SearchResult, error) {
 	if idx == nil || idx.db == nil {
 		return SearchResult{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if limit <= 0 {
 		limit = 200
@@ -712,33 +957,63 @@ func (idx *SearchIndex) Search(source SourceKey, query string, sortMode SearchSo
 
 	qTrim := strings.TrimSpace(query)
 	if qTrim == "" {
-		return idx.searchBrowse(source, sortMode, limit, res)
+		return idx.searchBrowse(ctx, source, sortMode, limit, res)
 	}
 
 	ftsExpr, likeTerms, rawTerms := BuildFTSQuery(qTrim)
-	if ftsExpr != "" {
-		ftsRes, ftsErr := idx.searchFTS(source, ftsExpr, likeTerms, rawTerms, sortMode, limit, res)
+	effectiveFTS := combineFTSWithSingleCJK(ftsExpr, likeTerms)
+	if effectiveFTS != "" {
+		ftsRes, ftsErr := idx.searchFTS(ctx, source, effectiveFTS, rawTerms, sortMode, limit, res)
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
 		if ftsErr == nil && ftsRes.TotalMatched > 0 {
 			return ftsRes, nil
 		}
+		// Fast metadata-only substring check (covers mid-word ASCII suffixes like "bar" in "TokBar" in <2ms without scanning bodies).
+		if len(rawTerms) > 0 {
+			return idx.searchMetaLikeFallback(ctx, source, rawTerms, sortMode, limit, res)
+		}
+		return res, nil
 	}
 
-	// Fallback substring LIKE search (covers 1-char CJK queries, punctuation/URL substrings, etc.).
+	// Punctuation-only substring fallback when no word/CJK FTS tokens exist.
 	if len(rawTerms) > 0 {
-		return idx.searchLikeFallback(source, rawTerms, sortMode, limit, res)
+		return idx.searchBodyLikeFallback(ctx, source, rawTerms, sortMode, limit, res)
 	}
 	return res, nil
 }
 
-func (idx *SearchIndex) searchBrowse(source SourceKey, sortMode SearchSortMode, limit int, res SearchResult) (SearchResult, error) {
+func combineFTSWithSingleCJK(ftsExpr string, likeTerms []string) string {
+	if len(likeTerms) == 0 {
+		return ftsExpr
+	}
+	parts := make([]string, 0, len(likeTerms)+1)
+	if ftsExpr != "" {
+		parts = append(parts, ftsExpr)
+	}
+	for _, lt := range likeTerms {
+		if lt == "" {
+			continue
+		}
+		parts = append(parts, `"`+strings.ReplaceAll(lt, `"`, `""`)+`"*`)
+	}
+	return strings.Join(parts, " ")
+}
+
+func (idx *SearchIndex) searchBrowse(ctx context.Context, source SourceKey, sortMode SearchSortMode, limit int, res SearchResult) (SearchResult, error) {
 	var args []any
 	where := ""
 	if source != "" && source != SourceAll {
 		where = "WHERE source = ?"
 		args = append(args, string(source))
+		_ = idx.db.QueryRowContext(ctx, `SELECT count(*) FROM sessions_doc `+where, args...).Scan(&res.TotalMatched)
+	} else {
+		res.TotalMatched = res.TotalDocs
 	}
-
-	_ = idx.db.QueryRow(`SELECT count(*) FROM sessions_doc `+where, args...).Scan(&res.TotalMatched)
+	if ctx.Err() != nil || res.TotalMatched == 0 {
+		return res, ctx.Err()
+	}
 
 	orderBy := "last_ts DESC, total_tokens DESC"
 	if sortMode == SortTokens {
@@ -746,7 +1021,7 @@ func (idx *SearchIndex) searchBrowse(source SourceKey, sortMode SearchSortMode, 
 	}
 
 	qArgs := append(append([]any(nil), args...), limit)
-	rows, err := idx.db.Query(`
+	rows, err := idx.db.QueryContext(ctx, `
 		SELECT conv_key, source, session_id, title, preview, cwd, model, source_path,
 		       responses, input_tok, output_tok, cache_read, cache_write, total_only, total_tokens, first_ts, last_ts
 		FROM sessions_doc `+where+` ORDER BY `+orderBy+` LIMIT ?`, qArgs...)
@@ -755,6 +1030,7 @@ func (idx *SearchIndex) searchBrowse(source SourceKey, sortMode SearchSortMode, 
 	}
 	defer rows.Close()
 
+	res.Hits = make([]SearchHit, 0, min(limit, res.TotalMatched))
 	for rows.Next() {
 		var s SessionInfo
 		var srcStr string
@@ -766,41 +1042,74 @@ func (idx *SearchIndex) searchBrowse(source SourceKey, sortMode SearchSortMode, 
 			res.Hits = append(res.Hits, SearchHit{Session: s})
 		}
 	}
-	return res, nil
+	return res, rows.Err()
+}
+
+func (idx *SearchIndex) fetchBodiesForDocIDs(ctx context.Context, docIDs []int64) (map[int64][2]string, error) {
+	if len(docIDs) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, len(docIDs))
+	args := make([]any, len(docIDs))
+	for i, id := range docIDs {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	rows, err := idx.db.QueryContext(
+		ctx,
+		`SELECT doc_id, user_raw, agent_raw FROM sessions_body WHERE doc_id IN (`+strings.Join(placeholders, ",")+`)`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[int64][2]string, len(docIDs))
+	for rows.Next() {
+		var id int64
+		var u, a string
+		if rows.Scan(&id, &u, &a) == nil {
+			out[id] = [2]string{u, a}
+		}
+	}
+	return out, rows.Err()
 }
 
 func (idx *SearchIndex) searchFTS(
+	ctx context.Context,
 	source SourceKey,
 	ftsExpr string,
-	likeTerms []string,
 	rawTerms []string,
 	sortMode SearchSortMode,
 	limit int,
 	res SearchResult,
 ) (SearchResult, error) {
+	if source != "" && source != SourceAll {
+		_ = idx.db.QueryRowContext(
+			ctx,
+			`SELECT count(*) FROM sessions_fts JOIN sessions_doc d ON d.doc_id = sessions_fts.rowid WHERE sessions_fts MATCH ? AND d.source = ?`,
+			ftsExpr, string(source),
+		).Scan(&res.TotalMatched)
+	} else {
+		_ = idx.db.QueryRowContext(
+			ctx,
+			`SELECT count(*) FROM sessions_fts WHERE sessions_fts MATCH ?`,
+			ftsExpr,
+		).Scan(&res.TotalMatched)
+	}
+
+	if ctx.Err() != nil || res.TotalMatched == 0 {
+		return res, ctx.Err()
+	}
+
 	whereParts := []string{"sessions_fts MATCH ?"}
 	whereArgs := []any{ftsExpr}
-
 	if source != "" && source != SourceAll {
 		whereParts = append(whereParts, "d.source = ?")
 		whereArgs = append(whereArgs, string(source))
 	}
-	for _, lt := range likeTerms {
-		esc := escapeSQLLike(strings.ToLower(lt))
-		whereParts = append(whereParts, `(lower(d.user_raw) LIKE ? ESCAPE '\' OR lower(d.agent_raw) LIKE ? ESCAPE '\' OR lower(d.title) LIKE ? ESCAPE '\' OR lower(d.cwd) LIKE ? ESCAPE '\' OR lower(d.model) LIKE ? ESCAPE '\')`)
-		pat := "%" + esc + "%"
-		whereArgs = append(whereArgs, pat, pat, pat, pat, pat)
-	}
 	whereSQL := strings.Join(whereParts, " AND ")
-
-	_ = idx.db.QueryRow(
-		`SELECT count(*) FROM sessions_fts JOIN sessions_doc d ON d.doc_id = sessions_fts.rowid WHERE `+whereSQL,
-		whereArgs...,
-	).Scan(&res.TotalMatched)
-
-	if res.TotalMatched == 0 {
-		return res, nil
-	}
 
 	nowTS := time.Now().Unix()
 	firstTerm := ""
@@ -808,15 +1117,16 @@ func (idx *SearchIndex) searchFTS(
 		firstTerm = rawTerms[0]
 	}
 
-	scoreExpr := `bm25(sessions_fts, 0.0, 20.0, 12.0, 5.0, 1.0)`
+	// Stage 1: Fast Top-K retrieval using ONLY sessions_fts + compact sessions_doc (no large body reads!).
+	scoreExpr := `bm25(sessions_fts, 0.0, 24.0, 12.0, 5.0, 1.0)`
 	var orderArgs []any
-	if firstTerm != "" {
-		scoreExpr += ` - (CASE WHEN instr(lower(d.user_raw), ?) > 0 THEN 12.0 WHEN instr(lower(d.agent_raw), ?) > 0 THEN 6.0 WHEN instr(lower(d.title), ?) > 0 THEN 2.0 ELSE 0.0 END)`
-		orderArgs = append(orderArgs, firstTerm, firstTerm, firstTerm)
-	}
+	candLimit := limit
 	if sortMode == SortRelevance {
 		scoreExpr += ` - (0.35 / (1.0 + max(0.0, (? - d.last_ts) / 2592000.0)))`
 		orderArgs = append(orderArgs, float64(nowTS))
+		if firstTerm != "" && candLimit < 240 {
+			candLimit = 240
+		}
 	}
 
 	orderSQL := "rank_score ASC, d.last_ts DESC, d.total_tokens DESC"
@@ -827,14 +1137,13 @@ func (idx *SearchIndex) searchFTS(
 		orderSQL = "d.total_tokens DESC, rank_score ASC"
 	}
 
-	var queryArgs []any
+	queryArgs := make([]any, 0, len(orderArgs)+len(whereArgs)+1)
 	queryArgs = append(queryArgs, orderArgs...)
 	queryArgs = append(queryArgs, whereArgs...)
-	queryArgs = append(queryArgs, limit)
+	queryArgs = append(queryArgs, candLimit)
 
 	sqlStr := `
-		SELECT d.conv_key, d.source, d.session_id, d.title, d.preview, d.cwd, d.model, d.source_path,
-		       d.user_raw, d.agent_raw,
+		SELECT d.doc_id, d.conv_key, d.source, d.session_id, d.title, d.preview, d.cwd, d.model, d.source_path,
 		       d.responses, d.input_tok, d.output_tok, d.cache_read, d.cache_write,
 		       d.total_only, d.total_tokens, d.first_ts, d.last_ts,
 		       (` + scoreExpr + `) AS rank_score
@@ -844,37 +1153,109 @@ func (idx *SearchIndex) searchFTS(
 		ORDER BY ` + orderSQL + `
 		LIMIT ?`
 
-	rows, err := idx.db.Query(sqlStr, queryArgs...)
+	rows, err := idx.db.QueryContext(ctx, sqlStr, queryArgs...)
 	if err != nil {
 		return res, err
 	}
-	defer rows.Close()
 
+	type ftsCand struct {
+		docID int64
+		sess  SessionInfo
+		score float64
+	}
+	cands := make([]ftsCand, 0, min(candLimit, res.TotalMatched))
+	docIDs := make([]int64, 0, min(candLimit, res.TotalMatched))
 	for rows.Next() {
-		var s SessionInfo
-		var srcStr, userRaw, agentRaw string
-		var rankScore float64
+		var c ftsCand
+		var srcStr string
 		if scanErr := rows.Scan(
-			&s.ConvKey, &srcStr, &s.SessionID, &s.Title, &s.Preview, &s.CWD, &s.Model, &s.SourcePath,
-			&userRaw, &agentRaw,
-			&s.Responses, &s.Input, &s.Output, &s.CacheRead, &s.CacheWrite,
-			&s.TotalOnly, &s.TotalTokens, &s.FirstTS, &s.LastTS,
-			&rankScore,
+			&c.docID, &c.sess.ConvKey, &srcStr, &c.sess.SessionID, &c.sess.Title, &c.sess.Preview, &c.sess.CWD, &c.sess.Model, &c.sess.SourcePath,
+			&c.sess.Responses, &c.sess.Input, &c.sess.Output, &c.sess.CacheRead, &c.sess.CacheWrite,
+			&c.sess.TotalOnly, &c.sess.TotalTokens, &c.sess.FirstTS, &c.sess.LastTS,
+			&c.score,
 		); scanErr == nil {
-			s.Source = SourceKey(srcStr)
-			field, snippet := buildMatchSnippet(userRaw, agentRaw, s.Title, buildMetaText(s), rawTerms)
-			res.Hits = append(res.Hits, SearchHit{
-				Session:      s,
-				Score:        rankScore,
-				MatchField:   field,
-				MatchSnippet: snippet,
+			c.sess.Source = SourceKey(srcStr)
+			cands = append(cands, c)
+			docIDs = append(docIDs, c.docID)
+		}
+	}
+	_ = rows.Close()
+	if ctx.Err() != nil || len(cands) == 0 {
+		return res, ctx.Err()
+	}
+
+	// Stage 2: Load bodies ONLY for Top-K candidates, apply exact phrase tier boost & extract match snippets in Go.
+	bodies, err := idx.fetchBodiesForDocIDs(ctx, docIDs)
+	if err != nil {
+		return res, err
+	}
+
+	if firstTerm != "" {
+		for i := range cands {
+			pair := bodies[cands[i].docID]
+			switch {
+			case containsLowerTerm(pair[0], firstTerm):
+				cands[i].score -= 12.0
+			case containsLowerTerm(pair[1], firstTerm):
+				cands[i].score -= 6.0
+			case containsLowerTerm(cands[i].sess.Title, firstTerm):
+				cands[i].score -= 2.0
+			}
+		}
+		if sortMode == SortRelevance {
+			sort.SliceStable(cands, func(i, j int) bool {
+				if cands[i].score != cands[j].score {
+					return cands[i].score < cands[j].score
+				}
+				if cands[i].sess.LastTS != cands[j].sess.LastTS {
+					return cands[i].sess.LastTS > cands[j].sess.LastTS
+				}
+				return cands[i].sess.TotalTokens > cands[j].sess.TotalTokens
 			})
 		}
+	}
+
+	if len(cands) > limit {
+		cands = cands[:limit]
+	}
+
+	res.Hits = make([]SearchHit, 0, len(cands))
+	for _, c := range cands {
+		pair := bodies[c.docID]
+		field, snippet := buildMatchSnippet(pair[0], pair[1], c.sess.Title, buildMetaText(c.sess), rawTerms)
+		res.Hits = append(res.Hits, SearchHit{
+			Session:      c.sess,
+			Score:        c.score,
+			MatchField:   field,
+			MatchSnippet: snippet,
+		})
 	}
 	return res, nil
 }
 
-func (idx *SearchIndex) searchLikeFallback(
+func hasNonASCIICasedRune(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			for _, r := range s[i:] {
+				if r >= utf8.RuneSelf && (unicode.IsLetter(r) && (unicode.ToUpper(r) != r || unicode.ToLower(r) != r)) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return false
+}
+
+func colLikeExpr(col, term string) string {
+	if hasNonASCIICasedRune(term) {
+		return `lower(` + col + `) LIKE ? ESCAPE '\'`
+	}
+	return col + ` LIKE ? ESCAPE '\'`
+}
+
+func (idx *SearchIndex) searchMetaLikeFallback(
+	ctx context.Context,
 	source SourceKey,
 	rawTerms []string,
 	sortMode SearchSortMode,
@@ -887,41 +1268,128 @@ func (idx *SearchIndex) searchLikeFallback(
 		whereParts = append(whereParts, "source = ?")
 		args = append(args, string(source))
 	}
+	cols := []string{"title", "preview", "cwd", "model", "session_id", "source"}
 	for _, rt := range rawTerms {
 		pat := "%" + escapeSQLLike(rt) + "%"
-		whereParts = append(whereParts, `(lower(user_raw) LIKE ? ESCAPE '\' OR lower(agent_raw) LIKE ? ESCAPE '\' OR lower(title) LIKE ? ESCAPE '\' OR lower(cwd) LIKE ? ESCAPE '\' OR lower(model) LIKE ? ESCAPE '\' OR lower(session_id) LIKE ? ESCAPE '\' OR lower(source) LIKE ? ESCAPE '\')`)
-		args = append(args, pat, pat, pat, pat, pat, pat, pat)
+		sub := make([]string, len(cols))
+		for i, col := range cols {
+			sub[i] = colLikeExpr(col, rt)
+			args = append(args, pat)
+		}
+		whereParts = append(whereParts, "("+strings.Join(sub, " OR ")+")")
 	}
 	whereSQL := strings.Join(whereParts, " AND ")
 
-	_ = idx.db.QueryRow(`SELECT count(*) FROM sessions_doc WHERE `+whereSQL, args...).Scan(&res.TotalMatched)
-	if res.TotalMatched == 0 {
-		return res, nil
+	_ = idx.db.QueryRowContext(ctx, `SELECT count(*) FROM sessions_doc WHERE `+whereSQL, args...).Scan(&res.TotalMatched)
+	if ctx.Err() != nil || res.TotalMatched == 0 {
+		return res, ctx.Err()
 	}
 
-	primary := rawTerms[0]
-	var prioArgs []any
-	prioExpr := `(CASE WHEN instr(lower(user_raw), ?) > 0 THEN 0 WHEN instr(lower(agent_raw), ?) > 0 THEN 1 WHEN instr(lower(title), ?) > 0 THEN 2 ELSE 3 END)`
-	prioArgs = append(prioArgs, primary, primary, primary)
-
-	orderSQL := prioExpr + ` ASC, last_ts DESC, total_tokens DESC`
-	switch sortMode {
-	case SortRecent:
-		orderSQL = `last_ts DESC, total_tokens DESC`
-		prioArgs = nil
-	case SortTokens:
+	orderSQL := `last_ts DESC, total_tokens DESC`
+	if sortMode == SortTokens {
 		orderSQL = `total_tokens DESC, last_ts DESC`
-		prioArgs = nil
 	}
 
-	qArgs := append(append([]any(nil), args...), prioArgs...)
-	qArgs = append(qArgs, limit)
-	rows, err := idx.db.Query(`
-		SELECT conv_key, source, session_id, title, preview, cwd, model, source_path,
-		       user_raw, agent_raw,
+	qArgs := append(append([]any(nil), args...), limit)
+	rows, err := idx.db.QueryContext(ctx, `
+		SELECT doc_id, conv_key, source, session_id, title, preview, cwd, model, source_path,
 		       responses, input_tok, output_tok, cache_read, cache_write,
 		       total_only, total_tokens, first_ts, last_ts
 		FROM sessions_doc
+		WHERE `+whereSQL+`
+		ORDER BY `+orderSQL+`
+		LIMIT ?`, qArgs...)
+	if err != nil {
+		return res, err
+	}
+	defer rows.Close()
+
+	type metaHit struct {
+		docID int64
+		sess  SessionInfo
+	}
+	var matched []metaHit
+	var docIDs []int64
+	for rows.Next() {
+		var mh metaHit
+		var srcStr string
+		if scanErr := rows.Scan(
+			&mh.docID, &mh.sess.ConvKey, &srcStr, &mh.sess.SessionID, &mh.sess.Title, &mh.sess.Preview, &mh.sess.CWD, &mh.sess.Model, &mh.sess.SourcePath,
+			&mh.sess.Responses, &mh.sess.Input, &mh.sess.Output, &mh.sess.CacheRead, &mh.sess.CacheWrite,
+			&mh.sess.TotalOnly, &mh.sess.TotalTokens, &mh.sess.FirstTS, &mh.sess.LastTS,
+		); scanErr == nil {
+			mh.sess.Source = SourceKey(srcStr)
+			matched = append(matched, mh)
+			docIDs = append(docIDs, mh.docID)
+		}
+	}
+	_ = rows.Close()
+	if ctx.Err() != nil || len(matched) == 0 {
+		return res, ctx.Err()
+	}
+
+	bodies, _ := idx.fetchBodiesForDocIDs(ctx, docIDs)
+	res.Hits = make([]SearchHit, 0, len(matched))
+	for _, mh := range matched {
+		pair := bodies[mh.docID]
+		field, snippet := buildMatchSnippet(pair[0], pair[1], mh.sess.Title, buildMetaText(mh.sess), rawTerms)
+		res.Hits = append(res.Hits, SearchHit{
+			Session:      mh.sess,
+			MatchField:   field,
+			MatchSnippet: snippet,
+		})
+	}
+	return res, nil
+}
+
+func (idx *SearchIndex) searchBodyLikeFallback(
+	ctx context.Context,
+	source SourceKey,
+	rawTerms []string,
+	sortMode SearchSortMode,
+	limit int,
+	res SearchResult,
+) (SearchResult, error) {
+	whereParts := make([]string, 0, len(rawTerms)+1)
+	var args []any
+	if source != "" && source != SourceAll {
+		whereParts = append(whereParts, "d.source = ?")
+		args = append(args, string(source))
+	}
+	cols := []string{"b.user_raw", "b.agent_raw", "d.title", "d.cwd", "d.model", "d.session_id", "d.source"}
+	for _, rt := range rawTerms {
+		pat := "%" + escapeSQLLike(rt) + "%"
+		sub := make([]string, len(cols))
+		for i, col := range cols {
+			sub[i] = colLikeExpr(col, rt)
+			args = append(args, pat)
+		}
+		whereParts = append(whereParts, "("+strings.Join(sub, " OR ")+")")
+	}
+	whereSQL := strings.Join(whereParts, " AND ")
+
+	_ = idx.db.QueryRowContext(
+		ctx,
+		`SELECT count(*) FROM sessions_doc d LEFT JOIN sessions_body b ON b.doc_id = d.doc_id WHERE `+whereSQL,
+		args...,
+	).Scan(&res.TotalMatched)
+	if ctx.Err() != nil || res.TotalMatched == 0 {
+		return res, ctx.Err()
+	}
+
+	orderSQL := `d.last_ts DESC, d.total_tokens DESC`
+	if sortMode == SortTokens {
+		orderSQL = `d.total_tokens DESC, d.last_ts DESC`
+	}
+
+	qArgs := append(append([]any(nil), args...), limit)
+	rows, err := idx.db.QueryContext(ctx, `
+		SELECT d.conv_key, d.source, d.session_id, d.title, d.preview, d.cwd, d.model, d.source_path,
+		       coalesce(b.user_raw, ''), coalesce(b.agent_raw, ''),
+		       d.responses, d.input_tok, d.output_tok, d.cache_read, d.cache_write,
+		       d.total_only, d.total_tokens, d.first_ts, d.last_ts
+		FROM sessions_doc d
+		LEFT JOIN sessions_body b ON b.doc_id = d.doc_id
 		WHERE `+whereSQL+`
 		ORDER BY `+orderSQL+`
 		LIMIT ?`, qArgs...)
@@ -948,7 +1416,7 @@ func (idx *SearchIndex) searchLikeFallback(
 			})
 		}
 	}
-	return res, nil
+	return res, rows.Err()
 }
 
 func escapeSQLLike(s string) string {
@@ -1018,14 +1486,69 @@ func buildMatchSnippet(userRaw, agentRaw, title, meta string, terms []string) (f
 	return "", ""
 }
 
+func hasASCIILowerLetter(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'a' && s[i] <= 'z' {
+			return true
+		}
+	}
+	return false
+}
+
+// indexLowerTerm finds lowerTerm inside text case-insensitively without allocating strings.ToLower(text)
+// for ASCII and CJK queries.
+func indexLowerTerm(text, lowerTerm string) int {
+	n := len(lowerTerm)
+	if n == 0 {
+		return 0
+	}
+	if len(text) < n {
+		return -1
+	}
+	if !hasASCIILowerLetter(lowerTerm) && !hasNonASCIICasedRune(lowerTerm) {
+		return strings.Index(text, lowerTerm)
+	}
+	if hasNonASCIICasedRune(lowerTerm) {
+		return strings.Index(strings.ToLower(text), lowerTerm)
+	}
+	c0 := lowerTerm[0]
+	hasUpper0 := c0 >= 'a' && c0 <= 'z'
+	u0 := c0 - ('a' - 'A')
+	limit := len(text) - n
+	for i := 0; i <= limit; i++ {
+		b := text[i]
+		if b != c0 && (!hasUpper0 || b != u0) {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			tb := text[i+j]
+			if tb >= 'A' && tb <= 'Z' {
+				tb += 'a' - 'A'
+			}
+			if tb != lowerTerm[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
+func containsLowerTerm(text, lowerTerm string) bool {
+	return indexLowerTerm(text, lowerTerm) >= 0
+}
+
 func findEarliestTermByte(text string, terms []string) (int, bool) {
-	lower := strings.ToLower(text)
 	best := -1
 	for _, t := range terms {
 		if t == "" {
 			continue
 		}
-		if pos := strings.Index(lower, t); pos >= 0 {
+		if pos := indexLowerTerm(text, t); pos >= 0 {
 			if best < 0 || pos < best {
 				best = pos
 			}
@@ -1041,24 +1564,30 @@ func extractSnippetWindow(text string, byteIdx int, maxRunes int) string {
 	if byteIdx < 0 || byteIdx >= len(text) {
 		return truncateRunes(collapseWhitespace(text), maxRunes)
 	}
-	runes := []rune(text)
-	targetRune := utf8.RuneCountInString(text[:byteIdx])
-	start := targetRune - 14
-	prefixDots := false
-	if start > 0 {
-		prefixDots = true
-	} else {
-		start = 0
+	startByte := byteIdx
+	for back := 0; back < 14 && startByte > 0; back++ {
+		_, sz := utf8.DecodeLastRuneInString(text[:startByte])
+		if sz <= 0 {
+			break
+		}
+		startByte -= sz
 	}
-	end := start + maxRunes
-	if end > len(runes) {
-		end = len(runes)
+	prefixDots := startByte > 0
+
+	endByte := startByte
+	for fwd := 0; fwd < maxRunes && endByte < len(text); fwd++ {
+		_, sz := utf8.DecodeRuneInString(text[endByte:])
+		if sz <= 0 {
+			break
+		}
+		endByte += sz
 	}
-	snip := collapseWhitespace(string(runes[start:end]))
+
+	snip := collapseWhitespace(text[startByte:endByte])
 	if prefixDots && snip != "" {
 		snip = "…" + snip
 	}
-	if end < len(runes) && snip != "" {
+	if endByte < len(text) && snip != "" {
 		snip += "…"
 	}
 	return snip

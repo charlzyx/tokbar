@@ -32,15 +32,16 @@ var (
 	colorTotalOnly  = s.Hex("#10b981")
 
 	// Adaptive frosted glass surfaces over macOS Liquid Glass
-	colRootBg     = s.LightDark(s.RGBA(246, 246, 244, 0.88), s.RGBA(18, 18, 22, 0.84))
-	colRootBorder = s.LightDark(s.RGBA(0, 0, 0, 0.10), s.RGBA(255, 255, 255, 0.14))
-	colCardBg     = s.LightDark(s.RGBA(255, 255, 255, 0.56), s.RGBA(255, 255, 255, 0.07))
-	colCardBorder = s.LightDark(s.RGBA(255, 255, 255, 0.65), s.RGBA(255, 255, 255, 0.14))
-	colPillTrack  = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.085))
-	colPillActive = s.LightDark(s.RGBA(255, 255, 255, 0.88), s.RGBA(255, 255, 255, 0.17))
-	colGhostHover = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.11))
-	colHairline   = s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(255, 255, 255, 0.10))
-	colBarTrack   = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.08))
+	colRootBg      = s.LightDark(s.RGBA(246, 246, 244, 0.88), s.RGBA(18, 18, 22, 0.84))
+	colRootBorder  = s.LightDark(s.RGBA(0, 0, 0, 0.10), s.RGBA(255, 255, 255, 0.14))
+	colCardBg      = s.LightDark(s.RGBA(255, 255, 255, 0.56), s.RGBA(255, 255, 255, 0.07))
+	colCardBorder  = s.LightDark(s.RGBA(255, 255, 255, 0.65), s.RGBA(255, 255, 255, 0.14))
+	colSearchBarBg = s.LightDark(s.RGBA(255, 255, 255, 0.78), s.RGBA(255, 255, 255, 0.10))
+	colPillTrack   = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.085))
+	colPillActive  = s.LightDark(s.RGBA(255, 255, 255, 0.88), s.RGBA(255, 255, 255, 0.17))
+	colGhostHover  = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.11))
+	colHairline    = s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(255, 255, 255, 0.10))
+	colBarTrack    = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.08))
 )
 
 type accentThemePreset struct {

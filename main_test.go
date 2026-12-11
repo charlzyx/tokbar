@@ -5,6 +5,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -267,6 +268,19 @@ func TestSearchView(t *testing.T) {
 	tt.SetVibrancy(true)
 	tt.SetNativeGlass(true)
 
+	flushSearch := func() {
+		t.Helper()
+		tt.Advance(searchTypingDelay + 4*time.Millisecond)
+		deadline := time.Now().Add(2 * time.Second)
+		for a.searchPending.Load() > 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for async search worker")
+			}
+			runtime.Gosched()
+		}
+		tt.Frame()
+	}
+
 	if !tt.HasText("⌘K") {
 		t.Fatalf("expected header search pill with Cmd+K badge, got texts: %q", tt.Texts())
 	}
@@ -277,26 +291,31 @@ func TestSearchView(t *testing.T) {
 	if !tt.HasText("Esc") {
 		t.Fatalf("expected Esc toggle badge in search mode, got texts: %q", tt.Texts())
 	}
+	// Instant first-frame fallback displays all sessions before async FTS even completes.
 	if !tt.HasText("8 / 8") {
-		t.Fatalf("expected all 8 sessions matched, got texts: %q", tt.Texts())
+		t.Fatalf("expected all 8 sessions matched on first frame, got texts: %q", tt.Texts())
 	}
 	if !tt.HasText("Raycast Cmd+K palette") {
 		t.Fatalf("expected codex session title in list, got texts: %q", tt.Texts())
 	}
+	flushSearch()
 
 	// Filter by FTS5 query matching codex user preview ("Search local coding sessions")
 	tt.Type("coding")
+	flushSearch()
 	if !tt.HasText("1 / 8") || !tt.HasText("你") {
 		t.Fatalf("expected FTS5 match snippet with 你 badge, got texts: %q", tt.Texts())
 	}
 	if err := tt.Click("清空搜索"); err != nil {
 		t.Fatalf("clear query: %v", err)
 	}
+	flushSearch()
 
 	// Filter by source pill (Codex)
 	if err := tt.Click("Codex"); err != nil {
 		t.Fatalf("click Codex pill: %v", err)
 	}
+	flushSearch()
 	if !tt.HasText("Codex · 1 / 8") {
 		t.Fatalf("expected filtered codex count, got texts: %q", tt.Texts())
 	}
@@ -330,6 +349,7 @@ func TestSearchView(t *testing.T) {
 	if err := tt.Click("相关"); err != nil {
 		t.Fatal(err)
 	}
+	flushSearch()
 	if err := tt.Click("搜索会话"); err != nil {
 		t.Fatalf("close search: %v", err)
 	}
@@ -339,6 +359,9 @@ func TestSearchView(t *testing.T) {
 
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("signals read outside bindings in TestSearchView at %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("static effects in TestSearchView: %v", se)
 	}
 }
 
@@ -563,11 +586,20 @@ func TestRenderVisualPreviews(t *testing.T) {
 	tt2.SetTitleBar(ui.TitleBar{Height: 38, Left: 76, Bottom: 28})
 	savePNG(tt2, "preview_comfy_curve.png")
 
-	// 4. Compact Cmd+K Search mode (404x570, sanitized demo sessions to avoid leaking private paths)
+	// 4. Compact Cmd+K Search mode (sanitized demo sessions to avoid leaking private paths)
 	a3 := newApp(snap)
 	a3.themeMode.Set(1) // Dark
 	a3.searchOpen.Set(true)
 	a3.searchQuery.Set("热力图")
 	tt3 := ui.NewTester(a3.view, compactWidth, compactHeight)
 	savePNG(tt3, "preview_compact_search.png")
+
+	// 5. Comfortable Cmd+K Search mode
+	a4 := newApp(snap)
+	a4.themeMode.Set(1) // Dark
+	a4.searchOpen.Set(true)
+	a4.searchQuery.Set("热力图")
+	tt4 := ui.NewTester(a4.comfyView, comfyWidth, comfyHeight)
+	tt4.SetTitleBar(ui.TitleBar{Height: 38, Left: 76, Bottom: 28})
+	savePNG(tt4, "preview_comfy_search.png")
 }

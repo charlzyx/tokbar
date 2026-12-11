@@ -27,10 +27,10 @@ import (
 var appIconPNG []byte
 
 const (
-	compactWidth  = 404
-	compactHeight = 570
-	comfyWidth    = 780
-	comfyHeight   = 700
+	compactWidth  = 436
+	compactHeight = 612
+	comfyWidth    = 824
+	comfyHeight   = 736
 )
 
 var (
@@ -123,7 +123,8 @@ func (a *app) startSearchBodyIndexer() {
 			a.mu.Unlock()
 		}()
 
-		const batchSize = 40
+		const batchSize = 60
+		var lastRevBump time.Time
 		for {
 			select {
 			case <-quitStopCh:
@@ -135,12 +136,24 @@ func (a *app) startSearchBodyIndexer() {
 				return
 			}
 			indexed, total, _ := a.searchIdx.Stats()
+			done := processed == 0 || remaining == 0
+			bumpRev := done || time.Since(lastRevBump) >= 450*time.Millisecond
+			if bumpRev {
+				lastRevBump = time.Now()
+			}
 			a.postUI(func() {
-				a.indexRevSig.Update(func(v int) int { return v + 1 })
-				a.indexStatusSig.Set(formatIndexStatus(indexed, total, remaining > 0))
+				if bumpRev {
+					a.indexRevSig.Update(func(v int) int { return v + 1 })
+				}
+				a.indexStatusSig.Set(formatIndexStatus(indexed, total, !done && remaining > 0))
 			})
-			if processed == 0 || remaining == 0 {
+			if done {
 				return
+			}
+			select {
+			case <-quitStopCh:
+				return
+			case <-time.After(10 * time.Millisecond):
 			}
 		}
 	}()
@@ -411,8 +424,8 @@ func (a *app) ready() {
 		Title:                "TokBar",
 		Width:                comfyWidth,
 		Height:               comfyHeight,
-		MinWidth:             660,
-		MinHeight:            540,
+		MinWidth:             684,
+		MinHeight:            560,
 		Hidden:               true,
 		TitleBarStyle:        mygo.TitleBarHidden,
 		TrafficLightPosition: &mygo.Point{X: 14, Y: 17},

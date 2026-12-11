@@ -14,7 +14,7 @@
 ## 界面预览
 
 <p align="center">
-  <img src="site/screenshots/comfy-dashboard.png" width="780" alt="TokBar 独立舒适窗口" />
+  <img src="site/screenshots/comfy-dashboard.png" width="824" alt="TokBar 独立舒适窗口" />
 </p>
 
 <table>
@@ -38,8 +38,8 @@
 
 - **15 款多客户端汇总**：支持 Antigravity、Codex（含 `.zst` 归档解包）、Claude Code、Cursor、GitHub Copilot、Zed、Gemini CLI、Cline、Roo Code（含 Kilo Code）、OMP、Pi、OpenCode、Qwen Code、Factory Droid、Amp；顶栏自动隐藏本机无数据的客户端，保持清爽不拥挤。
 - **双窗口形态**：
-  - 菜单栏紧凑卡片（`404 × 570`）：支持顶栏拖动、点击外部自动收起、状态栏实时显示今日/总计 Token。
-  - 独立舒适窗口（`780 × 700`）：原生红绿灯、自由缩放、失焦不关闭、可选显示 Dock 图标。
+  - 菜单栏紧凑卡片（`436 × 612`）：支持顶栏拖动、点击外部自动收起、状态栏实时显示今日/总计 Token。
+  - 独立舒适窗口（`824 × 736`）：原生红绿灯、自由缩放、失焦不关闭、可选显示 Dock 图标。
 - **可视化图表与交互**：
   - 活跃热力图（日历 / 星期 × 时段，支持 Token / 次数切换与悬浮详情提示）。
   - 每日趋势（入/出/缓堆叠柱状图 / 平滑曲线面积图切换）。

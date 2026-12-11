@@ -1,6 +1,7 @@
 package stats
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -156,10 +157,21 @@ func TestSearchIndexBM25UserAgentPriorityAndBodyExtraction(t *testing.T) {
 		t.Fatalf("expected agent match for OpenCode deep turn, got %s", mixedRes.Hits[0].MatchField)
 	}
 
-	// Verify 1-char CJK fallback search ("热") works cleanly.
+	// Verify 1-char CJK search ("热" and trailing rune "图") works cleanly via FTS5 prefix.
 	singleRes, err := idx.Search(SourceAll, "热", SortRelevance, 10)
 	if err != nil || singleRes.TotalMatched != 4 {
-		t.Fatalf("1-char CJK fallback failed: %+v err=%v", singleRes, err)
+		t.Fatalf("1-char CJK search failed: %+v err=%v", singleRes, err)
+	}
+	trailingRes, err := idx.Search(SourceAll, "图", SortRelevance, 10)
+	if err != nil || trailingRes.TotalMatched != 4 {
+		t.Fatalf("trailing 1-char CJK search failed: %+v err=%v", trailingRes, err)
+	}
+
+	// Verify SearchContext honors pre-canceled context cleanly.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, cErr := idx.SearchContext(canceledCtx, SourceAll, "菜单栏", SortRelevance, 10); cErr == nil {
+		t.Fatalf("expected error from canceled SearchContext")
 	}
 
 	// Verify persistence after closing & reopening SQLite DB.

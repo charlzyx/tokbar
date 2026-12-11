@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agycount/internal/stats"
@@ -21,11 +22,14 @@ type app struct {
 
 	mu           sync.Mutex
 	ctx          *ui.Context
+	popoverCtx   *ui.Context
+	comfyCtx     *ui.Context
 	latestSnap   *stats.Snapshot
 	searchIdx    *stats.SearchIndex
 	scanningFlag bool
 	backfilling  bool
 	bodyIndexing bool
+	searchPending atomic.Int32
 
 	snapSig       *ui.Signal[*stats.Snapshot]
 	scanningSig   *ui.Signal[bool]
@@ -109,9 +113,14 @@ func newApp(initial *stats.Snapshot) *app {
 	return a
 }
 
-func (a *app) attachContext(c *ui.Context) {
+func (a *app) attachContext(c *ui.Context, standalone bool) {
 	a.mu.Lock()
 	a.ctx = c
+	if standalone {
+		a.comfyCtx = c
+	} else {
+		a.popoverCtx = c
+	}
 	snap := a.latestSnap
 	scanning := a.scanningFlag
 	a.mu.Unlock()
@@ -128,7 +137,13 @@ func (a *app) attachContext(c *ui.Context) {
 
 func (a *app) postUI(fn func()) {
 	a.mu.Lock()
-	c := a.ctx
+	c := a.popoverCtx
+	if a.comfyCtx != nil && (c == nil || (a.comfyWin != nil && a.comfyWin.IsVisible())) {
+		c = a.comfyCtx
+	}
+	if c == nil {
+		c = a.ctx
+	}
 	a.mu.Unlock()
 	if c != nil {
 		c.Post(fn)
@@ -206,7 +221,7 @@ func (a *app) comfyView() {
 func (a *app) renderView(standalone bool) {
 	c := ui.Current()
 	c.SetThemes(tokLightTheme(a.accentIdx.Peek()), tokDarkTheme(a.accentIdx.Peek()))
-	a.attachContext(c)
+	a.attachContext(c, standalone)
 
 	var searchInputEl ui.Element
 	statsScroll := ui.NewScrollState()
@@ -216,6 +231,15 @@ func (a *app) renderView(standalone bool) {
 			return true
 		}
 		return a.layoutMode.Get() == 1
+	}
+	isActiveWindow := func() bool {
+		if a.comfyWin == nil {
+			return true
+		}
+		if standalone {
+			return a.layoutMode.Get() == 1
+		}
+		return a.layoutMode.Get() == 0
 	}
 	chartLayoutMode := a.layoutMode
 	if standalone {
@@ -237,7 +261,7 @@ func (a *app) renderView(standalone bool) {
 	})
 
 	ui.Effect(func() {
-		if a.searchOpen.Get() && (a.comfyWin == nil || (!standalone && a.layoutMode.Get() == 0) || (standalone && a.layoutMode.Get() == 1)) {
+		if a.searchOpen.Get() && isActiveWindow() {
 			c.Post(func() {
 				if searchInputEl.Valid() {
 					searchInputEl.Focus()
@@ -282,11 +306,11 @@ func (a *app) renderView(standalone bool) {
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Dynamic(func() s.Attr {
-			pad := s.Padding(10, 11)
-			gap := s.Gap(7)
+			pad := s.Padding(11, 13)
+			gap := s.Gap(8)
 			if isComfy() {
-				pad = s.Padding(10, 13)
-				gap = s.Gap(8)
+				pad = s.Padding(12, 15)
+				gap = s.Gap(9)
 			}
 			radius := s.Radius(20)
 			if standalone && vibrant.Get() {
@@ -303,12 +327,12 @@ func (a *app) renderView(standalone bool) {
 		s.Background(colCardBg),
 		s.BorderWidth(1),
 		s.BorderColor(colCardBorder),
-		s.Radius(12),
-		s.Padding(10, 12),
-		s.Gap(6),
+		s.Radius(12.5),
+		s.Padding(11, 13),
+		s.Gap(6.5),
 	)
-	mutedText := s.Of(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-	cardTitle := s.Of(s.FontSize(12), s.FontWeight(s.Semibold))
+	mutedText := s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+	cardTitle := s.Of(s.FontSize(12.5), s.FontWeight(s.Semibold))
 	numAttr := s.FontFeatures("tnum")
 
 	renderSearchPill := func() {
@@ -321,9 +345,9 @@ func (a *app) renderView(standalone bool) {
 				return "搜索 (⌘K)"
 			}).
 			Style(
-				s.Radius(8),
+				s.Radius(8.5),
 				s.BorderWidth(1),
-				s.Padding(3, 8),
+				s.Padding(4, 9.5),
 				s.Cursor(s.CursorPointer),
 				s.Dynamic(func() s.Attr {
 					if a.searchOpen.Get() {
@@ -344,24 +368,24 @@ func (a *app) renderView(standalone bool) {
 			).
 			OnClick(a.toggleSearch).
 			Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(5.5)).Children(func() {
 					ui.Icon(func() *ui.SVG {
 						if a.searchOpen.Get() {
 							return svgChart
 						}
 						return svgSearch
-					}).Style(s.FontSize(11.5))
+					}).Style(s.FontSize(12))
 
 					ui.Text(func() string {
 						if a.searchOpen.Get() {
 							return "统计"
 						}
 						return "搜索"
-					}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.SingleLine(true))
+					}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.SingleLine(true))
 
 					ui.Box().Style(
-						s.Radius(4),
-						s.Padding(1, 4.5),
+						s.Radius(4.5),
+						s.Padding(1.5, 5),
 						s.Background(colPillActive),
 					).Children(func() {
 						ui.Text(func() string {
@@ -399,7 +423,7 @@ func (a *app) renderView(standalone bool) {
 		}
 
 		// Sticky Header adapts cleanly between Compact popover and Comfortable standalone window.
-		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
 			ui.Row().DragWindow().Style(
 				s.Width(s.Fill),
 				s.Align(s.Center),
@@ -409,19 +433,19 @@ func (a *app) renderView(standalone bool) {
 					if bar.Left <= 0 {
 						return s.Attr{}
 					}
-					padH := float32(11)
+					padH := float32(13)
 					if isComfy() {
-						padH = 13
+						padH = 15
 					}
 					leftInset := max(float32(0), bar.Left-padH+6)
 					return s.Padding(0, 0, 0, leftInset)
 				}),
 			).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(6.5)).Children(func() {
 					ui.Box().Style(
-						s.Width(8),
-						s.Height(8),
-						s.Radius(2.5),
+						s.Width(8.5),
+						s.Height(8.5),
+						s.Radius(2.8),
 						s.Dynamic(func() s.Attr {
 							acc := getAccentPreset(a.accentIdx.Get()).Accent
 							return s.Of(
@@ -430,15 +454,15 @@ func (a *app) renderView(standalone bool) {
 							)
 						}),
 					)
-					ui.Text("TokBar").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.LetterSpacing(-0.1))
+					ui.Text("TokBar").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.LetterSpacing(-0.1))
 				})
 
 				ui.Spacer()
 
-				// In Compact (404px), place [🔍 搜索 ⌘K] right in the top bar; in Comfortable (780px), place it inline with client strip.
+				// In Compact, place [🔍 搜索 ⌘K] right in the top bar; in Comfortable, place it inline with client strip.
 				ui.Show(func() bool { return !isComfy() }, renderSearchPill)
 
-				ui.Row().Style(s.Align(s.Center), s.Gap(1.5)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
 					accentColorFn := func() s.Color { return getAccentPreset(a.accentIdx.Get()).Accent }
 					ghostIconButton("切换布局", func() string {
 						if isComfy() {
@@ -467,10 +491,10 @@ func (a *app) renderView(standalone bool) {
 							return "主题色：" + getAccentPreset(a.accentIdx.Get()).Name
 						}).
 						Style(
-							s.Width(26),
-							s.Height(26),
+							s.Width(28),
+							s.Height(28),
 							s.Padding(0),
-							s.Radius(7),
+							s.Radius(7.5),
 							s.BorderWidth(0),
 							s.Align(s.Center),
 							s.Justify(s.Center),
@@ -628,7 +652,9 @@ func (a *app) renderView(standalone bool) {
 		ui.Show(
 			a.searchOpen.Get,
 			func() {
-				a.searchPanelView(c, cardStyle, mutedText, numAttr, &searchInputEl)
+				ui.Show(isActiveWindow, func() {
+					a.searchPanelView(c, isComfy, cardStyle, mutedText, numAttr, &searchInputEl)
+				})
 			},
 			func() {
 				ui.ScrollView().
@@ -1158,9 +1184,9 @@ type pillOption struct {
 func sourcePillStrip(selected *ui.Signal[int], opts []pillOption, layoutMode *ui.Signal[int]) {
 	ui.Row().Scrollbars(false).Style(
 		s.Background(colPillTrack),
-		s.Radius(8),
-		s.Padding(2.5),
-		s.Gap(1),
+		s.Radius(8.5),
+		s.Padding(3),
+		s.Gap(1.5),
 		s.Align(s.Center),
 		s.MinWidth(0),
 		s.Shrink(1),
@@ -1180,12 +1206,12 @@ func sourcePillStrip(selected *ui.Signal[int], opts []pillOption, layoutMode *ui
 					Label(option.Label).
 					Style(
 						s.BorderWidth(0),
-						s.Radius(6),
+						s.Radius(6.5),
 						s.Cursor(s.CursorPointer),
 						s.Dynamic(func() s.Attr {
-							pad := s.Padding(3, 6)
+							pad := s.Padding(3.5, 7)
 							if layoutMode.Get() == 0 {
-								pad = s.Padding(3, 4.5)
+								pad = s.Padding(3.5, 5.5)
 							}
 							if selected.Get() == idx {
 								return s.Of(pad, s.Background(colPillActive), s.TextColor(s.Palette.Text))
@@ -1200,11 +1226,11 @@ func sourcePillStrip(selected *ui.Signal[int], opts []pillOption, layoutMode *ui
 					).
 					OnClick(func() { selected.Set(idx) }).
 					Children(func() {
-						ui.Row().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(3)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(3.5)).Children(func() {
 							if option.Dot.IsSet() {
-								ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(option.Dot))
+								ui.Box().Style(s.Width(5.5), s.Height(5.5), s.Radius(3), s.Background(option.Dot))
 							}
-							ui.Text(option.Label).Style(s.FontSize(11), s.FontWeight(s.Medium), s.SingleLine(true))
+							ui.Text(option.Label).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.SingleLine(true))
 						})
 					})
 			}
@@ -1279,10 +1305,10 @@ func ghostIconButton[T ui.StringValue, S ui.SVGValue](
 		Label(label).
 		Tooltip(tip).
 		Style(
-			s.Width(26),
-			s.Height(26),
+			s.Width(28),
+			s.Height(28),
 			s.Padding(0),
-			s.Radius(7),
+			s.Radius(7.5),
 			s.BorderWidth(0),
 			s.Align(s.Center),
 			s.Justify(s.Center),
@@ -1304,7 +1330,7 @@ func ghostIconButton[T ui.StringValue, S ui.SVGValue](
 		).
 		OnClick(onClick).
 		Children(func() {
-			ui.Icon(icon).Style(s.FontSize(13.5))
+			ui.Icon(icon).Style(s.FontSize(14))
 		})
 	if disabledFn != nil {
 		btn.Disabled(disabledFn)

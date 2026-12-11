@@ -144,9 +144,9 @@ func heatmapChart(
 			s.Width(s.Fill),
 			s.Height(func() s.Length {
 				if layoutMode.Get() == 1 {
-					return s.Px(120)
+					return s.Px(128)
 				}
-				return s.Px(100)
+				return s.Px(106)
 			}),
 		).
 		OnPointerMove(func(x, y float32) {
@@ -448,9 +448,9 @@ func dailyStackedChart(
 			s.Width(s.Fill),
 			s.Height(func() s.Length {
 				if layoutMode.Get() == 1 {
-					return s.Px(120)
+					return s.Px(128)
 				}
-				return s.Px(100)
+				return s.Px(106)
 			}),
 		).
 		OnPointerMove(func(x, y float32) {
