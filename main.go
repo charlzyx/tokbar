@@ -38,6 +38,19 @@ var (
 	quitStopCh      = make(chan struct{})
 )
 
+func (a *app) getSearchIdx() *stats.SearchIndex {
+	a.mu.Lock()
+	idx := a.searchIdx
+	a.mu.Unlock()
+	return idx
+}
+
+func (a *app) setSearchIdx(idx *stats.SearchIndex) {
+	a.mu.Lock()
+	a.searchIdx = idx
+	a.mu.Unlock()
+}
+
 func (a *app) triggerScan(force bool) {
 	a.mu.Lock()
 	if a.scanningFlag {
@@ -54,7 +67,9 @@ func (a *app) triggerScan(force bool) {
 	a.postUI(func() { a.scanningSig.Set(true) })
 
 	go func() {
-		snap, err := stats.Scan(stats.DefaultSources())
+		opts := stats.DefaultScanOptions()
+		opts.AsyncCacheSave = true
+		snap, err := stats.ScanWithOptions(opts)
 		a.mu.Lock()
 		a.scanningFlag = false
 		if err == nil && snap != nil {
@@ -81,10 +96,11 @@ func (a *app) triggerScan(force bool) {
 }
 
 func (a *app) syncSearchIndex(snap *stats.Snapshot) {
-	if a.searchIdx == nil || snap == nil {
+	idx := a.getSearchIdx()
+	if idx == nil || snap == nil {
 		return
 	}
-	indexed, total, err := a.searchIdx.SyncSnapshot(snap, stats.DefaultSources())
+	indexed, total, err := idx.SyncSnapshot(snap, stats.DefaultSources())
 	if err != nil {
 		return
 	}
@@ -105,7 +121,8 @@ func formatIndexStatus(indexed, total int, building bool) string {
 }
 
 func (a *app) startSearchBodyIndexer() {
-	if a.searchIdx == nil {
+	idx := a.getSearchIdx()
+	if idx == nil {
 		return
 	}
 	a.mu.Lock()
@@ -131,11 +148,11 @@ func (a *app) startSearchBodyIndexer() {
 				return
 			default:
 			}
-			processed, remaining, err := a.searchIdx.IndexBodyBatch(batchSize)
+			processed, remaining, err := idx.IndexBodyBatch(batchSize)
 			if err != nil {
 				return
 			}
-			indexed, total, _ := a.searchIdx.Stats()
+			indexed, total, _ := idx.Stats()
 			done := processed == 0 || remaining == 0
 			bumpRev := done || time.Since(lastRevBump) >= 450*time.Millisecond
 			if bumpRev {
@@ -502,11 +519,31 @@ func (a *app) ready() {
 
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		close(quitStopCh)
-		if a.searchIdx != nil {
-			_ = a.searchIdx.Close()
+		stats.FlushCache()
+		if idx := a.getSearchIdx(); idx != nil {
+			_ = idx.Close()
 		}
 		a.tray.Destroy()
 	})
+
+	go func() {
+		idx, err := stats.OpenDefaultSearchIndex()
+		if err != nil {
+			log.Printf("search index disabled: %v", err)
+			return
+		}
+		a.setSearchIdx(idx)
+		a.mu.Lock()
+		snap := a.latestSnap
+		a.mu.Unlock()
+		if snap != nil {
+			a.syncSearchIndex(snap)
+		} else {
+			a.postUI(func() {
+				a.indexRevSig.Update(func(v int) int { return v + 1 })
+			})
+		}
+	}()
 
 	a.triggerScan(true)
 	go func() {
@@ -606,11 +643,6 @@ func main() {
 			ThemeMode: a.themeMode.Peek(),
 			AccentIdx: a.accentIdx.Peek(),
 		})
-	}
-	if idx, err := stats.OpenDefaultSearchIndex(); err == nil {
-		a.searchIdx = idx
-	} else {
-		log.Printf("search index disabled: %v", err)
 	}
 	a.copyText = mygo.Clipboard.WriteText
 	a.openDir = openDirectory

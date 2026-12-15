@@ -3,6 +3,7 @@ package stats
 import (
 	"database/sql"
 	"encoding/binary"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -211,5 +212,87 @@ func TestScanDeduplicationAndCache(t *testing.T) {
 	}
 	if snap2.Ranges[RangeAll].Total != expectedTotal {
 		t.Fatalf("cache mismatch: got %d want %d", snap2.Ranges[RangeAll].Total, expectedTotal)
+	}
+}
+
+func TestMultiSourceMergeAndAsyncCacheCleanup(t *testing.T) {
+	now := time.Date(2026, 6, 15, 14, 30, 0, 0, time.Local)
+	tsTodayMorning := time.Date(2026, 6, 15, 9, 15, 0, 0, time.Local).Unix()
+	tsTodayAfternoon := time.Date(2026, 6, 15, 14, 20, 0, 0, time.Local).Unix()
+	tsYesterday := time.Date(2026, 6, 14, 23, 45, 0, 0, time.Local).Unix()
+
+	events := []CachedEvent{
+		{Source: SourceAgy, ConvKey: "agy:1", Timestamp: tsYesterday, Model: "shared-model", Input: 100, Output: 50, CacheRead: 200},
+		{Source: SourceAgy, ConvKey: "agy:1", Timestamp: tsTodayMorning, Model: "shared-model", Input: 300, Output: 100, CacheRead: 600},
+		{Source: SourceCodex, ConvKey: "codex:1", Timestamp: tsTodayMorning, Model: "shared-model", Input: 400, Output: 200, CacheRead: 1000},
+		{Source: SourceCodex, ConvKey: "codex:2", Timestamp: tsTodayAfternoon, Model: "codex-only", Input: 500, Output: 100, CacheRead: 900},
+	}
+
+	snap := BuildSnapshotFromEvents(events, 1, 0, now, time.Millisecond)
+	all := snap.BySource[SourceAll].Ranges[RangeAll]
+	if all.Sessions != 3 || all.Responses != 4 || all.Total != 4450 {
+		t.Fatalf("unexpected SourceAll summary: sessions=%d responses=%d total=%d", all.Sessions, all.Responses, all.Total)
+	}
+	if all.LongestStreak != 2 || all.CurrentStreak != 2 {
+		t.Fatalf("expected 2-day streak, got longest=%d current=%d", all.LongestStreak, all.CurrentStreak)
+	}
+	today := snap.BySource[SourceAll].Ranges[RangeToday]
+	if today.Sessions != 3 || today.Responses != 3 || today.Total != 4100 {
+		t.Fatalf("unexpected SourceAll today: sessions=%d responses=%d total=%d", today.Sessions, today.Responses, today.Total)
+	}
+	wdayToday := (int(now.Weekday()) + 6) % 7
+	if today.WeekdayHour[wdayToday][9].Responses != 2 || today.WeekdayHour[wdayToday][9].Tokens != 2600 {
+		t.Fatalf("unexpected weekday-hour cell at 09:00: %+v", today.WeekdayHour[wdayToday][9])
+	}
+	if today.WeekdayHour[wdayToday][14].Responses != 1 || today.WeekdayHour[wdayToday][14].Tokens != 1500 {
+		t.Fatalf("unexpected weekday-hour cell at 14:00: %+v", today.WeekdayHour[wdayToday][14])
+	}
+
+	// Verify async cache persistence + FlushCache + legacy gob cleanup.
+	tmp := t.TempDir()
+	staleGob := filepath.Join(tmp, "db_cache_v5.gob")
+	if err := os.WriteFile(staleGob, []byte("legacy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(tmp, "db_cache_v7.gob")
+	dbPath := filepath.Join(tmp, "conv.db")
+	createTestConvDB(t, dbPath, []struct {
+		idx     int64
+		stepIdx int64
+		ts      int64
+		blob    []byte
+	}{
+		{0, 1, tsTodayMorning, makeGenMetadataBlob("Gemini 4 Neon (High)", "req-async-1", 1, 1000, 200, 0, 3000, 0, 4)},
+	})
+
+	memCacheMu.Lock()
+	memCache = emptyDiskCache()
+	memCachePath = ""
+	memLoaded = false
+	memCacheMu.Unlock()
+
+	if _, err := ScanWithOptions(ScanOptions{
+		AgyDirs:        []string{tmp},
+		CachePath:      cachePath,
+		AsyncCacheSave: true,
+		Now:            now,
+	}); err != nil {
+		t.Fatalf("ScanWithOptions async: %v", err)
+	}
+	FlushCache()
+
+	if _, err := os.Stat(cachePath); err != nil {
+		t.Fatalf("expected async cache file to exist after FlushCache: %v", err)
+	}
+	// Legacy cleanup runs in background; wait briefly for removal.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(staleGob); os.IsNotExist(err) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(staleGob); !os.IsNotExist(err) {
+		t.Fatalf("expected stale %s to be cleaned up", staleGob)
 	}
 }

@@ -266,7 +266,7 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 			cancelDebounce()
 			cancelDebounce = nil
 		}
-		if !queryMounted || strings.TrimSpace(q) == "" || a.searchIdx == nil {
+		if !queryMounted || strings.TrimSpace(q) == "" || a.getSearchIdx() == nil {
 			queryMounted = true
 			debouncedQuery.Set(q)
 			return
@@ -297,14 +297,14 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 		fetchSeq++
 		mine := fetchSeq
 
-		if a.searchIdx == nil {
+		idx := a.getSearchIdx()
+		if idx == nil {
 			searchResSig.Set(fallbackSearchResult(req.snap, req.source, req.query, req.mode, searchHitLimit))
 			return
 		}
 
 		ctx, stop := context.WithCancel(context.Background())
 		cancelFetch = stop
-		idx := a.searchIdx
 		a.searchPending.Add(1)
 
 		go func() {

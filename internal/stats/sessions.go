@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
@@ -222,7 +224,41 @@ func collapseWhitespace(s string) string {
 	if s == "" {
 		return ""
 	}
-	return strings.Join(strings.Fields(s), " ")
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := true
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+				if !inSpace {
+					inSpace = true
+				}
+			} else {
+				if inSpace && b.Len() > 0 {
+					b.WriteByte(' ')
+				}
+				inSpace = false
+				b.WriteByte(c)
+			}
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if unicode.IsSpace(r) {
+			if !inSpace {
+				inSpace = true
+			}
+		} else {
+			if inSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			inSpace = false
+			b.WriteString(s[i : i+sz])
+		}
+		i += sz
+	}
+	return b.String()
 }
 
 func truncateRunes(s string, maxRunes int) string {
@@ -292,6 +328,16 @@ func deriveSessionIDFromConvKey(src SourceKey, convKey string) (sessionID string
 	return sessionID, sourcePath
 }
 
+type cachedAgySummary struct {
+	stamp   dbStamp
+	entries map[string]SessionMeta
+}
+
+var (
+	agySummaryCacheMu sync.Mutex
+	agySummaryCache   = map[string]cachedAgySummary{}
+)
+
 func readAgySummaries(agyDirs []string) map[string]SessionMeta {
 	out := make(map[string]SessionMeta)
 	seenDB := make(map[string]struct{})
@@ -310,10 +356,27 @@ func readAgySummaries(agyDirs []string) map[string]SessionMeta {
 				continue
 			}
 			seenDB[dbPath] = struct{}{}
-			if _, err := os.Stat(dbPath); err != nil {
+			st, ok := statDB(dbPath)
+			if !ok {
 				continue
 			}
-			readOneAgySummaryDB(dbPath, out)
+			agySummaryCacheMu.Lock()
+			cached, hit := agySummaryCache[dbPath]
+			agySummaryCacheMu.Unlock()
+			if hit && cached.stamp == st {
+				for k, v := range cached.entries {
+					out[k] = v
+				}
+				continue
+			}
+			fresh := make(map[string]SessionMeta)
+			readOneAgySummaryDB(dbPath, fresh)
+			agySummaryCacheMu.Lock()
+			agySummaryCache[dbPath] = cachedAgySummary{stamp: st, entries: fresh}
+			agySummaryCacheMu.Unlock()
+			for k, v := range fresh {
+				out[k] = v
+			}
 		}
 	}
 	return out
@@ -658,30 +721,44 @@ func loadOpenCodePreview(dbPath, sessionID string, maxTurns int) ([]PreviewTurn,
 // buildSessionsFromEvents aggregates valid events into searchable SessionInfo items enriched with metaMap.
 func buildSessionsFromEvents(validEvents []CachedEvent, metaMap map[string]SessionMeta) []SessionInfo {
 	type sessAgg struct {
-		info        SessionInfo
-		modelTokens map[string]int64
+		info          SessionInfo
+		firstModel    string
+		firstModelTok int64
+		modelTokens   map[string]int64
 	}
-	byKey := make(map[string]*sessAgg)
+	initCap := min(max(len(validEvents)/16, 64), 16384)
+	byKey := make(map[string]*sessAgg, initCap)
 
-	for _, ev := range validEvents {
+	var lastKey string
+	var lastAgg *sessAgg
+
+	for i := range validEvents {
+		ev := &validEvents[i]
 		if ev.ConvKey == "" {
 			continue
 		}
-		ag, ok := byKey[ev.ConvKey]
-		if !ok {
-			sid, srcPath := deriveSessionIDFromConvKey(ev.Source, ev.ConvKey)
-			ag = &sessAgg{
-				info: SessionInfo{
-					ConvKey:    ev.ConvKey,
-					Source:     ev.Source,
-					SessionID:  sid,
-					SourcePath: srcPath,
-					FirstTS:    ev.Timestamp,
-					LastTS:     ev.Timestamp,
-				},
-				modelTokens: make(map[string]int64, 2),
+		var ag *sessAgg
+		if ev.ConvKey == lastKey && lastAgg != nil {
+			ag = lastAgg
+		} else {
+			var ok bool
+			ag, ok = byKey[ev.ConvKey]
+			if !ok {
+				sid, srcPath := deriveSessionIDFromConvKey(ev.Source, ev.ConvKey)
+				ag = &sessAgg{
+					info: SessionInfo{
+						ConvKey:    ev.ConvKey,
+						Source:     ev.Source,
+						SessionID:  sid,
+						SourcePath: srcPath,
+						FirstTS:    ev.Timestamp,
+						LastTS:     ev.Timestamp,
+					},
+				}
+				byKey[ev.ConvKey] = ag
 			}
-			byKey[ev.ConvKey] = ag
+			lastKey = ev.ConvKey
+			lastAgg = ag
 		}
 		ag.info.Responses++
 		ag.info.Input += ev.Input
@@ -698,21 +775,35 @@ func buildSessionsFromEvents(validEvents []CachedEvent, metaMap map[string]Sessi
 			ag.info.LastTS = ev.Timestamp
 		}
 		if ev.Model != "" {
-			ag.modelTokens[ev.Model] += tot
+			if ag.modelTokens != nil {
+				ag.modelTokens[ev.Model] += tot
+			} else if ag.firstModel == "" || ag.firstModel == ev.Model {
+				ag.firstModel = ev.Model
+				ag.firstModelTok += tot
+			} else {
+				ag.modelTokens = map[string]int64{
+					ag.firstModel: ag.firstModelTok,
+					ev.Model:      tot,
+				}
+			}
 		}
 	}
 
 	out := make([]SessionInfo, 0, len(byKey))
 	for _, ag := range byKey {
-		bestModel := ""
-		var bestTok int64 = -1
-		for m, tok := range ag.modelTokens {
-			if tok > bestTok || (tok == bestTok && m < bestModel) {
-				bestTok = tok
-				bestModel = m
+		if ag.modelTokens != nil {
+			bestModel := ""
+			var bestTok int64 = -1
+			for m, tok := range ag.modelTokens {
+				if tok > bestTok || (tok == bestTok && m < bestModel) {
+					bestTok = tok
+					bestModel = m
+				}
 			}
+			ag.info.Model = bestModel
+		} else {
+			ag.info.Model = ag.firstModel
 		}
-		ag.info.Model = bestModel
 
 		if metaMap != nil {
 			if m, ok := metaMap[ag.info.ConvKey]; ok {
@@ -726,7 +817,16 @@ func buildSessionsFromEvents(validEvents []CachedEvent, metaMap map[string]Sessi
 		out = append(out, ag.info)
 	}
 
-	return SearchSessions(out, SourceAll, "", false)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].LastTS != out[j].LastTS {
+			return out[i].LastTS > out[j].LastTS
+		}
+		if out[i].TotalTokens != out[j].TotalTokens {
+			return out[i].TotalTokens > out[j].TotalTokens
+		}
+		return out[i].ConvKey < out[j].ConvKey
+	})
+	return out
 }
 
 func applySessionMeta(s *SessionInfo, m SessionMeta) {

@@ -440,26 +440,35 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 	}
 	_ = rows.Close()
 
+	type preparedSession struct {
+		metaSig   string
+		bodyStamp string
+	}
+	prepared := make([]preparedSession, len(snap.Sessions))
 	seen := make(map[string]struct{}, len(snap.Sessions))
-	needAgyBodies := false
+	neededAgyIDs := make(map[string]struct{})
 	hasDiff := false
-	for _, s := range snap.Sessions {
+	for i, s := range snap.Sessions {
 		seen[s.ConvKey] = struct{}{}
+		ms := computeMetaSig(s)
+		bs := sessionBodyStamp(s)
+		prepared[i] = preparedSession{metaSig: ms, bodyStamp: bs}
+
 		ex, exists := existing[s.ConvKey]
 		if !exists {
 			hasDiff = true
-			if s.Source == SourceAgy {
-				needAgyBodies = true
+			if s.Source == SourceAgy && s.SessionID != "" {
+				neededAgyIDs[s.SessionID] = struct{}{}
 			}
 			continue
 		}
-		if s.Source == SourceAgy && ex.bodyIndexed == 0 {
-			needAgyBodies = true
+		if s.Source == SourceAgy && ex.bodyIndexed == 0 && s.SessionID != "" {
+			neededAgyIDs[s.SessionID] = struct{}{}
 		}
-		if ex.metaSig != computeMetaSig(s) || ex.bodyStamp != sessionBodyStamp(s) {
+		if ex.metaSig != ms || ex.bodyStamp != bs {
 			hasDiff = true
-			if s.Source == SourceAgy {
-				needAgyBodies = true
+			if s.Source == SourceAgy && s.SessionID != "" {
+				neededAgyIDs[s.SessionID] = struct{}{}
 			}
 		}
 	}
@@ -473,8 +482,8 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 	}
 
 	var agyBodies map[string][2]string
-	if needAgyBodies && len(agyDirs) > 0 {
-		agyBodies = readAgyFTSBodies(agyDirs)
+	if len(neededAgyIDs) > 0 && len(agyDirs) > 0 {
+		agyBodies = readAgyFTSBodiesForIDs(agyDirs, neededAgyIDs)
 		if !hasDiff && len(agyBodies) > 0 {
 			for _, s := range snap.Sessions {
 				if s.Source == SourceAgy && s.SessionID != "" {
@@ -577,9 +586,9 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 	}
 	defer insFTS.Close()
 
-	for _, s := range snap.Sessions {
-		metaSig := computeMetaSig(s)
-		curStamp := sessionBodyStamp(s)
+	for i, s := range snap.Sessions {
+		metaSig := prepared[i].metaSig
+		curStamp := prepared[i].bodyStamp
 		ex, exists := existing[s.ConvKey]
 
 		var agyPair [2]string
@@ -1614,8 +1623,17 @@ func capHeadTail(s string, maxBytes int) string {
 	return head + "\n...\n" + s[tailStart:]
 }
 
-func readAgyFTSBodies(agyDirs []string) map[string][2]string {
-	out := make(map[string][2]string)
+func readAgyFTSBodiesForIDs(agyDirs []string, neededIDs map[string]struct{}) map[string][2]string {
+	out := make(map[string][2]string, len(neededIDs))
+	if len(neededIDs) == 0 {
+		return out
+	}
+	ids := make([]string, 0, len(neededIDs))
+	for id := range neededIDs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
 	seenDB := make(map[string]struct{})
 	for _, dir := range agyDirs {
 		if dir == "" {
@@ -1639,24 +1657,52 @@ func readAgyFTSBodies(agyDirs []string) map[string][2]string {
 			}
 			_, _ = db.Exec("PRAGMA query_only = ON;")
 			_, _ = db.Exec("PRAGMA busy_timeout = 2000;")
-			rows, err := db.Query(`SELECT conversation_id, coalesce(user_body, ''), coalesce(agent_body, '') FROM conversations_fts`)
-			if err == nil {
+
+			scanRows := func(rows *sql.Rows) {
+				if rows == nil {
+					return
+				}
+				defer rows.Close()
 				for rows.Next() {
 					var cid, uBody, aBody string
-					if rows.Scan(&cid, &uBody, &aBody) == nil && cid != "" {
-						u := capHeadTail(uBody, maxIndexedBodyBytes)
-						a := capHeadTail(aBody, maxIndexedBodyBytes)
-						prev := out[cid]
-						if len(u) > len(prev[0]) {
-							prev[0] = u
-						}
-						if len(a) > len(prev[1]) {
-							prev[1] = a
-						}
-						out[cid] = prev
+					if rows.Scan(&cid, &uBody, &aBody) != nil || cid == "" {
+						continue
 					}
+					if _, want := neededIDs[cid]; !want {
+						continue
+					}
+					u := capHeadTail(uBody, maxIndexedBodyBytes)
+					a := capHeadTail(aBody, maxIndexedBodyBytes)
+					prev := out[cid]
+					if len(u) > len(prev[0]) {
+						prev[0] = u
+					}
+					if len(a) > len(prev[1]) {
+						prev[1] = a
+					}
+					out[cid] = prev
 				}
-				_ = rows.Close()
+			}
+
+			if len(ids) <= 400 {
+				var sb strings.Builder
+				sb.WriteString(`SELECT conversation_id, coalesce(user_body, ''), coalesce(agent_body, '') FROM conversations_fts WHERE conversation_id IN (`)
+				args := make([]any, len(ids))
+				for i, id := range ids {
+					if i > 0 {
+						sb.WriteByte(',')
+					}
+					sb.WriteByte('?')
+					args[i] = id
+				}
+				sb.WriteByte(')')
+				if rows, qErr := db.Query(sb.String(), args...); qErr == nil {
+					scanRows(rows)
+				}
+			} else {
+				if rows, qErr := db.Query(`SELECT conversation_id, coalesce(user_body, ''), coalesce(agent_body, '') FROM conversations_fts`); qErr == nil {
+					scanRows(rows)
+				}
 			}
 			_ = db.Close()
 		}

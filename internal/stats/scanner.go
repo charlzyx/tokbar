@@ -247,9 +247,16 @@ type diskCache struct {
 const cacheVersion = 7
 
 var (
-	memCacheMu sync.Mutex
-	memCache   = emptyDiskCache()
-	memLoaded  bool
+	memCacheMu       sync.Mutex
+	memCache         = emptyDiskCache()
+	memCachePath     string
+	memLoaded        bool
+	cacheWriteMu     sync.Mutex
+	cacheWriteInProg bool
+	cacheWriteHasNew bool
+	cacheWritePath   string
+	cacheWriteData   diskCache
+	cacheWriteDoneCh chan struct{}
 )
 
 // DefaultSources returns the standard Antigravity conversation DB directories.
@@ -291,6 +298,7 @@ type ScanOptions struct {
 	DroidDirs      []string
 	AmpDirs        []string
 	CachePath      string
+	AsyncCacheSave bool
 	Now            time.Time
 }
 
@@ -352,185 +360,233 @@ func ScanWithOptions(opts ScanOptions) (*Snapshot, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	dbPaths := collectDBPaths(opts.AgyDirs)
 
 	var cache diskCache
 	if opts.CachePath == "" {
 		cache = emptyDiskCache()
 	} else {
-		cache = loadCache(opts.CachePath)
-	}
-
-	type scanJob struct {
-		idx   int
-		path  string
-		stamp dbStamp
-	}
-	type scanResult struct {
-		idx   int
-		path  string
-		entry cachedDBEntry
-	}
-
-	agyResults := make([]cachedDBEntry, len(dbPaths))
-	var jobs []scanJob
-	for i, p := range dbPaths {
-		st, ok := statDB(p)
-		if !ok {
-			continue
-		}
-		if cached, found := cache.AgyEntries[p]; found && cached.Stamp == st {
-			agyResults[i] = cached
-			continue
-		}
-		jobs = append(jobs, scanJob{idx: i, path: p, stamp: st})
-	}
-
-	agyDirty := len(jobs) > 0 || len(cache.AgyEntries) != len(dbPaths)
-	if len(jobs) > 0 {
-		workers := min(runtime.NumCPU(), 8)
-		if workers < 1 {
-			workers = 1
-		}
-		jobCh := make(chan scanJob, len(jobs))
-		resCh := make(chan scanResult, len(jobs))
-		var wg sync.WaitGroup
-		for range workers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for j := range jobCh {
-					evts, errs := parseSQLiteDB(j.path)
-					resCh <- scanResult{
-						idx:  j.idx,
-						path: j.path,
-						entry: cachedDBEntry{
-							Stamp:        j.stamp,
-							DecodeErrors: errs,
-							Events:       evts,
-						},
-					}
-				}
-			}()
-		}
-		for _, j := range jobs {
-			jobCh <- j
-		}
-		close(jobCh)
-		wg.Wait()
-		close(resCh)
-		for r := range resCh {
-			agyResults[r.idx] = r.entry
-		}
-	}
-
-	newAgyCache := cache.AgyEntries
-	if agyDirty {
-		newAgyCache = make(map[string]cachedDBEntry, len(dbPaths))
-		for i, p := range dbPaths {
-			if agyResults[i].Stamp.DBSize > 0 || len(agyResults[i].Events) > 0 {
-				newAgyCache[p] = agyResults[i]
-			}
-		}
-	}
-
-	var allEvents []CachedEvent
-	decodeErrors := 0
-	for _, r := range agyResults {
-		decodeErrors += r.DecodeErrors
-		allEvents = append(allEvents, r.Events...)
+		cache = loadCacheReadOnly(opts.CachePath)
 	}
 
 	var (
+		dbPaths    []string
+		agyResults []cachedDBEntry
+		agyDirty   bool
+		newAgyMap  = cache.AgyEntries
+
 		codexRes    codexScanResult
 		codexDirty  bool
 		newCodexMap = cache.CodexEntries
-	)
-	if opts.CodexDir != "" {
-		codexRes, codexDirty, newCodexMap = scanCodex(opts.CodexDir, cache.CodexEntries)
-		allEvents = append(allEvents, codexRes.Events...)
-		decodeErrors += codexRes.DecodeErrors
-	}
 
-	var (
 		ompRes    piScanResult
 		ompDirty  bool
 		newOMPMap = cache.OMPEntries
-	)
-	if len(opts.OMPDirs) > 0 {
-		ompRes, ompDirty, newOMPMap = scanPiFamily(opts.OMPDirs, SourceOMP, cache.OMPEntries)
-		allEvents = append(allEvents, ompRes.Events...)
-		decodeErrors += ompRes.DecodeErrors
-	}
 
-	var (
 		piRes    piScanResult
 		piDirty  bool
 		newPiMap = cache.PiEntries
-	)
-	if len(opts.PiDirs) > 0 {
-		piRes, piDirty, newPiMap = scanPiFamily(opts.PiDirs, SourcePi, cache.PiEntries)
-		allEvents = append(allEvents, piRes.Events...)
-		decodeErrors += piRes.DecodeErrors
-	}
 
-	var (
 		claudeRes    claudeScanResult
 		claudeDirty  bool
 		newClaudeMap = cache.ClaudeEntries
+
+		ocEvents []CachedEvent
+		ocMeta   []SessionMeta
+		ocErrs   int
+		ocDirty  bool
+		newOCMap = cache.OpenCodeEntries
+
+		cursorEvents []CachedEvent
+		cursorMeta   []SessionMeta
+		cursorErrs   int
+		cursorDirty  bool
+		newCursorMap = cache.CursorEntries
+
+		copilotEvents []CachedEvent
+		copilotMeta   []SessionMeta
+		copilotErrs   int
+		copilotDirty  bool
+		newCopilotMap = cache.CopilotEntries
+
+		zedEvents []CachedEvent
+		zedMeta   []SessionMeta
+		zedErrs   int
+		zedDirty  bool
+		newZedMap = cache.ZedEntries
+
+		geminiEvents []CachedEvent
+		geminiMeta   []SessionMeta
+		geminiErrs   int
+		geminiDirty  bool
+		newGeminiMap = cache.GeminiEntries
+
+		clineEvents []CachedEvent
+		clineMeta   []SessionMeta
+		clineErrs   int
+		clineDirty  bool
+		newClineMap = cache.ClineEntries
+
+		rooEvents []CachedEvent
+		rooMeta   []SessionMeta
+		rooErrs   int
+		rooDirty  bool
+		newRooMap = cache.RooEntries
+
+		qwenEvents []CachedEvent
+		qwenMeta   []SessionMeta
+		qwenErrs   int
+		qwenDirty  bool
+		newQwenMap = cache.QwenEntries
+
+		droidEvents []CachedEvent
+		droidMeta   []SessionMeta
+		droidErrs   int
+		droidDirty  bool
+		newDroidMap = cache.DroidEntries
+
+		ampEvents []CachedEvent
+		ampMeta   []SessionMeta
+		ampErrs   int
+		ampDirty  bool
+		newAmpMap = cache.AmpEntries
+
+		metaMap map[string]SessionMeta
 	)
-	if len(opts.ClaudeDirs) > 0 {
-		claudeRes, claudeDirty, newClaudeMap = scanClaude(opts.ClaudeDirs, cache.ClaudeEntries)
-		allEvents = append(allEvents, claudeRes.Events...)
-		decodeErrors += claudeRes.DecodeErrors
+
+	var wg sync.WaitGroup
+	run := func(fn func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
 	}
 
-	ocEvents, ocMeta, ocErrs, ocDirty, newOCMap := scanOpenCode(opts.OpenCodeDB, cache.OpenCodeEntries)
-	allEvents = append(allEvents, ocEvents...)
-	decodeErrors += ocErrs
+	run(func() {
+		dbPaths = collectDBPaths(opts.AgyDirs)
+		type scanJob struct {
+			idx   int
+			path  string
+			stamp dbStamp
+		}
+		type scanResult struct {
+			idx   int
+			entry cachedDBEntry
+		}
+		agyResults = make([]cachedDBEntry, len(dbPaths))
+		var jobs []scanJob
+		for i, p := range dbPaths {
+			st, ok := statDB(p)
+			if !ok {
+				continue
+			}
+			if cached, found := cache.AgyEntries[p]; found && cached.Stamp == st {
+				agyResults[i] = cached
+				continue
+			}
+			jobs = append(jobs, scanJob{idx: i, path: p, stamp: st})
+		}
+		agyDirty = len(jobs) > 0 || len(cache.AgyEntries) != len(dbPaths)
+		if len(jobs) > 0 {
+			workers := min(runtime.NumCPU(), 8)
+			if workers < 1 {
+				workers = 1
+			}
+			jobCh := make(chan scanJob, len(jobs))
+			resCh := make(chan scanResult, len(jobs))
+			var agyWG sync.WaitGroup
+			for range workers {
+				agyWG.Add(1)
+				go func() {
+					defer agyWG.Done()
+					for j := range jobCh {
+						evts, errs := parseSQLiteDB(j.path)
+						resCh <- scanResult{
+							idx: j.idx,
+							entry: cachedDBEntry{
+								Stamp:        j.stamp,
+								DecodeErrors: errs,
+								Events:       evts,
+							},
+						}
+					}
+				}()
+			}
+			for _, j := range jobs {
+				jobCh <- j
+			}
+			close(jobCh)
+			agyWG.Wait()
+			close(resCh)
+			for r := range resCh {
+				agyResults[r.idx] = r.entry
+			}
+		}
+		if agyDirty {
+			newAgyMap = make(map[string]cachedDBEntry, len(dbPaths))
+			for i, p := range dbPaths {
+				if agyResults[i].Stamp.DBSize > 0 || len(agyResults[i].Events) > 0 {
+					newAgyMap[p] = agyResults[i]
+				}
+			}
+		}
+	})
 
-	cursorEvents, cursorMeta, cursorErrs, cursorDirty, newCursorMap := scanCursor(opts.CursorStateDB, opts.CursorChatDirs, cache.CursorEntries)
-	allEvents = append(allEvents, cursorEvents...)
-	decodeErrors += cursorErrs
+	run(func() { metaMap = readAgySummaries(opts.AgyDirs) })
 
-	copilotEvents, copilotMeta, copilotErrs, copilotDirty, newCopilotMap := scanCopilot(opts.CopilotDirs, cache.CopilotEntries)
-	allEvents = append(allEvents, copilotEvents...)
-	decodeErrors += copilotErrs
+	if opts.CodexDir != "" {
+		run(func() { codexRes, codexDirty, newCodexMap = scanCodex(opts.CodexDir, cache.CodexEntries) })
+	}
+	if len(opts.OMPDirs) > 0 {
+		run(func() { ompRes, ompDirty, newOMPMap = scanPiFamily(opts.OMPDirs, SourceOMP, cache.OMPEntries) })
+	}
+	if len(opts.PiDirs) > 0 {
+		run(func() { piRes, piDirty, newPiMap = scanPiFamily(opts.PiDirs, SourcePi, cache.PiEntries) })
+	}
+	if len(opts.ClaudeDirs) > 0 {
+		run(func() { claudeRes, claudeDirty, newClaudeMap = scanClaude(opts.ClaudeDirs, cache.ClaudeEntries) })
+	}
+	if opts.OpenCodeDB != "" {
+		run(func() { ocEvents, ocMeta, ocErrs, ocDirty, newOCMap = scanOpenCode(opts.OpenCodeDB, cache.OpenCodeEntries) })
+	}
+	if opts.CursorStateDB != "" || len(opts.CursorChatDirs) > 0 {
+		run(func() {
+			cursorEvents, cursorMeta, cursorErrs, cursorDirty, newCursorMap = scanCursor(opts.CursorStateDB, opts.CursorChatDirs, cache.CursorEntries)
+		})
+	}
+	if len(opts.CopilotDirs) > 0 {
+		run(func() { copilotEvents, copilotMeta, copilotErrs, copilotDirty, newCopilotMap = scanCopilot(opts.CopilotDirs, cache.CopilotEntries) })
+	}
+	if opts.ZedDB != "" {
+		run(func() { zedEvents, zedMeta, zedErrs, zedDirty, newZedMap = scanZed(opts.ZedDB, cache.ZedEntries) })
+	}
+	if len(opts.GeminiDirs) > 0 {
+		run(func() { geminiEvents, geminiMeta, geminiErrs, geminiDirty, newGeminiMap = scanGemini(opts.GeminiDirs, cache.GeminiEntries) })
+	}
+	if len(opts.ClineDirs) > 0 {
+		run(func() { clineEvents, clineMeta, clineErrs, clineDirty, newClineMap = scanClineFamily(SourceCline, opts.ClineDirs, cache.ClineEntries) })
+	}
+	if len(opts.RooDirs) > 0 {
+		run(func() { rooEvents, rooMeta, rooErrs, rooDirty, newRooMap = scanClineFamily(SourceRoo, opts.RooDirs, cache.RooEntries) })
+	}
+	if len(opts.QwenDirs) > 0 {
+		run(func() { qwenEvents, qwenMeta, qwenErrs, qwenDirty, newQwenMap = scanQwen(opts.QwenDirs, cache.QwenEntries) })
+	}
+	if len(opts.DroidDirs) > 0 {
+		run(func() { droidEvents, droidMeta, droidErrs, droidDirty, newDroidMap = scanDroid(opts.DroidDirs, cache.DroidEntries) })
+	}
+	if len(opts.AmpDirs) > 0 {
+		run(func() { ampEvents, ampMeta, ampErrs, ampDirty, newAmpMap = scanAmp(opts.AmpDirs, cache.AmpEntries) })
+	}
 
-	zedEvents, zedMeta, zedErrs, zedDirty, newZedMap := scanZed(opts.ZedDB, cache.ZedEntries)
-	allEvents = append(allEvents, zedEvents...)
-	decodeErrors += zedErrs
-
-	geminiEvents, geminiMeta, geminiErrs, geminiDirty, newGeminiMap := scanGemini(opts.GeminiDirs, cache.GeminiEntries)
-	allEvents = append(allEvents, geminiEvents...)
-	decodeErrors += geminiErrs
-
-	clineEvents, clineMeta, clineErrs, clineDirty, newClineMap := scanClineFamily(SourceCline, opts.ClineDirs, cache.ClineEntries)
-	allEvents = append(allEvents, clineEvents...)
-	decodeErrors += clineErrs
-
-	rooEvents, rooMeta, rooErrs, rooDirty, newRooMap := scanClineFamily(SourceRoo, opts.RooDirs, cache.RooEntries)
-	allEvents = append(allEvents, rooEvents...)
-	decodeErrors += rooErrs
-
-	qwenEvents, qwenMeta, qwenErrs, qwenDirty, newQwenMap := scanQwen(opts.QwenDirs, cache.QwenEntries)
-	allEvents = append(allEvents, qwenEvents...)
-	decodeErrors += qwenErrs
-
-	droidEvents, droidMeta, droidErrs, droidDirty, newDroidMap := scanDroid(opts.DroidDirs, cache.DroidEntries)
-	allEvents = append(allEvents, droidEvents...)
-	decodeErrors += droidErrs
-
-	ampEvents, ampMeta, ampErrs, ampDirty, newAmpMap := scanAmp(opts.AmpDirs, cache.AmpEntries)
-	allEvents = append(allEvents, ampEvents...)
-	decodeErrors += ampErrs
+	wg.Wait()
 
 	anyDirty := agyDirty || codexDirty || ompDirty || piDirty || claudeDirty || ocDirty ||
 		cursorDirty || copilotDirty || zedDirty || geminiDirty || clineDirty || rooDirty || qwenDirty || droidDirty || ampDirty
 	if opts.CachePath != "" && anyDirty {
-		saveCache(opts.CachePath, diskCache{
+		updated := diskCache{
 			Version:         cacheVersion,
-			AgyEntries:      newAgyCache,
+			AgyEntries:      newAgyMap,
 			CodexEntries:    newCodexMap,
 			OMPEntries:      newOMPMap,
 			PiEntries:       newPiMap,
@@ -545,10 +601,47 @@ func ScanWithOptions(opts ScanOptions) (*Snapshot, error) {
 			QwenEntries:     newQwenMap,
 			DroidEntries:    newDroidMap,
 			AmpEntries:      newAmpMap,
-		})
+		}
+		if opts.AsyncCacheSave {
+			saveCacheAsync(opts.CachePath, updated)
+		} else {
+			saveCache(opts.CachePath, updated)
+		}
 	}
 
-	metaMap := readAgySummaries(opts.AgyDirs)
+	agyEventCount := 0
+	decodeErrors := codexRes.DecodeErrors + ompRes.DecodeErrors + piRes.DecodeErrors + claudeRes.DecodeErrors +
+		ocErrs + cursorErrs + copilotErrs + zedErrs + geminiErrs + clineErrs + rooErrs + qwenErrs + droidErrs + ampErrs
+	for _, r := range agyResults {
+		decodeErrors += r.DecodeErrors
+		agyEventCount += len(r.Events)
+	}
+
+	totalEventCount := agyEventCount + len(codexRes.Events) + len(ompRes.Events) + len(piRes.Events) +
+		len(claudeRes.Events) + len(ocEvents) + len(cursorEvents) + len(copilotEvents) + len(zedEvents) +
+		len(geminiEvents) + len(clineEvents) + len(rooEvents) + len(qwenEvents) + len(droidEvents) + len(ampEvents)
+	allEvents := make([]CachedEvent, 0, totalEventCount)
+	for _, r := range agyResults {
+		allEvents = append(allEvents, r.Events...)
+	}
+	allEvents = append(allEvents, codexRes.Events...)
+	allEvents = append(allEvents, ompRes.Events...)
+	allEvents = append(allEvents, piRes.Events...)
+	allEvents = append(allEvents, claudeRes.Events...)
+	allEvents = append(allEvents, ocEvents...)
+	allEvents = append(allEvents, cursorEvents...)
+	allEvents = append(allEvents, copilotEvents...)
+	allEvents = append(allEvents, zedEvents...)
+	allEvents = append(allEvents, geminiEvents...)
+	allEvents = append(allEvents, clineEvents...)
+	allEvents = append(allEvents, rooEvents...)
+	allEvents = append(allEvents, qwenEvents...)
+	allEvents = append(allEvents, droidEvents...)
+	allEvents = append(allEvents, ampEvents...)
+
+	if metaMap == nil {
+		metaMap = make(map[string]SessionMeta)
+	}
 	for _, list := range [][]SessionMeta{
 		codexRes.Meta, ompRes.Meta, piRes.Meta, claudeRes.Meta, ocMeta,
 		cursorMeta, copilotMeta, zedMeta, geminiMeta, clineMeta, rooMeta, qwenMeta, droidMeta, ampMeta,
@@ -786,167 +879,250 @@ func BuildSnapshotFromEvents(events []CachedEvent, dbCount, decodeErrors int, no
 	return BuildSnapshotFromEventsWithMeta(events, dbCount, decodeErrors, now, dur, nil)
 }
 
-// BuildSnapshotFromEventsWithMeta aggregates cached events and attaches session search metadata.
-func BuildSnapshotFromEventsWithMeta(events []CachedEvent, dbCount, decodeErrors int, now time.Time, dur time.Duration, metaMap map[string]SessionMeta) *Snapshot {
-	localNow := now.In(time.Local)
-	todayStr := localNow.Format("2006-01-02")
+type localDayInfo struct {
+	startTS int64
+	endTS   int64
+	dayStr  string
+	wday    int // Mon=0..Sun=6
+	normal  bool
+}
 
-	seenReq := make(map[string]struct{}, len(events))
-	dedupedCount := 0
-	unreportedCount := 0
+type localDayCache struct {
+	last     localDayInfo
+	byBucket map[int64]localDayInfo
+}
 
-	var validEvents []CachedEvent
-	validEvents = make([]CachedEvent, 0, len(events))
-
-	for _, ev := range events {
-		if ev.Source == "" {
-			ev.Source = SourceAgy
-		}
-		if ev.ReqID != "" {
-			if _, dup := seenReq[ev.ReqID]; dup {
-				dedupedCount++
-				continue
-			}
-			seenReq[ev.ReqID] = struct{}{}
-		}
-		if ev.Unreported || ev.Total() == 0 {
-			unreportedCount++
-			continue
-		}
-		validEvents = append(validEvents, ev)
-	}
-
-	bySource := make(map[SourceKey]SourceSnapshot, len(AllSourceKeys))
-	for _, sk := range AllSourceKeys {
-		var subset []CachedEvent
-		if sk == SourceAll {
-			subset = validEvents
-		} else {
-			for _, ev := range validEvents {
-				if ev.Source == sk {
-					subset = append(subset, ev)
-				}
-			}
-		}
-		bySource[sk] = aggregateSource(subset, todayStr)
-	}
-
-	allSnap := bySource[SourceAll]
-	srcCounts := make(map[SourceKey]int, len(AllSourceKeys))
-	for _, sk := range AllSourceKeys {
-		srcCounts[sk] = bySource[sk].ActiveSessions
-	}
-	return &Snapshot{
-		GeneratedAt:        localNow,
-		FirstDate:          allSnap.FirstDate,
-		LastDate:           allSnap.LastDate,
-		Today:              todayStr,
-		DBCount:            dbCount,
-		ActiveDBCount:      allSnap.ActiveSessions,
-		SourceActiveCounts: srcCounts,
-		DedupedCount:       dedupedCount,
-		UnreportedCount:    unreportedCount,
-		DecodeErrors:       decodeErrors,
-		ScanDuration:       dur,
-		AllDays:            allSnap.AllDays,
-		Ranges:             allSnap.Ranges,
-		BySource:           bySource,
-		Sessions:           buildSessionsFromEvents(validEvents, metaMap),
+func newLocalDayCache() *localDayCache {
+	return &localDayCache{
+		byBucket: make(map[int64]localDayInfo, 256),
 	}
 }
 
-func aggregateSource(events []CachedEvent, todayStr string) SourceSnapshot {
-	cutoffs := map[RangeKey]string{
-		RangeToday: todayStr,
-		Range7D:    shiftDay(todayStr, -6),
-		Range30D:   shiftDay(todayStr, -29),
-		Range90D:   shiftDay(todayStr, -89),
-		RangeAll:   "0000-00-00",
+func (c *localDayCache) resolve(ts int64) (dayStr string, wday int, hour int) {
+	if c.last.dayStr != "" && ts >= c.last.startTS && ts < c.last.endTS {
+		if c.last.normal {
+			return c.last.dayStr, c.last.wday, int((ts - c.last.startTS) / 3600)
+		}
+		dt := time.Unix(ts, 0).In(time.Local)
+		return c.last.dayStr, c.last.wday, dt.Hour()
+	}
+	b := ts / 86400
+	for _, k := range [3]int64{b, b - 1, b + 1} {
+		if d, ok := c.byBucket[k]; ok && ts >= d.startTS && ts < d.endTS {
+			c.last = d
+			if d.normal {
+				return d.dayStr, d.wday, int((ts - d.startTS) / 3600)
+			}
+			dt := time.Unix(ts, 0).In(time.Local)
+			return d.dayStr, d.wday, dt.Hour()
+		}
+	}
+	dt := time.Unix(ts, 0).In(time.Local)
+	y, m, day := dt.Date()
+	startTS := time.Date(y, m, day, 0, 0, 0, 0, time.Local).Unix()
+	endTS := time.Date(y, m, day+1, 0, 0, 0, 0, time.Local).Unix()
+	d := localDayInfo{
+		startTS: startTS,
+		endTS:   endTS,
+		dayStr:  dt.Format("2006-01-02"),
+		wday:    (int(dt.Weekday()) + 6) % 7,
+		normal:  endTS-startTS == 86400,
+	}
+	c.byBucket[startTS/86400] = d
+	c.last = d
+	return d.dayStr, d.wday, dt.Hour()
+}
+
+type dayAgg struct {
+	stats     DayStats
+	wday      int
+	sessions  map[string]struct{}
+	hourCells [24]HeatCell
+}
+
+type sourceAgg struct {
+	days map[string]*dayAgg
+}
+
+func newSourceAgg() *sourceAgg {
+	return &sourceAgg{
+		days: make(map[string]*dayAgg, 64),
+	}
+}
+
+func (sa *sourceAgg) addEvent(ev *CachedEvent, dayCache *localDayCache, lastDay *string, lastConv *string, lastDA **dayAgg) {
+	dayStr, wday, hour := dayCache.resolve(ev.Timestamp)
+	var da *dayAgg
+	if *lastDA != nil && dayStr == *lastDay {
+		da = *lastDA
+	} else {
+		da = sa.days[dayStr]
+		if da == nil {
+			da = &dayAgg{
+				stats: DayStats{
+					Day:    dayStr,
+					Models: make(map[string]ModelUsage, 4),
+				},
+				wday:     wday,
+				sessions: make(map[string]struct{}, 8),
+			}
+			sa.days[dayStr] = da
+		}
+		*lastDay = dayStr
+		*lastConv = ""
+		*lastDA = da
+	}
+	if ev.ConvKey != *lastConv {
+		da.sessions[ev.ConvKey] = struct{}{}
+		*lastConv = ev.ConvKey
 	}
 
-	activeSessions := make(map[string]struct{})
-	allDaysMap := map[string]*DayStats{}
-	daySessions := map[string]map[string]struct{}{}
-	rangeSessions := map[RangeKey]map[string]struct{}{
-		RangeToday: {},
-		Range7D:    {},
-		Range30D:   {},
-		Range90D:   {},
-		RangeAll:   {},
+	ds := &da.stats
+	ds.Responses++
+	ds.Input += ev.Input
+	ds.Output += ev.Output
+	ds.Thinking += ev.Thinking
+	ds.CacheRead += ev.CacheRead
+	ds.CacheWrite += ev.CacheWrite
+	ds.TotalOnly += ev.TotalOnly
+	if ev.DurationMs > ds.LongestMs {
+		ds.LongestMs = ev.DurationMs
+	}
+
+	mu := ds.Models[ev.Model]
+	mu.Model = ev.Model
+	if mu.Source == "" {
+		mu.Source = ev.Source
+	}
+	mu.Responses++
+	mu.Input += ev.Input
+	mu.Output += ev.Output
+	mu.Thinking += ev.Thinking
+	mu.CacheRead += ev.CacheRead
+	mu.CacheWrite += ev.CacheWrite
+	mu.TotalOnly += ev.TotalOnly
+	ds.Models[ev.Model] = mu
+
+	da.hourCells[hour].Tokens += ev.Total()
+	da.hourCells[hour].Responses++
+}
+
+func mergeSourceAggs(parts []*sourceAgg) *sourceAgg {
+	all := &sourceAgg{
+		days: make(map[string]*dayAgg, 256),
+	}
+	for _, p := range parts {
+		if p == nil || len(p.days) == 0 {
+			continue
+		}
+		for dayStr, src := range p.days {
+			dst := all.days[dayStr]
+			if dst == nil {
+				dst = &dayAgg{
+					stats: DayStats{
+						Day:    dayStr,
+						Models: make(map[string]ModelUsage, len(src.stats.Models)),
+					},
+					wday:     src.wday,
+					sessions: make(map[string]struct{}, len(src.sessions)),
+				}
+				all.days[dayStr] = dst
+			}
+			for ck := range src.sessions {
+				dst.sessions[ck] = struct{}{}
+			}
+			ds := &dst.stats
+			ss := &src.stats
+			ds.Responses += ss.Responses
+			ds.Input += ss.Input
+			ds.Output += ss.Output
+			ds.Thinking += ss.Thinking
+			ds.CacheRead += ss.CacheRead
+			ds.CacheWrite += ss.CacheWrite
+			ds.TotalOnly += ss.TotalOnly
+			if ss.LongestMs > ds.LongestMs {
+				ds.LongestMs = ss.LongestMs
+			}
+			for mName, sm := range ss.Models {
+				dm := ds.Models[mName]
+				dm.Model = mName
+				if dm.Source == "" {
+					dm.Source = sm.Source
+				}
+				dm.Responses += sm.Responses
+				dm.Input += sm.Input
+				dm.Output += sm.Output
+				dm.Thinking += sm.Thinking
+				dm.CacheRead += sm.CacheRead
+				dm.CacheWrite += sm.CacheWrite
+				dm.TotalOnly += sm.TotalOnly
+				ds.Models[mName] = dm
+			}
+			for h := 0; h < 24; h++ {
+				dst.hourCells[h].Tokens += src.hourCells[h].Tokens
+				dst.hourCells[h].Responses += src.hourCells[h].Responses
+			}
+		}
+	}
+	return all
+}
+
+func finalizeSourceAgg(sa *sourceAgg, todayStr string, cutoffs [5]string) SourceSnapshot {
+	if sa == nil || len(sa.days) == 0 {
+		ranges := make(map[RangeKey]RangeSummary, len(AllRangeKeys))
+		for i, rk := range AllRangeKeys {
+			from := cutoffs[i]
+			to := todayStr
+			if rk == RangeAll {
+				from = todayStr
+			}
+			ranges[rk] = RangeSummary{From: from, To: to}
+		}
+		return SourceSnapshot{
+			FirstDate: todayStr,
+			LastDate:  todayStr,
+			AllDays:   map[string]DayStats{},
+			Ranges:    ranges,
+		}
+	}
+
+	sortedDays := make([]string, 0, len(sa.days))
+	finalDays := make(map[string]DayStats, len(sa.days))
+	var rangeSessions [5]map[string]struct{}
+	for i := range rangeSessions {
+		rangeSessions[i] = make(map[string]struct{}, 64)
 	}
 	var weekdayHour [5][7][24]HeatCell
 
-	for _, ev := range events {
-		activeSessions[ev.ConvKey] = struct{}{}
-		dt := time.Unix(ev.Timestamp, 0).In(time.Local)
-		dayStr := dt.Format("2006-01-02")
-		wday := (int(dt.Weekday()) + 6) % 7 // Mon=0..Sun=6
-		hour := dt.Hour()
-		tokSum := ev.Total()
-
-		ds := allDaysMap[dayStr]
-		if ds == nil {
-			ds = &DayStats{
-				Day:    dayStr,
-				Models: map[string]ModelUsage{},
-			}
-			allDaysMap[dayStr] = ds
-			daySessions[dayStr] = map[string]struct{}{}
-		}
-		daySessions[dayStr][ev.ConvKey] = struct{}{}
-		ds.Responses++
-		ds.Input += ev.Input
-		ds.Output += ev.Output
-		ds.Thinking += ev.Thinking
-		ds.CacheRead += ev.CacheRead
-		ds.CacheWrite += ev.CacheWrite
-		ds.TotalOnly += ev.TotalOnly
-		if ev.DurationMs > ds.LongestMs {
-			ds.LongestMs = ev.DurationMs
-		}
-
-		mu := ds.Models[ev.Model]
-		mu.Model = ev.Model
-		if mu.Source == "" {
-			mu.Source = ev.Source
-		}
-		mu.Responses++
-		mu.Input += ev.Input
-		mu.Output += ev.Output
-		mu.Thinking += ev.Thinking
-		mu.CacheRead += ev.CacheRead
-		mu.CacheWrite += ev.CacheWrite
-		mu.TotalOnly += ev.TotalOnly
-		ds.Models[ev.Model] = mu
-
-		for i, rk := range AllRangeKeys {
-			if dayStr >= cutoffs[rk] {
-				rangeSessions[rk][ev.ConvKey] = struct{}{}
-				weekdayHour[i][wday][hour].Tokens += tokSum
-				weekdayHour[i][wday][hour].Responses++
-			}
-		}
-	}
-
-	sortedDays := make([]string, 0, len(allDaysMap))
-	finalDays := make(map[string]DayStats, len(allDaysMap))
-	for dayStr, ds := range allDaysMap {
-		ds.Sessions = len(daySessions[dayStr])
-		finalDays[dayStr] = *ds
+	for dayStr, da := range sa.days {
+		da.stats.Sessions = len(da.sessions)
+		finalDays[dayStr] = da.stats
 		sortedDays = append(sortedDays, dayStr)
+
+		for i := range AllRangeKeys {
+			if dayStr >= cutoffs[i] {
+				rs := rangeSessions[i]
+				for ck := range da.sessions {
+					rs[ck] = struct{}{}
+				}
+				w := da.wday
+				for h := 0; h < 24; h++ {
+					if da.hourCells[h].Responses > 0 || da.hourCells[h].Tokens > 0 {
+						weekdayHour[i][w][h].Tokens += da.hourCells[h].Tokens
+						weekdayHour[i][w][h].Responses += da.hourCells[h].Responses
+					}
+				}
+			}
+		}
 	}
 	sort.Strings(sortedDays)
 
-	firstDate := todayStr
-	lastDate := todayStr
-	if len(sortedDays) > 0 {
-		firstDate = sortedDays[0]
-		lastDate = sortedDays[len(sortedDays)-1]
-	}
+	firstDate := sortedDays[0]
+	lastDate := sortedDays[len(sortedDays)-1]
 
 	ranges := make(map[RangeKey]RangeSummary, len(AllRangeKeys))
 	for i, rk := range AllRangeKeys {
-		from := cutoffs[rk]
+		from := cutoffs[i]
 		to := todayStr
 		if rk == RangeAll {
 			from = firstDate
@@ -958,12 +1134,12 @@ func aggregateSource(events []CachedEvent, todayStr string) SourceSnapshot {
 		sum := RangeSummary{
 			From:        from,
 			To:          to,
-			Sessions:    len(rangeSessions[rk]),
+			Sessions:    len(rangeSessions[i]),
 			WeekdayHour: weekdayHour[i],
 		}
 
-		modelAgg := map[string]ModelUsage{}
-		activeSet := map[string]struct{}{}
+		modelAgg := make(map[string]ModelUsage, 16)
+		activeSet := make(map[string]struct{}, len(sortedDays))
 
 		for _, dayStr := range sortedDays {
 			if dayStr < from || dayStr > to {
@@ -1030,9 +1206,108 @@ func aggregateSource(events []CachedEvent, todayStr string) SourceSnapshot {
 	return SourceSnapshot{
 		FirstDate:      firstDate,
 		LastDate:       lastDate,
-		ActiveSessions: len(activeSessions),
+		ActiveSessions: len(rangeSessions[4]), // RangeAll
 		AllDays:        finalDays,
 		Ranges:         ranges,
+	}
+}
+
+// BuildSnapshotFromEventsWithMeta aggregates cached events and attaches session search metadata.
+func BuildSnapshotFromEventsWithMeta(events []CachedEvent, dbCount, decodeErrors int, now time.Time, dur time.Duration, metaMap map[string]SessionMeta) *Snapshot {
+	localNow := now.In(time.Local)
+	todayStr := localNow.Format("2006-01-02")
+	cutoffs := [5]string{
+		todayStr,
+		shiftDay(todayStr, -6),
+		shiftDay(todayStr, -29),
+		shiftDay(todayStr, -89),
+		"0000-00-00",
+	}
+
+	seenReq := make(map[string]struct{}, min(len(events), 65536))
+	dedupedCount := 0
+	unreportedCount := 0
+
+	validEvents := make([]CachedEvent, 0, len(events))
+	sourceAggs := make(map[SourceKey]*sourceAgg, len(AllSourceKeys))
+	dayCache := newLocalDayCache()
+
+	var (
+		lastSrc  SourceKey
+		lastSA   *sourceAgg
+		lastDay  string
+		lastConv string
+		lastDA   *dayAgg
+	)
+
+	for i := range events {
+		ev := events[i]
+		if ev.Source == "" {
+			ev.Source = SourceAgy
+		}
+		if ev.ReqID != "" {
+			if _, dup := seenReq[ev.ReqID]; dup {
+				dedupedCount++
+				continue
+			}
+			seenReq[ev.ReqID] = struct{}{}
+		}
+		if ev.Unreported || ev.Total() == 0 {
+			unreportedCount++
+			continue
+		}
+		validEvents = append(validEvents, ev)
+
+		var sa *sourceAgg
+		if ev.Source == lastSrc && lastSA != nil {
+			sa = lastSA
+		} else {
+			sa = sourceAggs[ev.Source]
+			if sa == nil {
+				sa = newSourceAgg()
+				sourceAggs[ev.Source] = sa
+			}
+			lastSrc = ev.Source
+			lastSA = sa
+			lastDay = ""
+			lastConv = ""
+			lastDA = nil
+		}
+		sa.addEvent(&ev, dayCache, &lastDay, &lastConv, &lastDA)
+	}
+
+	bySource := make(map[SourceKey]SourceSnapshot, len(AllSourceKeys))
+	nonEmptyAggs := make([]*sourceAgg, 0, len(AllSourceKeys))
+	for _, sk := range AllSourceKeys[1:] {
+		sa := sourceAggs[sk]
+		if sa != nil && len(sa.days) > 0 {
+			nonEmptyAggs = append(nonEmptyAggs, sa)
+		}
+		bySource[sk] = finalizeSourceAgg(sa, todayStr, cutoffs)
+	}
+	bySource[SourceAll] = finalizeSourceAgg(mergeSourceAggs(nonEmptyAggs), todayStr, cutoffs)
+
+	allSnap := bySource[SourceAll]
+	srcCounts := make(map[SourceKey]int, len(AllSourceKeys))
+	for _, sk := range AllSourceKeys {
+		srcCounts[sk] = bySource[sk].ActiveSessions
+	}
+	return &Snapshot{
+		GeneratedAt:        localNow,
+		FirstDate:          allSnap.FirstDate,
+		LastDate:           allSnap.LastDate,
+		Today:              todayStr,
+		DBCount:            dbCount,
+		ActiveDBCount:      allSnap.ActiveSessions,
+		SourceActiveCounts: srcCounts,
+		DedupedCount:       dedupedCount,
+		UnreportedCount:    unreportedCount,
+		DecodeErrors:       decodeErrors,
+		ScanDuration:       dur,
+		AllDays:            allSnap.AllDays,
+		Ranges:             allSnap.Ranges,
+		BySource:           bySource,
+		Sessions:           buildSessionsFromEvents(validEvents, metaMap),
 	}
 }
 
@@ -1155,16 +1430,20 @@ func cloneEntryMap(m map[string]cachedDBEntry) map[string]cachedDBEntry {
 	return out
 }
 
-func loadCache(cachePath string) diskCache {
+func loadCacheReadOnly(cachePath string) diskCache {
 	memCacheMu.Lock()
 	defer memCacheMu.Unlock()
-	if memLoaded {
-		return cloneDiskCache(memCache)
+	if memLoaded && memCachePath == cachePath {
+		return memCache
 	}
 	memLoaded = true
+	memCachePath = cachePath
+	memCache = emptyDiskCache()
+	go cleanupLegacyGobCaches(cachePath)
+
 	f, err := os.Open(cachePath)
 	if err != nil {
-		return cloneDiskCache(memCache)
+		return memCache
 	}
 	defer f.Close()
 
@@ -1173,7 +1452,38 @@ func loadCache(cachePath string) diskCache {
 		normalizeDiskCache(&dc)
 		memCache = dc
 	}
-	return cloneDiskCache(memCache)
+	return memCache
+}
+
+func loadCache(cachePath string) diskCache {
+	return cloneDiskCache(loadCacheReadOnly(cachePath))
+}
+
+func cleanupLegacyGobCaches(cachePath string) {
+	if cachePath == "" {
+		return
+	}
+	base := filepath.Base(cachePath)
+	if !strings.HasPrefix(base, "db_cache_v") || !strings.HasSuffix(base, ".gob") {
+		return
+	}
+	dir := filepath.Dir(cachePath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name == base {
+			continue
+		}
+		if strings.HasPrefix(name, "db_cache_v") && strings.HasSuffix(name, ".gob") {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
 }
 
 func cloneDiskCache(dc diskCache) diskCache {
@@ -1197,13 +1507,7 @@ func cloneDiskCache(dc diskCache) diskCache {
 	}
 }
 
-func saveCache(cachePath string, dc diskCache) {
-	normalizeDiskCache(&dc)
-	memCacheMu.Lock()
-	memCache = cloneDiskCache(dc)
-	memLoaded = true
-	memCacheMu.Unlock()
-
+func writeDiskCacheFile(cachePath string, dc diskCache) {
 	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
 		return
 	}
@@ -1219,4 +1523,66 @@ func saveCache(cachePath string, dc diskCache) {
 		return
 	}
 	_ = os.Rename(tmp, cachePath)
+}
+
+func saveCache(cachePath string, dc diskCache) {
+	normalizeDiskCache(&dc)
+	memCacheMu.Lock()
+	memCache = cloneDiskCache(dc)
+	memCachePath = cachePath
+	memLoaded = true
+	memCacheMu.Unlock()
+
+	writeDiskCacheFile(cachePath, dc)
+}
+
+func saveCacheAsync(cachePath string, dc diskCache) {
+	normalizeDiskCache(&dc)
+	memCacheMu.Lock()
+	memCache = dc
+	memCachePath = cachePath
+	memLoaded = true
+	memCacheMu.Unlock()
+
+	cacheWriteMu.Lock()
+	cacheWritePath = cachePath
+	cacheWriteData = dc
+	cacheWriteHasNew = true
+	if cacheWriteInProg {
+		cacheWriteMu.Unlock()
+		return
+	}
+	cacheWriteInProg = true
+	doneCh := make(chan struct{})
+	cacheWriteDoneCh = doneCh
+	cacheWriteMu.Unlock()
+
+	go func() {
+		defer close(doneCh)
+		for {
+			cacheWriteMu.Lock()
+			if !cacheWriteHasNew {
+				cacheWriteInProg = false
+				cacheWriteMu.Unlock()
+				return
+			}
+			p := cacheWritePath
+			data := cacheWriteData
+			cacheWriteHasNew = false
+			cacheWriteMu.Unlock()
+
+			writeDiskCacheFile(p, data)
+		}
+	}()
+}
+
+// FlushCache waits for any in-flight asynchronous cache persistence to finish.
+func FlushCache() {
+	cacheWriteMu.Lock()
+	ch := cacheWriteDoneCh
+	inProg := cacheWriteInProg
+	cacheWriteMu.Unlock()
+	if inProg && ch != nil {
+		<-ch
+	}
 }
