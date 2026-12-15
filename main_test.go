@@ -139,22 +139,24 @@ func TestNativeView(t *testing.T) {
 		t.Fatalf("expected combined total 57.0M in view, got texts: %q", tt.Texts())
 	}
 
-	checks := []struct {
+	primaryChecks := []struct {
 		pill string
 		want string
 	}{
 		{"Agy", "25.5M"},
 		{"Codex", "14.5M"},
 		{"OMP", "10.0M"},
-		{"Pi", "2.0M"},
 		{"Claude", "3.0M"},
-		{"OpenCode", "1.0M"},
+		{"Pi", "2.0M"},
 		{"Cursor", "1.0M"},
 	}
 	if tt.HasText("Amp") {
 		t.Fatalf("expected 0-session source Amp to be auto-hidden from top pill strip")
 	}
-	for _, tc := range checks {
+	if tt.HasText("OpenCode") || !tt.HasText("+1") {
+		t.Fatalf("expected overflow source OpenCode to be folded behind +1, got texts: %q", tt.Texts())
+	}
+	for _, tc := range primaryChecks {
 		if err := tt.Click(tc.pill); err != nil {
 			t.Fatalf("click %s: %v", tc.pill, err)
 		}
@@ -163,8 +165,31 @@ func TestNativeView(t *testing.T) {
 		}
 	}
 
+	// Expand "+1", select folded OpenCode, then collapse while OpenCode stays active on Row 1.
+	if err := tt.Click("+1"); err != nil {
+		t.Fatalf("expand overflow sources: %v", err)
+	}
+	if !tt.HasText("OpenCode") || !tt.HasText("收起") {
+		t.Fatalf("expected OpenCode and 收起 when expanded, got texts: %q", tt.Texts())
+	}
+	if err := tt.Click("OpenCode"); err != nil {
+		t.Fatalf("click OpenCode: %v", err)
+	}
+	if !tt.HasText("1.0M") || !tt.HasText("tokenhub/hy4-flash") {
+		t.Fatalf("after clicking OpenCode expected 1.0M & tokenhub/hy4-flash, got texts: %q", tt.Texts())
+	}
+	if err := tt.Click("收起"); err != nil {
+		t.Fatalf("collapse overflow sources: %v", err)
+	}
+	if !tt.HasText("OpenCode") || !tt.HasText("+2") {
+		t.Fatalf("expected active folded source OpenCode to remain visible on Row 1 with +2 when collapsed, got texts: %q", tt.Texts())
+	}
+
 	if err := tt.Click("全部"); err != nil {
 		t.Fatal(err)
+	}
+	if tt.HasText("OpenCode") || !tt.HasText("Cursor") || !tt.HasText("+1") {
+		t.Fatalf("expected OpenCode to fold back into +1 after switching back to 全部, got texts: %q", tt.Texts())
 	}
 	if err := tt.Click("今天"); err != nil {
 		t.Fatal(err)
@@ -564,11 +589,13 @@ func TestRenderVisualPreviews(t *testing.T) {
 		}
 	}
 
-	// 1. Compact Heatmap mode (404x570, Light theme)
+	// 1. Compact Heatmap mode (436x612, Light theme, collapsed +N)
 	a1 := newApp(statsSnap)
 	a1.themeMode.Set(2) // Light
 	tt1 := ui.NewTester(a1.view, compactWidth, compactHeight)
 	savePNG(tt1, "preview_compact_heat.png")
+	a1.sourcesExpanded.Set(true)
+	savePNG(tt1, "preview_compact_expanded.png")
 
 	// 2. Compact Curve Trend mode (404x570, Dark theme)
 	a1b := newApp(statsSnap)
@@ -602,4 +629,95 @@ func TestRenderVisualPreviews(t *testing.T) {
 	tt4 := ui.NewTester(a4.comfyView, comfyWidth, comfyHeight)
 	tt4.SetTitleBar(ui.TitleBar{Height: 38, Left: 76, Bottom: 28})
 	savePNG(tt4, "preview_comfy_search.png")
+}
+
+func TestSourceStripOverflowBounds(t *testing.T) {
+	now := time.Now()
+	ranked := []struct {
+		sk     stats.SourceKey
+		tokens int64
+	}{
+		{stats.SourceAgy, 240_000_000},
+		{stats.SourceCodex, 170_000_000},
+		{stats.SourceClaude, 90_000_000},
+		{stats.SourceCursor, 60_000_000},
+		{stats.SourceCopilot, 45_000_000},
+		{stats.SourceZed, 30_000_000},
+		{stats.SourceOMP, 20_000_000},
+		{stats.SourcePi, 12_000_000},
+		{stats.SourceOpenCode, 8_000_000},
+	}
+	events := make([]stats.CachedEvent, 0, len(ranked))
+	for i, r := range ranked {
+		events = append(events, stats.CachedEvent{
+			Source:    r.sk,
+			ConvKey:   fmt.Sprintf("%s:s%d", r.sk, i),
+			Timestamp: now.Unix(),
+			Model:     "test-model",
+			Input:     r.tokens / 10,
+			CacheRead: r.tokens * 9 / 10,
+		})
+	}
+	snap := stats.BuildSnapshotFromEvents(events, len(events), 0, now, 4*time.Millisecond)
+
+	a := newApp(snap)
+	tt := ui.NewTester(a.view, compactWidth, compactHeight)
+
+	// Top sources by usage appear on Row 1 without clipping; overflow folds behind +4.
+	allRect, ok := tt.Find("全部")
+	if !ok {
+		t.Fatal("missing 全部 pill")
+	}
+	plusRect, ok := tt.Find("展开更多来源")
+	if !ok {
+		t.Fatalf("missing +N expand button, texts: %q", tt.Texts())
+	}
+	if plusRect.X+plusRect.W > float32(compactWidth-13)+0.5 {
+		t.Fatalf("+N button right edge %.1f exceeds container right edge %d", plusRect.X+plusRect.W, compactWidth-13)
+	}
+	if diff := plusRect.Y - allRect.Y; diff < -1 || diff > 1 {
+		t.Fatalf("expected +N button on same single row as 全部 (allY=%.1f, plusY=%.1f)", allRect.Y, plusRect.Y)
+	}
+
+	// Expand, pick long-named overflow source OpenCode, then collapse and verify single-row bounds still hold.
+	if err := tt.Click("展开更多来源"); err != nil {
+		t.Fatalf("expand: %v", err)
+	}
+	for _, r := range ranked {
+		lbl := sourceLabel(r.sk)
+		rect, found := tt.Find(lbl)
+		if !found {
+			t.Fatalf("expanded strip missing %s", lbl)
+		}
+		if rect.X+rect.W > float32(compactWidth-13)+0.5 {
+			t.Fatalf("expanded pill %s right edge %.1f overflows container", lbl, rect.X+rect.W)
+		}
+	}
+	if err := tt.Click("OpenCode"); err != nil {
+		t.Fatalf("click OpenCode: %v", err)
+	}
+	if err := tt.Click("收起更多来源"); err != nil {
+		t.Fatalf("collapse: %v", err)
+	}
+	ocRect, ok := tt.Find("OpenCode")
+	if !ok {
+		t.Fatalf("expected active OpenCode pill to stay visible when collapsed, texts: %q", tt.Texts())
+	}
+	plusRect, ok = tt.Find("展开更多来源")
+	if !ok {
+		t.Fatal("expected +N button after collapsing")
+	}
+	if diff := ocRect.Y - allRect.Y; diff < -1 || diff > 1 {
+		t.Fatalf("expected active OpenCode on Row 1 (allY=%.1f, ocY=%.1f)", allRect.Y, ocRect.Y)
+	}
+	if plusRect.X+plusRect.W > float32(compactWidth-13)+0.5 || ocRect.X+ocRect.W > plusRect.X+0.5 {
+		t.Fatalf("collapsed row with OpenCode overflows: oc=%+v plus=%+v", ocRect, plusRect)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("static effects: %v", se)
+	}
 }

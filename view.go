@@ -1,7 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,8 +39,9 @@ type app struct {
 	backfillSig   *ui.Signal[string]
 	indexRevSig   *ui.Signal[int]
 	indexStatusSig *ui.Signal[string]
-	sourceIdx     *ui.Signal[int] // index into stats.AllSourceKeys
-	rangeIdx      *ui.Signal[int] // 0=今天, 1=7天, 2=30天, 3=90天, 4=全部
+	sourceIdx       *ui.Signal[int] // index into stats.AllSourceKeys
+	sourcesExpanded *ui.Signal[bool]
+	rangeIdx        *ui.Signal[int] // 0=今天, 1=7天, 2=30天, 3=90天, 4=全部
 	heatMetric     *ui.Signal[int] // 0=Token, 1=次数
 	heatMode       *ui.Signal[int] // 0=日历, 1=时段
 	heatHover      *ui.Signal[string]
@@ -78,8 +82,9 @@ func newApp(initial *stats.Snapshot) *app {
 		backfillSig:    ui.NewSignal(""),
 		indexRevSig:    ui.NewSignal(0),
 		indexStatusSig: ui.NewSignal(""),
-		sourceIdx:      ui.NewSignal(0), // 全部
-		rangeIdx:       ui.NewSignal(4), // 全部
+		sourceIdx:       ui.NewSignal(0), // 全部
+		sourcesExpanded: ui.NewSignal(false),
+		rangeIdx:        ui.NewSignal(4), // 全部
 		heatMetric:     ui.NewSignal(0), // Token
 		heatMode:       ui.NewSignal(0), // 日历
 		heatHover:      ui.NewSignal(""),
@@ -345,6 +350,7 @@ func (a *app) renderView(standalone bool) {
 				return "搜索 (⌘K)"
 			}).
 			Style(
+				s.Shrink(0),
 				s.Radius(8.5),
 				s.BorderWidth(1),
 				s.Padding(4, 9.5),
@@ -400,28 +406,6 @@ func (a *app) renderView(standalone bool) {
 	}
 
 	ui.Column().Style(rootStyle).Children(func() {
-		pillOpts := make([]pillOption, 0, len(stats.AllSourceKeys))
-		for i, sk := range stats.AllSourceKeys {
-			idx := i
-			srcKey := sk
-			opt := pillOption{Label: sourceLabel(sk)}
-			if sk != stats.SourceAll {
-				opt.Dot = sourceColor(sk)
-				opt.Visible = func() bool {
-					if a.sourceIdx.Get() == idx {
-						return true
-					}
-					snap := a.snapSig.Get()
-					if snap == nil {
-						return false
-					}
-					ss := snap.BySource[srcKey]
-					return ss.Ranges[stats.RangeAll].Total > 0 || ss.ActiveSessions > 0
-				}
-			}
-			pillOpts = append(pillOpts, opt)
-		}
-
 		// Sticky Header adapts cleanly between Compact popover and Comfortable standalone window.
 		ui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
 			ui.Row().DragWindow().Style(
@@ -431,7 +415,7 @@ func (a *app) renderView(standalone bool) {
 				s.Dynamic(func() s.Attr {
 					bar := titleBar.Get()
 					if bar.Left <= 0 {
-						return s.Attr{}
+						return s.Padding(0, 0, 0, 5)
 					}
 					padH := float32(13)
 					if isComfy() {
@@ -450,7 +434,7 @@ func (a *app) renderView(standalone bool) {
 							acc := getAccentPreset(a.accentIdx.Get()).Accent
 							return s.Of(
 								s.Background(acc),
-								s.Shadow(s.BoxShadow{Blur: 6, Spread: 1, Color: acc.Alpha(0.42)}),
+								s.Shadow(s.BoxShadow{Blur: 4, Spread: 0, Color: acc.Alpha(0.38)}),
 							)
 						}),
 					)
@@ -566,7 +550,7 @@ func (a *app) renderView(standalone bool) {
 
 			// Row 2: Client Switcher (plus inline Search pill in Comfortable wide layout)
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-				sourcePillStrip(a.sourceIdx, pillOpts, chartLayoutMode)
+				a.sourcePillStrip(chartLayoutMode)
 				ui.Show(isComfy, func() {
 					ui.Spacer()
 					renderSearchPill()
@@ -976,7 +960,7 @@ func (a *app) renderView(standalone bool) {
 					stats.FormatNumber(int64(snap.ActiveDBCount)),
 					snap.ScanDuration.Milliseconds(),
 				)
-			}).Style(mutedText, s.Grow(1), s.MinWidth(0), s.SingleLine(true), numAttr)
+			}).Style(mutedText, s.Grow(1), s.MinWidth(0), s.SingleLine(true), numAttr, s.Padding(0, 0, 0, 5))
 
 			ui.Button("退出").Label("退出应用").Style(
 				s.Background(s.Transparent),
@@ -1176,70 +1160,354 @@ func modelsCard(a *app, cardStyle, mutedText, numAttr s.Attr, compact bool) {
 }
 
 type pillOption struct {
-	Label   string
-	Dot     s.Color
-	Visible func() bool
+	Label string
+	Dot   s.Color
 }
 
-func sourcePillStrip(selected *ui.Signal[int], opts []pillOption, layoutMode *ui.Signal[int]) {
-	ui.Row().Scrollbars(false).Style(
+type sourcePillItem struct {
+	Idx   int
+	Key   stats.SourceKey
+	Label string
+	Dot   s.Color
+}
+
+type sourceStripState struct {
+	items         []sourcePillItem
+	hiddenCount   int
+	hiddenTooltip string
+	expanded      bool
+}
+
+func sourcePillItemsEqual(x, y []sourcePillItem) bool {
+	if len(x) != len(y) {
+		return false
+	}
+	for i := range x {
+		if x[i].Idx != y[i].Idx {
+			return false
+		}
+	}
+	return true
+}
+
+func sourceStripStateEqual(x, y sourceStripState) bool {
+	return x.hiddenCount == y.hiddenCount &&
+		x.hiddenTooltip == y.hiddenTooltip &&
+		x.expanded == y.expanded &&
+		sourcePillItemsEqual(x.items, y.items)
+}
+
+func estimateSourcePillWidth(label string, hasDot bool, comfy bool) float32 {
+	var textW float32
+	for _, r := range label {
+		switch {
+		case r > 127:
+			textW += 12.0
+		case r >= 'A' && r <= 'Z':
+			textW += 8.2
+		case r == 'i' || r == 'l' || r == 't' || r == 'r' || r == 'f' || r == 'j':
+			textW += 5.0
+		case r == 'm' || r == 'w':
+			textW += 9.6
+		default:
+			textW += 6.9
+		}
+	}
+	padW := float32(11.0)
+	if comfy {
+		padW = 14.0
+	}
+	dotW := float32(0)
+	if hasDot {
+		dotW = 9.0
+	}
+	return textW + padW + dotW
+}
+
+func activeSortedSourcePills(snap *stats.Snapshot, selectedIdx int) []sourcePillItem {
+	type rankedSource struct {
+		item       sourcePillItem
+		total      int64
+		activeSess int
+	}
+	ranked := make([]rankedSource, 0, len(stats.AllSourceKeys)-1)
+	for i := 1; i < len(stats.AllSourceKeys); i++ {
+		sk := stats.AllSourceKeys[i]
+		var total int64
+		var activeSess int
+		if snap != nil {
+			ss := snap.BySource[sk]
+			total = ss.Ranges[stats.RangeAll].Total
+			activeSess = ss.ActiveSessions
+		}
+		if selectedIdx != i && total <= 0 && activeSess <= 0 {
+			continue
+		}
+		ranked = append(ranked, rankedSource{
+			item: sourcePillItem{
+				Idx:   i,
+				Key:   sk,
+				Label: sourceLabel(sk),
+				Dot:   sourceColor(sk),
+			},
+			total:      total,
+			activeSess: activeSess,
+		})
+	}
+	slices.SortFunc(ranked, func(a, b rankedSource) int {
+		if c := cmp.Compare(b.total, a.total); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.activeSess, a.activeSess); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.item.Idx, b.item.Idx)
+	})
+
+	out := make([]sourcePillItem, 0, 1+len(ranked))
+	out = append(out, sourcePillItem{
+		Idx:   0,
+		Key:   stats.SourceAll,
+		Label: sourceLabel(stats.SourceAll),
+	})
+	for _, r := range ranked {
+		out = append(out, r.item)
+	}
+	return out
+}
+
+func packCollapsedSourcePills(all []sourcePillItem, selectedIdx int, comfy bool) ([]sourcePillItem, []sourcePillItem) {
+	const gap = float32(1.5)
+	fullBudget := float32(394)
+	toggleReserve := float32(36)
+	if comfy {
+		fullBudget = 668
+		toggleReserve = 40
+	}
+
+	var totalW float32
+	for i, it := range all {
+		if i > 0 {
+			totalW += gap
+		}
+		totalW += estimateSourcePillWidth(it.Label, it.Idx != 0, comfy)
+	}
+	if totalW <= fullBudget || len(all) <= 2 {
+		return all, nil
+	}
+
+	pillBudget := fullBudget - toggleReserve
+	used := estimateSourcePillWidth(all[0].Label, false, comfy)
+	cut := 1
+	for cut < len(all) {
+		w := estimateSourcePillWidth(all[cut].Label, true, comfy)
+		if cut > 1 && used+gap+w > pillBudget {
+			break
+		}
+		used += gap + w
+		cut++
+	}
+
+	selPos := -1
+	if selectedIdx != 0 {
+		for i := cut; i < len(all); i++ {
+			if all[i].Idx == selectedIdx {
+				selPos = i
+				break
+			}
+		}
+	}
+	if selPos < 0 {
+		return all[:cut], all[cut:]
+	}
+
+	// Keep the active folded source visible on Row 1 while staying within the width budget.
+	selItem := all[selPos]
+	selW := estimateSourcePillWidth(selItem.Label, true, comfy)
+	prefixBudget := pillBudget - gap - selW
+
+	vis := make([]sourcePillItem, 0, cut+1)
+	vis = append(vis, all[0])
+	used = estimateSourcePillWidth(all[0].Label, false, comfy)
+	for i := 1; i < len(all); i++ {
+		if i == selPos {
+			continue
+		}
+		w := estimateSourcePillWidth(all[i].Label, true, comfy)
+		if used+gap+w > prefixBudget {
+			break
+		}
+		used += gap + w
+		vis = append(vis, all[i])
+	}
+	vis = append(vis, selItem)
+
+	hid := make([]sourcePillItem, 0, len(all)-len(vis))
+	for _, it := range all {
+		inVis := false
+		for _, v := range vis {
+			if v.Idx == it.Idx {
+				inVis = true
+				break
+			}
+		}
+		if !inVis {
+			hid = append(hid, it)
+		}
+	}
+	return vis, hid
+}
+
+func (a *app) sourcePillStrip(layoutMode *ui.Signal[int]) {
+	stateMemo := ui.NewMemoFunc(func() sourceStripState {
+		comfy := layoutMode.Get() == 1
+		all := activeSortedSourcePills(a.snapSig.Get(), a.sourceIdx.Get())
+		vis, hid := packCollapsedSourcePills(all, a.sourceIdx.Get(), comfy)
+		if len(hid) == 0 {
+			return sourceStripState{items: all}
+		}
+		tipParts := make([]string, len(hid))
+		for i, h := range hid {
+			tipParts[i] = h.Label
+		}
+		tip := "展开更多来源：" + strings.Join(tipParts, " · ")
+		if a.sourcesExpanded.Get() {
+			return sourceStripState{
+				items:         all,
+				hiddenCount:   len(hid),
+				hiddenTooltip: tip,
+				expanded:      true,
+			}
+		}
+		return sourceStripState{
+			items:         vis,
+			hiddenCount:   len(hid),
+			hiddenTooltip: tip,
+			expanded:      false,
+		}
+	}, sourceStripStateEqual)
+
+	itemsMemo := ui.NewMemoFunc(func() []sourcePillItem {
+		return stateMemo.Get().items
+	}, sourcePillItemsEqual)
+
+	ui.Row().Style(
 		s.Background(colPillTrack),
 		s.Radius(8.5),
 		s.Padding(3),
-		s.Gap(1.5),
 		s.Align(s.Center),
 		s.MinWidth(0),
 		s.Shrink(1),
-		s.Overflow(s.ScrollX),
 		s.Dynamic(func() s.Attr {
+			st := stateMemo.Get()
+			fillAttr := s.Attr{}
 			if layoutMode.Get() == 0 {
-				return s.Width(s.Fill)
+				fillAttr = s.Width(s.Fill)
 			}
-			return s.Attr{}
+			if st.expanded {
+				return s.Of(fillAttr, s.Wrap(true), s.GapX(2), s.GapY(3))
+			}
+			return s.Of(fillAttr, s.Wrap(false), s.Gap(1.5))
 		}),
 	).Children(func() {
-		for i, opt := range opts {
-			idx := i
-			option := opt
-			renderBtn := func() {
-				ui.Button("").
-					Label(option.Label).
-					Style(
-						s.BorderWidth(0),
-						s.Radius(6.5),
-						s.Cursor(s.CursorPointer),
-						s.Dynamic(func() s.Attr {
-							pad := s.Padding(3.5, 7)
-							if layoutMode.Get() == 0 {
-								pad = s.Padding(3.5, 5.5)
-							}
-							if selected.Get() == idx {
-								return s.Of(pad, s.Background(colPillActive), s.TextColor(s.Palette.Text))
-							}
+		ui.For(itemsMemo, func(it sourcePillItem) string { return string(it.Key) }, func(it sourcePillItem) {
+			ui.Button("").
+				Label(it.Label).
+				Style(
+					s.BorderWidth(0),
+					s.Radius(6.5),
+					s.Cursor(s.CursorPointer),
+					s.Dynamic(func() s.Attr {
+						pad := s.Padding(3.5, 7)
+						if layoutMode.Get() == 0 {
+							pad = s.Padding(3.5, 5.5)
+						}
+						if a.sourceIdx.Get() == it.Idx {
+							return s.Of(pad, s.Background(colPillActive), s.TextColor(s.Palette.Text))
+						}
+						return s.Of(
+							pad,
+							s.Background(s.Transparent),
+							s.TextColor(s.Palette.TextMuted),
+							s.Hover(s.Background(colGhostHover), s.TextColor(s.Palette.Text)),
+						)
+					}),
+				).
+				OnClick(func() { a.sourceIdx.Set(it.Idx) }).
+				Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(3.5)).Children(func() {
+						if it.Dot.IsSet() {
+							ui.Box().Style(s.Width(5.5), s.Height(5.5), s.Radius(3), s.Background(it.Dot))
+						}
+						ui.Text(it.Label).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.SingleLine(true))
+					})
+				})
+		})
+
+		ui.Show(func() bool {
+			st := stateMemo.Get()
+			return !st.expanded && st.hiddenCount > 0 && layoutMode.Get() == 0
+		}, func() {
+			ui.Spacer()
+		})
+
+		ui.Show(func() bool {
+			st := stateMemo.Get()
+			return st.hiddenCount > 0 || st.expanded
+		}, func() {
+			ui.Button("").
+				Label(func() string {
+					if stateMemo.Get().expanded {
+						return "收起更多来源"
+					}
+					return "展开更多来源"
+				}).
+				Tooltip(func() string {
+					st := stateMemo.Get()
+					if st.expanded {
+						return "收起客户端列表"
+					}
+					return st.hiddenTooltip
+				}).
+				Style(
+					s.BorderWidth(0),
+					s.Radius(6.5),
+					s.Cursor(s.CursorPointer),
+					s.Dynamic(func() s.Attr {
+						pad := s.Padding(3.5, 6.5)
+						if layoutMode.Get() == 1 {
+							pad = s.Padding(3.5, 7.5)
+						}
+						if stateMemo.Get().expanded {
+							acc := getAccentPreset(a.accentIdx.Get()).Accent
 							return s.Of(
 								pad,
-								s.Background(s.Transparent),
-								s.TextColor(s.Palette.TextMuted),
-								s.Hover(s.Background(colGhostHover), s.TextColor(s.Palette.Text)),
+								s.Background(acc.Alpha(0.14)),
+								s.TextColor(acc),
+								s.Hover(s.Background(acc.Alpha(0.22))),
 							)
-						}),
-					).
-					OnClick(func() { selected.Set(idx) }).
-					Children(func() {
-						ui.Row().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(3.5)).Children(func() {
-							if option.Dot.IsSet() {
-								ui.Box().Style(s.Width(5.5), s.Height(5.5), s.Radius(3), s.Background(option.Dot))
-							}
-							ui.Text(option.Label).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.SingleLine(true))
-						})
-					})
-			}
-			if option.Visible != nil {
-				ui.Show(option.Visible, renderBtn)
-			} else {
-				renderBtn()
-			}
-		}
+						}
+						return s.Of(
+							pad,
+							s.Background(colGhostHover),
+							s.TextColor(s.Palette.TextMuted),
+							s.Hover(s.Background(colPillActive), s.TextColor(s.Palette.Text)),
+						)
+					}),
+				).
+				OnClick(func() {
+					a.sourcesExpanded.Set(!a.sourcesExpanded.Peek())
+				}).
+				Children(func() {
+					ui.Text(func() string {
+						st := stateMemo.Get()
+						if st.expanded {
+							return "收起"
+						}
+						return fmt.Sprintf("+%d", st.hiddenCount)
+					}).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.FontFeatures("tnum"), s.SingleLine(true))
+				})
+		})
 	})
 }
 
