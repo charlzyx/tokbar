@@ -1,0 +1,19 @@
+internal/stats/scanner_test.go
+  s_5910832b196950::t_86c20466cc6773 6,217-298
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612112101.123",
+  "base_commit_sha": "493e831d625ebe2b8c2176dab6560c40dbb38677",
+  "prompts": {},
+  "sessions": {
+    "s_5910832b196950": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "544f9fa9-8857-4fa0-bb4b-e96d42e04297",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "charlzyx <18055018+charlzyx@users.noreply.github.com>"
+    }
+  }
+}
