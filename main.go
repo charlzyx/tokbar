@@ -1,19 +1,15 @@
 package main
 
 import (
-	"bytes"
 	_ "embed"
 	"flag"
 	"fmt"
-	"image"
-	"image/color"
-	"image/draw"
-	"image/png"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -23,14 +19,23 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-//go:embed resources/icon.png
-var appIconPNG []byte
+//go:embed resources/tray-icon.png
+var trayIconPNG []byte
+
+//go:embed resources/icon-dock-light.png
+var dockIconLightPNG []byte
+
+//go:embed resources/icon-dock-dark.png
+var dockIconDarkPNG []byte
 
 const (
 	compactWidth  = 436
 	compactHeight = 612
 	comfyWidth    = 824
 	comfyHeight   = 736
+
+	visiblePollInterval = 2 * time.Minute
+	hiddenPollInterval  = 6 * time.Minute
 )
 
 var (
@@ -51,6 +56,28 @@ func (a *app) setSearchIdx(idx *stats.SearchIndex) {
 	a.mu.Unlock()
 }
 
+func (a *app) anyWindowVisible() bool {
+	return a.winVisible.Load() || a.comfyVisible.Load()
+}
+
+func (a *app) shouldPushUI() bool {
+	return !a.hasWindows.Load() || a.anyWindowVisible()
+}
+
+func (a *app) flushSnapToUI() {
+	a.mu.Lock()
+	snap := a.latestSnap
+	a.mu.Unlock()
+	if snap == nil {
+		return
+	}
+	a.postUI(func() {
+		if a.snapSig.Peek() != snap {
+			a.snapSig.Set(snap)
+		}
+	})
+}
+
 func (a *app) triggerScan(force bool) {
 	a.mu.Lock()
 	if a.scanningFlag {
@@ -64,21 +91,26 @@ func (a *app) triggerScan(force bool) {
 	a.scanningFlag = true
 	a.mu.Unlock()
 
-	a.postUI(func() { a.scanningSig.Set(true) })
+	if a.shouldPushUI() {
+		a.postUI(func() { a.scanningSig.Set(true) })
+	}
 
 	go func() {
 		opts := stats.DefaultScanOptions()
 		opts.AsyncCacheSave = true
 		snap, err := stats.ScanWithOptions(opts)
+		now := time.Now()
 		a.mu.Lock()
 		a.scanningFlag = false
+		a.lastScanAt = now
 		if err == nil && snap != nil {
 			a.latestSnap = snap
 		}
 		a.mu.Unlock()
 
+		visible := a.shouldPushUI()
 		a.postUI(func() {
-			if err == nil && snap != nil {
+			if visible && err == nil && snap != nil {
 				a.snapSig.Set(snap)
 			}
 			a.scanningSig.Set(false)
@@ -90,6 +122,9 @@ func (a *app) triggerScan(force bool) {
 				a.startBackfill(snap.PendingZst, snap.CodexCachedZst, snap.CodexTotalZst)
 			} else {
 				a.postUI(func() { a.backfillSig.Set("") })
+				if !a.anyWindowVisible() {
+					debug.FreeOSMemory()
+				}
 			}
 		}
 	}()
@@ -165,6 +200,9 @@ func (a *app) startSearchBodyIndexer() {
 				a.indexStatusSig.Set(formatIndexStatus(indexed, total, !done && remaining > 0))
 			})
 			if done {
+				if !a.anyWindowVisible() {
+					debug.FreeOSMemory()
+				}
 				return
 			}
 			select {
@@ -190,11 +228,15 @@ func (a *app) startBackfill(jobs []stats.CodexZstJob, alreadyCached, totalZst in
 			a.mu.Lock()
 			a.backfilling = false
 			a.mu.Unlock()
+			if !a.anyWindowVisible() {
+				debug.FreeOSMemory()
+			}
 		}()
 
 		const batchSize = 120
 		done := alreadyCached
 		idx := 0
+		batches := 0
 		for idx < len(jobs) {
 			select {
 			case <-quitStopCh:
@@ -205,16 +247,26 @@ func (a *app) startBackfill(jobs []stats.CodexZstJob, alreadyCached, totalZst in
 			n := stats.EnrichCodexZstBatch(jobs[idx:end], batchSize)
 			idx = end
 			done += n
+			batches++
 
 			a.postUI(func() {
 				a.backfillSig.Set(fmt.Sprintf("解包 Codex %d/%d…", done, totalZst))
 			})
 
-			if snap, err := stats.Scan(stats.DefaultSources()); err == nil && snap != nil {
+			if idx < len(jobs) && batches%3 != 0 {
+				continue
+			}
+
+			opts := stats.DefaultScanOptions()
+			opts.AsyncCacheSave = true
+			if snap, err := stats.ScanWithOptions(opts); err == nil && snap != nil {
 				a.mu.Lock()
 				a.latestSnap = snap
+				a.lastScanAt = time.Now()
 				a.mu.Unlock()
-				a.postUI(func() { a.snapSig.Set(snap) })
+				if a.shouldPushUI() {
+					a.postUI(func() { a.snapSig.Set(snap) })
+				}
 				a.updateTrayText(snap)
 				a.syncSearchIndex(snap)
 			}
@@ -227,12 +279,7 @@ func (a *app) updateTrayText(snap *stats.Snapshot) {
 	if a.tray == nil || snap == nil {
 		return
 	}
-	mode := 0
-	a.mu.Lock()
-	if a.ctx != nil {
-		mode = a.trayMode.Peek()
-	}
-	a.mu.Unlock()
+	mode := int(a.trayModeVal.Load())
 
 	today := snap.Ranges[stats.RangeToday]
 	all := snap.Ranges[stats.RangeAll]
@@ -277,31 +324,69 @@ func (a *app) positionToTray() {
 	a.win.SetPosition(x, y)
 }
 
+func (a *app) ensureComfyWin() *mygo.Window {
+	if a.comfyWin != nil {
+		return a.comfyWin
+	}
+	a.comfyWin = mygo.NewWindow(mygo.WindowOptions{
+		Title:                "TokBar",
+		Width:                comfyWidth,
+		Height:               comfyHeight,
+		MinWidth:             684,
+		MinHeight:            560,
+		Hidden:               true,
+		TitleBarStyle:        mygo.TitleBarHidden,
+		TrafficLightPosition: &mygo.Point{X: 16, Y: 18},
+		Transparent:          true,
+		Vibrancy:             mygo.VibrancyGlass,
+		VibrancyTint:         glassVibrancyTint,
+		Content:              ui.View(a.comfyView),
+	})
+	a.comfyWin.OnShow(func() { a.comfyVisible.Store(true) })
+	a.comfyWin.OnHide(func() { a.comfyVisible.Store(false) })
+	a.comfyWin.OnClosed(func() { a.comfyVisible.Store(false) })
+	a.comfyWin.OnClose(func(e *mygo.CloseEvent) {
+		if !a.quitting {
+			e.PreventDefault()
+			a.comfyVisible.Store(false)
+			a.comfyWin.Hide()
+			a.postUI(func() { a.layoutMode.Set(0) })
+		}
+	})
+	return a.comfyWin
+}
+
 func (a *app) show() {
 	if a.win == nil || a.tray == nil {
 		return
 	}
+	a.winVisible.Store(true)
 	a.postUI(func() { a.layoutMode.Set(0) })
+	a.flushSnapToUI()
 	a.positionToTray()
 	a.win.Show()
 	a.triggerScan(false)
 }
 
 func (a *app) showComfy() {
-	if a.comfyWin == nil {
+	win := a.ensureComfyWin()
+	if win == nil {
 		a.show()
 		return
 	}
 	if a.win != nil {
+		a.winVisible.Store(false)
 		a.win.Hide()
 	}
+	a.comfyVisible.Store(true)
 	a.postUI(func() { a.layoutMode.Set(1) })
+	a.flushSnapToUI()
 	if !a.comfyPositioned {
-		a.comfyWin.Center()
+		win.Center()
 		a.comfyPositioned = true
 	}
-	a.comfyWin.Show()
-	a.comfyWin.Focus()
+	win.Show()
+	win.Focus()
 	a.triggerScan(false)
 }
 
@@ -316,12 +401,38 @@ func (a *app) applyLayoutMode(mode int) {
 	a.show()
 }
 
-func (a *app) toggleLayout() {
-	next := 1
-	if a.layoutMode.Peek() == 1 {
-		next = 0
+func (a *app) applyAppTheme(mode int) {
+	want := mygo.ThemeSystem
+	switch mode {
+	case 1:
+		want = mygo.ThemeDark
+	case 2:
+		want = mygo.ThemeLight
 	}
-	a.applyLayoutMode(next)
+	if mygo.Theme.Source() != want {
+		mygo.Theme.SetSource(want)
+	}
+}
+
+func (a *app) setThemeMode(mode int) {
+	if mode < 0 || mode > 2 {
+		mode = 0
+	}
+	a.applyAppTheme(mode)
+	a.postUI(func() { a.themeMode.Set(mode) })
+	if a.savePrefs != nil {
+		a.savePrefs()
+	}
+}
+
+func (a *app) setAccentIdx(idx int) {
+	if idx < 0 || idx >= len(accentPresets) {
+		idx = defaultAccentIdx
+	}
+	a.postUI(func() { a.accentIdx.Set(idx) })
+	if a.savePrefs != nil {
+		a.savePrefs()
+	}
 }
 
 func (a *app) showSearch() {
@@ -364,40 +475,49 @@ func (a *app) toggle() {
 	a.show()
 }
 
+func (a *app) syncDockIcon() {
+	if !dockVisibleFlag.Load() {
+		return
+	}
+	icon := dockIconLightPNG
+	if mygo.Theme.IsDark() {
+		icon = dockIconDarkPNG
+	}
+	_ = mygo.App.Dock.SetIcon(icon)
+}
+
 func (a *app) applyDockVisible(show bool) {
 	dockVisibleFlag.Store(show)
 	a.postUI(func() { a.showDock.Set(show) })
 	if show {
 		mygo.App.Dock.Show()
-		_ = mygo.App.Dock.SetIcon(appIconPNG)
+		a.syncDockIcon()
 	} else {
 		mygo.App.Dock.Hide()
 	}
 }
 
 func (a *app) setTrayMode(mode int) {
-	a.postUI(func() { a.trayMode.Set(mode) })
+	if mode < 0 || mode > 2 {
+		mode = 0
+	}
+	a.trayModeVal.Store(int32(mode))
+	if a.savePrefs != nil {
+		a.savePrefs()
+	}
 	a.mu.Lock()
 	snap := a.latestSnap
 	a.mu.Unlock()
 	if snap != nil {
-		today := snap.Ranges[stats.RangeToday]
-		all := snap.Ranges[stats.RangeAll]
-		switch mode {
-		case 1:
-			a.tray.SetTitle(" " + stats.CompactTokens(all.Total))
-		case 2:
-			a.tray.SetTitle("")
-		default:
-			a.tray.SetTitle(" " + stats.CompactTokens(today.Total))
-		}
+		a.updateTrayText(snap)
 	}
 }
 
 func (a *app) ready() {
 	var err error
 	a.tray, err = mygo.NewTray(mygo.TrayOptions{
-		Icon:           trayIcon(),
+		ID:             "tokbar.menubar",
+		Icon:           trayIconPNG,
 		IconIsTemplate: true,
 		Title:          " …",
 		ToolTip:        "TokBar — 点击查看 Token 统计与会话记录",
@@ -405,6 +525,8 @@ func (a *app) ready() {
 	if err != nil {
 		log.Fatal("tray: ", err)
 	}
+
+	mygo.Theme.OnUpdated(a.syncDockIcon)
 
 	a.win = mygo.NewWindow(mygo.WindowOptions{
 		Title:             "TokBar",
@@ -414,8 +536,8 @@ func (a *app) ready() {
 		Frameless:         true,
 		Transparent:       true,
 		Vibrancy:          mygo.VibrancyGlass,
-		VibrancyTint:      "light-dark(rgba(255, 255, 255, 0.14), rgba(14, 14, 20, 0.24))",
-		CornerRadius:      20,
+		VibrancyTint:      glassVibrancyTint,
+		CornerRadius:      22,
 		Panel:             true,
 		DisableResize:     true,
 		DisableMinimize:   true,
@@ -425,49 +547,48 @@ func (a *app) ready() {
 		SkipTaskbar:       true,
 		Content:           ui.View(a.popoverView),
 	})
+	a.win.SetActiveAppearance(true)
+	a.hasWindows.Store(true)
+	a.win.OnShow(func() { a.winVisible.Store(true) })
+	a.win.OnHide(func() { a.winVisible.Store(false) })
 
 	a.win.OnBlur(func() {
 		a.lastBlurHide = time.Now()
+		a.winVisible.Store(false)
 		a.win.Hide()
+		a.postUI(func() {
+			if a.previewOpen.Peek() {
+				a.previewOpen.Set(false)
+				a.previewTurns.Set(nil)
+				a.previewLoading.Set(false)
+			}
+		})
 	})
 	a.win.OnClose(func(e *mygo.CloseEvent) {
 		if !a.quitting {
 			e.PreventDefault()
+			a.winVisible.Store(false)
 			a.win.Hide()
 		}
 	})
 
-	a.comfyWin = mygo.NewWindow(mygo.WindowOptions{
-		Title:                "TokBar",
-		Width:                comfyWidth,
-		Height:               comfyHeight,
-		MinWidth:             684,
-		MinHeight:            560,
-		Hidden:               true,
-		TitleBarStyle:        mygo.TitleBarHidden,
-		TrafficLightPosition: &mygo.Point{X: 14, Y: 17},
-		Transparent:          true,
-		Vibrancy:             mygo.VibrancyGlass,
-		VibrancyTint:         "light-dark(rgba(255, 255, 255, 0.14), rgba(14, 14, 20, 0.24))",
-		Content:              ui.View(a.comfyView),
-	})
-
-	a.comfyWin.OnClose(func(e *mygo.CloseEvent) {
-		if !a.quitting {
-			e.PreventDefault()
-			a.comfyWin.Hide()
-			a.postUI(func() { a.layoutMode.Set(0) })
-		}
-	})
-
 	buildMenu := func() *mygo.Menu {
-		curMode := 0
-		a.mu.Lock()
-		if a.ctx != nil {
-			curMode = a.trayMode.Peek()
-		}
-		a.mu.Unlock()
+		curMode := int(a.trayModeVal.Load())
+		curTheme := a.themeMode.Peek()
+		curAccent := a.accentIdx.Peek()
 		curDock := dockVisibleFlag.Load()
+
+		accentItems := make([]*mygo.MenuItem, 0, len(accentPresets))
+		for i, preset := range accentPresets {
+			idx := i
+			accentItems = append(accentItems, &mygo.MenuItem{
+				Label:   preset.Name,
+				Type:    mygo.MenuItemRadio,
+				Checked: curAccent == idx,
+				Click:   func(*mygo.MenuItem, *mygo.Window) { a.setAccentIdx(idx) },
+			})
+		}
+
 		return mygo.NewMenu([]*mygo.MenuItem{
 			{Label: "打开紧凑卡片", Click: func(*mygo.MenuItem, *mygo.Window) { a.show() }},
 			{Label: "打开独立窗口", Click: func(*mygo.MenuItem, *mygo.Window) { a.showComfy() }},
@@ -475,24 +596,55 @@ func (a *app) ready() {
 			{Label: "立即刷新", Click: func(*mygo.MenuItem, *mygo.Window) { a.triggerScan(true) }},
 			mygo.Separator(),
 			{
-				Label:   "状态栏显示今日 Token",
-				Type:    mygo.MenuItemRadio,
-				Checked: curMode == 0,
-				Click:   func(*mygo.MenuItem, *mygo.Window) { a.setTrayMode(0) },
+				Label: "状态栏显示",
+				Submenu: []*mygo.MenuItem{
+					{
+						Label:   "今日 Token",
+						Type:    mygo.MenuItemRadio,
+						Checked: curMode == 0,
+						Click:   func(*mygo.MenuItem, *mygo.Window) { a.setTrayMode(0) },
+					},
+					{
+						Label:   "总 Token",
+						Type:    mygo.MenuItemRadio,
+						Checked: curMode == 1,
+						Click:   func(*mygo.MenuItem, *mygo.Window) { a.setTrayMode(1) },
+					},
+					{
+						Label:   "仅显示图标",
+						Type:    mygo.MenuItemRadio,
+						Checked: curMode == 2,
+						Click:   func(*mygo.MenuItem, *mygo.Window) { a.setTrayMode(2) },
+					},
+				},
 			},
 			{
-				Label:   "状态栏显示总 Token",
-				Type:    mygo.MenuItemRadio,
-				Checked: curMode == 1,
-				Click:   func(*mygo.MenuItem, *mygo.Window) { a.setTrayMode(1) },
+				Label: "外观主题",
+				Submenu: []*mygo.MenuItem{
+					{
+						Label:   "跟随系统",
+						Type:    mygo.MenuItemRadio,
+						Checked: curTheme == 0,
+						Click:   func(*mygo.MenuItem, *mygo.Window) { a.setThemeMode(0) },
+					},
+					{
+						Label:   "深色",
+						Type:    mygo.MenuItemRadio,
+						Checked: curTheme == 1,
+						Click:   func(*mygo.MenuItem, *mygo.Window) { a.setThemeMode(1) },
+					},
+					{
+						Label:   "浅色",
+						Type:    mygo.MenuItemRadio,
+						Checked: curTheme == 2,
+						Click:   func(*mygo.MenuItem, *mygo.Window) { a.setThemeMode(2) },
+					},
+				},
 			},
 			{
-				Label:   "状态栏仅显示图标",
-				Type:    mygo.MenuItemRadio,
-				Checked: curMode == 2,
-				Click:   func(*mygo.MenuItem, *mygo.Window) { a.setTrayMode(2) },
+				Label:   "主题色",
+				Submenu: accentItems,
 			},
-			mygo.Separator(),
 			{
 				Label:   "在 Dock 显示图标",
 				Type:    mygo.MenuItemCheckbox,
@@ -546,38 +698,33 @@ func (a *app) ready() {
 	}()
 
 	a.triggerScan(true)
+	// Adaptive polling: 2m while a window is open, 6m while hidden with tray text,
+	// paused when hidden & icon-only (immediate refresh runs on show).
 	go func() {
-		ticker := time.NewTicker(2 * time.Minute)
+		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				a.triggerScan(false)
+				visible := a.anyWindowVisible()
+				if !visible && a.trayModeVal.Load() == 2 {
+					continue
+				}
+				interval := hiddenPollInterval
+				if visible {
+					interval = visiblePollInterval
+				}
+				a.mu.Lock()
+				elapsed := time.Since(a.lastScanAt)
+				a.mu.Unlock()
+				if elapsed >= interval {
+					a.triggerScan(false)
+				}
 			case <-quitStopCh:
 				return
 			}
 		}
 	}()
-}
-
-// trayIcon draws a crisp 3-bar chart glyph, black on transparent for macOS template tinting.
-func trayIcon() []byte {
-	img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
-	ink := color.NRGBA{R: 224, G: 99, B: 36, A: 255}
-	if runtime.GOOS == "darwin" {
-		ink = color.NRGBA{A: 255}
-	}
-	bars := []image.Rectangle{
-		image.Rect(4, 16, 10, 27),
-		image.Rect(13, 6, 19, 27),
-		image.Rect(22, 11, 28, 27),
-	}
-	for _, r := range bars {
-		draw.Draw(img, r, image.NewUniform(ink), image.Point{}, draw.Src)
-	}
-	var b bytes.Buffer
-	_ = png.Encode(&b, img)
-	return b.Bytes()
 }
 
 func runPrintStats() int {
@@ -624,6 +771,13 @@ func runPrintStats() int {
 }
 
 func main() {
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(128 << 20)
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
+
 	printStats := flag.Bool("print-stats", false, "Scan local Antigravity & Codex logs, print summary, and exit")
 	flag.Parse()
 
@@ -638,15 +792,20 @@ func main() {
 	prefs := loadUserPrefs()
 	a.themeMode.Set(prefs.ThemeMode)
 	a.accentIdx.Set(prefs.AccentIdx)
+	a.trayModeVal.Store(int32(prefs.TrayMode))
 	a.savePrefs = func() {
 		saveUserPrefs(userPrefs{
 			ThemeMode: a.themeMode.Peek(),
 			AccentIdx: a.accentIdx.Peek(),
+			TrayMode:  int(a.trayModeVal.Load()),
 		})
 	}
 	a.copyText = mygo.Clipboard.WriteText
 	a.openDir = openDirectory
 	a.setLayout = a.applyLayoutMode
+	a.setAppTheme = a.applyAppTheme
+	a.applyAppTheme(prefs.ThemeMode)
+
 	mygo.App.SetName("TokBar")
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	mygo.App.OnActivate(func(hasVisibleWindows bool) {

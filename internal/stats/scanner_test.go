@@ -3,8 +3,10 @@ package stats
 import (
 	"database/sql"
 	"encoding/binary"
+	"encoding/gob"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -142,10 +144,7 @@ func TestProtoDecode(t *testing.T) {
 }
 
 func TestScanDeduplicationAndCache(t *testing.T) {
-	memCacheMu.Lock()
-	memCache = emptyDiskCache()
-	memLoaded = false
-	memCacheMu.Unlock()
+	resetScanCache()
 
 	dir := t.TempDir()
 	cachePath := filepath.Join(t.TempDir(), "cache.gob")
@@ -201,10 +200,7 @@ func TestScanDeduplicationAndCache(t *testing.T) {
 	}
 
 	// Second scan should hit cache seamlessly
-	memCacheMu.Lock()
-	memCache = emptyDiskCache()
-	memLoaded = false
-	memCacheMu.Unlock()
+	resetScanCache()
 
 	snap2, err := ScanWithCache([]string{dir}, cachePath, now)
 	if err != nil {
@@ -265,11 +261,7 @@ func TestMultiSourceMergeAndAsyncCacheCleanup(t *testing.T) {
 		{0, 1, tsTodayMorning, makeGenMetadataBlob("Gemini 4 Neon (High)", "req-async-1", 1, 1000, 200, 0, 3000, 0, 4)},
 	})
 
-	memCacheMu.Lock()
-	memCache = emptyDiskCache()
-	memCachePath = ""
-	memLoaded = false
-	memCacheMu.Unlock()
+	resetScanCache()
 
 	if _, err := ScanWithOptions(ScanOptions{
 		AgyDirs:        []string{tmp},
@@ -294,5 +286,206 @@ func TestMultiSourceMergeAndAsyncCacheCleanup(t *testing.T) {
 	}
 	if _, err := os.Stat(staleGob); !os.IsNotExist(err) {
 		t.Fatalf("expected stale %s to be cleaned up", staleGob)
+	}
+}
+
+func TestRollupCacheCrossScanForkPromotionDeleteAndShortCircuit(t *testing.T) {
+	resetScanCache()
+	dir := t.TempDir()
+	cachePath := filepath.Join(t.TempDir(), scanCacheFileName)
+	now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.Local)
+	tsToday := now.Add(-1 * time.Hour).Unix()
+
+	db1 := filepath.Join(dir, "01_a.db")
+	createTestConvDB(t, db1, []struct {
+		idx     int64
+		stepIdx int64
+		ts      int64
+		blob    []byte
+	}{
+		{0, 1, tsToday, makeGenMetadataBlob("Gemini 4 Neon", "req-1", 1, 1000, 200, 0, 3000, 0, 5)},
+		{1, 2, tsToday, makeGenMetadataBlob("Claude Opus", "req-2", 2, 500, 100, 0, 1500, 0, 7)},
+	})
+
+	// Scan 1: single file, no cross-file dup yet.
+	snap1, err := ScanWithCache([]string{dir}, cachePath, now)
+	if err != nil {
+		t.Fatalf("scan 1: %v", err)
+	}
+	want1 := int64((1000 + 200 + 3000) + (500 + 100 + 1500))
+	if snap1.Ranges[RangeAll].Total != want1 || snap1.DedupedCount != 0 {
+		t.Fatalf("scan 1 total=%d dedup=%d, want %d / 0", snap1.Ranges[RangeAll].Total, snap1.DedupedCount, want1)
+	}
+
+	// Scan 2: nothing changed -> !anyDirty short-circuit preserves exact dataVersion & totals.
+	snap2, err := ScanWithCache([]string{dir}, cachePath, now)
+	if err != nil {
+		t.Fatalf("scan 2: %v", err)
+	}
+	if snap2.dataVersion == 0 || snap2.dataVersion != snap1.dataVersion {
+		t.Fatalf("expected short-circuit dataVersion %d, got %d", snap1.dataVersion, snap2.dataVersion)
+	}
+	if snap2.Ranges[RangeAll].Total != want1 {
+		t.Fatalf("scan 2 total=%d, want %d", snap2.Ranges[RangeAll].Total, want1)
+	}
+
+	// Scan 3: add forked DB db2 sharing req-2 with already-cached db1.
+	db2 := filepath.Join(dir, "02_b.db")
+	createTestConvDB(t, db2, []struct {
+		idx     int64
+		stepIdx int64
+		ts      int64
+		blob    []byte
+	}{
+		{0, 1, tsToday, makeGenMetadataBlob("Claude Opus", "req-2", 1, 500, 100, 0, 1500, 0, 7)},
+		{1, 2, tsToday, makeGenMetadataBlob("Gemini 4 Carbon", "req-3", 2, 200, 50, 0, 750, 0, 3)},
+	})
+	snap3, err := ScanWithCache([]string{dir}, cachePath, now)
+	if err != nil {
+		t.Fatalf("scan 3: %v", err)
+	}
+	want3 := want1 + int64(200+50+750)
+	if snap3.Ranges[RangeAll].Total != want3 || snap3.DedupedCount != 1 {
+		t.Fatalf("scan 3 total=%d dedup=%d, want %d / 1", snap3.Ranges[RangeAll].Total, snap3.DedupedCount, want3)
+	}
+
+	// Scan 4: delete db1 -> db2's req-2 must still be counted with 0 dedups!
+	if err := os.Remove(db1); err != nil {
+		t.Fatal(err)
+	}
+	snap4, err := ScanWithCache([]string{dir}, cachePath, now)
+	if err != nil {
+		t.Fatalf("scan 4: %v", err)
+	}
+	want4 := int64((500 + 100 + 1500) + (200 + 50 + 750))
+	if snap4.Ranges[RangeAll].Total != want4 || snap4.DedupedCount != 0 {
+		t.Fatalf("scan 4 after delete total=%d dedup=%d, want %d / 0", snap4.Ranges[RangeAll].Total, snap4.DedupedCount, want4)
+	}
+}
+
+func TestLegacyGobV7MigrationAndCleanup(t *testing.T) {
+	resetScanCache()
+	cacheDir := t.TempDir()
+	dataDir := t.TempDir()
+	now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.Local)
+	ts := now.Add(-1 * time.Hour).Unix()
+
+	// Create a dummy .jsonl file whose contents would fail/yield 0 if reparsed,
+	// so we prove migration loaded the cached entry directly from db_cache_v7.gob!
+	ompFile := filepath.Join(dataDir, "migrated.jsonl")
+	if err := os.WriteFile(ompFile, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, ok := statPlainFile(ompFile)
+	if !ok {
+		t.Fatal("stat failed")
+	}
+
+	v7 := legacyDiskCacheV7{
+		Version: legacyGobCacheVersion,
+		OMPEntries: map[string]legacyCachedDBEntry{
+			ompFile: {
+				Stamp: st,
+				Events: []CachedEvent{{
+					Source:    SourceOMP,
+					ConvKey:   "omp:migrated-1",
+					Timestamp: ts,
+					Model:     "glm-5.2",
+					Input:     1200,
+					Output:    300,
+					CacheRead: 4500,
+				}},
+				Meta: []SessionMeta{{
+					ConvKey:    "omp:migrated-1",
+					SessionID:  "migrated-1",
+					Title:      "Migrated from v7",
+					SourcePath: ompFile,
+				}},
+			},
+		},
+	}
+	v7Path := filepath.Join(cacheDir, "db_cache_v7.gob")
+	f, err := os.Create(v7Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gob.NewEncoder(f).Encode(v7); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	staleV6 := filepath.Join(cacheDir, "db_cache_v6.gob")
+	_ = os.WriteFile(staleV6, []byte("old"), 0o600)
+
+	v8Path := filepath.Join(cacheDir, scanCacheFileName)
+	snap, err := ScanWithOptions(ScanOptions{
+		OMPDirs:   []string{dataDir},
+		CachePath: v8Path,
+		Now:       now,
+	})
+	if err != nil {
+		t.Fatalf("ScanWithOptions migration: %v", err)
+	}
+	if got := snap.BySource[SourceOMP].Ranges[RangeAll].Total; got != 6000 {
+		t.Fatalf("migrated OMP total = %d, want 6000", got)
+	}
+	if len(snap.Sessions) != 1 || snap.Sessions[0].Title != "Migrated from v7" {
+		t.Fatalf("unexpected migrated sessions: %+v", snap.Sessions)
+	}
+	if snap.Sessions[0].SourceMtimeNano != st.DBMtimeNano || snap.Sessions[0].SourceSize != st.DBSize {
+		t.Fatalf("expected SourceMtimeNano/SourceSize populated on SessionInfo, got %d/%d",
+			snap.Sessions[0].SourceMtimeNano, snap.Sessions[0].SourceSize)
+	}
+
+	// Verify both db_cache_v7.gob and db_cache_v6.gob are cleaned up.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		_, err7 := os.Stat(v7Path)
+		_, err6 := os.Stat(staleV6)
+		if os.IsNotExist(err7) && os.IsNotExist(err6) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(v7Path); !os.IsNotExist(err) {
+		t.Fatalf("expected db_cache_v7.gob to be removed after migration")
+	}
+	if _, err := os.Stat(staleV6); !os.IsNotExist(err) {
+		t.Fatalf("expected db_cache_v6.gob to be cleaned up")
+	}
+}
+
+func TestPreviewFileSizeCap(t *testing.T) {
+	tmp := t.TempDir()
+	bigPayload := `{"messages":[{"type":"user","content":"` + strings.Repeat("a", maxPreviewFileBytes+1024) + `"}]}`
+
+	gemPath := filepath.Join(tmp, "session-big.json")
+	clinePath := filepath.Join(tmp, "ui_messages.json")
+	ampPath := filepath.Join(tmp, "amp-big.json")
+	for _, p := range []string{gemPath, clinePath, ampPath} {
+		if err := os.WriteFile(p, []byte(bigPayload), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		src  SourceKey
+		path string
+	}{
+		{SourceGemini, gemPath},
+		{SourceCline, clinePath},
+		{SourceAmp, ampPath},
+	} {
+		turns, err := LoadSessionPreview(SessionInfo{
+			Source:     tc.src,
+			SourcePath: tc.path,
+			Preview:    "fallback snippet",
+		}, 6)
+		if err != nil {
+			t.Fatalf("%s oversized preview returned error: %v", tc.src, err)
+		}
+		if len(turns) != 1 || turns[0].Text != "fallback snippet" {
+			t.Fatalf("%s oversized preview expected fallback snippet, got %+v", tc.src, turns)
+		}
 	}
 }

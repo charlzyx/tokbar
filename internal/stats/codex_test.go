@@ -12,10 +12,7 @@ import (
 )
 
 func TestCodexRolloutAndStateFallback(t *testing.T) {
-	memCacheMu.Lock()
-	memCache = emptyDiskCache()
-	memLoaded = false
-	memCacheMu.Unlock()
+	resetScanCache()
 
 	codexDir := t.TempDir()
 	sessDir := filepath.Join(codexDir, "sessions", "2026", "12", "10")

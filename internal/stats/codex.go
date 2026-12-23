@@ -1,7 +1,6 @@
 package stats
 
 import (
-	"bufio"
 	"bytes"
 	"database/sql"
 	"encoding/json"
@@ -15,8 +14,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/klauspost/compress/zstd"
 )
 
 // DefaultCodexDir returns ~/.codex if present.
@@ -47,22 +44,34 @@ type codexRolloutFile struct {
 }
 
 type codexScanResult struct {
-	Events       []CachedEvent
-	Meta         []SessionMeta
-	DecodeErrors int
-	ThreadCount  int
-	CachedZst    int
-	TotalZst     int
-	PendingZst   []CodexZstJob
+	ThreadCount int
+	CachedZst   int
+	TotalZst    int
+	PendingZst  []CodexZstJob
+	StateStamp  dbStamp
 }
 
-func scanCodex(codexDir string, cached map[string]cachedDBEntry) (codexScanResult, bool, map[string]cachedDBEntry) {
+type cachedCodexState struct {
+	stamp   dbStamp
+	threads []codexStateThread
+}
+
+var (
+	codexStateCacheMu sync.Mutex
+	codexStateCache   = map[string]cachedCodexState{}
+)
+
+func scanCodex(codexDir string, cached map[string]*fileSummary) (codexScanResult, sourceScanOutput) {
 	var res codexScanResult
+	var out sourceScanOutput
 	if _, err := os.Stat(codexDir); err != nil {
-		return res, len(cached) > 0, map[string]cachedDBEntry{}
+		out.Deletes = collectDeletedPaths(SourceCodex, cached, nil)
+		out.Dirty = len(out.Deletes) > 0
+		return res, out
 	}
 
-	stateThreads := readCodexStateThreads(codexDir)
+	stateThreads, stateStamp := readCodexStateThreadsCached(codexDir)
+	res.StateStamp = stateStamp
 	res.ThreadCount = len(stateThreads)
 	threadModelMap := make(map[string]string, len(stateThreads))
 	for _, th := range stateThreads {
@@ -78,23 +87,24 @@ func scanCodex(codexDir string, cached map[string]cachedDBEntry) (codexScanResul
 			rolloutByThread[rf.ThreadID] = rf.Path
 		}
 	}
-	res.Meta = make([]SessionMeta, 0, len(stateThreads))
+	out.ExtraMeta = make([]SessionMeta, 0, len(stateThreads))
 	for _, th := range stateThreads {
 		srcPath := rolloutByThread[th.ID]
 		if srcPath == "" {
 			srcPath = th.RolloutPath
 		}
-		res.Meta = append(res.Meta, SessionMeta{
-			ConvKey:    "codex:" + th.ID,
+		out.ExtraMeta = append(out.ExtraMeta, SessionMeta{
+			ConvKey:    internStr("codex:" + th.ID),
 			SessionID:  th.ID,
 			Title:      strings.TrimSpace(th.Title),
 			Preview:    strings.TrimSpace(th.FirstUserMessage),
-			CWD:        strings.TrimSpace(th.CWD),
+			CWD:        internStr(strings.TrimSpace(th.CWD)),
 			SourcePath: srcPath,
 		})
 	}
-	newCache := make(map[string]cachedDBEntry, len(rollouts))
 
+	out.Summaries = make([]*fileSummary, 0, len(rollouts))
+	seen := make(map[string]struct{}, len(rollouts))
 	var plainJobs []codexRolloutFile
 	var uncachedZst []codexRolloutFile
 	coveredThreads := make(map[string]struct{}, len(rollouts))
@@ -104,11 +114,10 @@ func scanCodex(codexDir string, cached map[string]cachedDBEntry) (codexScanResul
 		if rf.IsZst {
 			res.TotalZst++
 			if entry, ok := cached[rf.Path]; ok && entry.Stamp == rf.Stamp {
-				newCache[rf.Path] = entry
+				seen[rf.Path] = struct{}{}
+				out.Summaries = append(out.Summaries, entry)
 				res.CachedZst++
-				res.DecodeErrors += entry.DecodeErrors
-				if len(entry.Events) > 0 {
-					res.Events = append(res.Events, entry.Events...)
+				if entry.HasEvents {
 					if rf.ThreadID != "" {
 						coveredThreads[rf.ThreadID] = struct{}{}
 					}
@@ -120,11 +129,10 @@ func scanCodex(codexDir string, cached map[string]cachedDBEntry) (codexScanResul
 			continue
 		}
 
+		seen[rf.Path] = struct{}{}
 		if entry, ok := cached[rf.Path]; ok && entry.Stamp == rf.Stamp {
-			newCache[rf.Path] = entry
-			res.DecodeErrors += entry.DecodeErrors
-			if len(entry.Events) > 0 {
-				res.Events = append(res.Events, entry.Events...)
+			out.Summaries = append(out.Summaries, entry)
+			if entry.HasEvents {
 				if rf.ThreadID != "" {
 					coveredThreads[rf.ThreadID] = struct{}{}
 				}
@@ -135,14 +143,17 @@ func scanCodex(codexDir string, cached map[string]cachedDBEntry) (codexScanResul
 		}
 	}
 
-	dirty := len(plainJobs) > 0 || len(newCache) != len(cached)
+	out.Deletes = collectDeletedPaths(SourceCodex, cached, seen)
+	out.Dirty = len(plainJobs) > 0 || len(out.Deletes) > 0
 
 	if len(plainJobs) > 0 {
 		type plainRes struct {
-			rf    codexRolloutFile
-			entry cachedDBEntry
+			rf        codexRolloutFile
+			summary   *fileSummary
+			reqHashes []int64
+			rawEvents []CachedEvent
 		}
-		workers := min(runtime.NumCPU(), 6)
+		workers := min(runtime.NumCPU(), 6, len(plainJobs))
 		if workers < 1 {
 			workers = 1
 		}
@@ -154,18 +165,23 @@ func scanCodex(codexDir string, cached map[string]cachedDBEntry) (codexScanResul
 			go func() {
 				defer wg.Done()
 				for rf := range jobCh {
+					acquireParseSlot()
 					evts, err := parseCodexRollout(rf.Path, rf.ThreadID, threadModelMap[rf.ThreadID])
+					releaseParseSlot()
 					errs := 0
 					if err != nil {
 						errs = 1
 					}
+					fs, reqHashes := buildFileSummary(SourceCodex, rf.Path, rf.Stamp, errs, evts, nil)
+					var rawEvs []CachedEvent
+					if len(reqHashes) > 0 {
+						rawEvs = evts
+					}
 					resCh <- plainRes{
-						rf: rf,
-						entry: cachedDBEntry{
-							Stamp:        rf.Stamp,
-							DecodeErrors: errs,
-							Events:       evts,
-						},
+						rf:        rf,
+						summary:   fs,
+						reqHashes: reqHashes,
+						rawEvents: rawEvs,
 					}
 				}
 			}()
@@ -177,11 +193,17 @@ func scanCodex(codexDir string, cached map[string]cachedDBEntry) (codexScanResul
 		wg.Wait()
 		close(resCh)
 
+		out.Upserts = make([]cacheUpsert, 0, len(plainJobs))
 		for pr := range resCh {
-			newCache[pr.rf.Path] = pr.entry
-			res.DecodeErrors += pr.entry.DecodeErrors
-			if len(pr.entry.Events) > 0 {
-				res.Events = append(res.Events, pr.entry.Events...)
+			out.Summaries = append(out.Summaries, pr.summary)
+			out.Upserts = append(out.Upserts, cacheUpsert{
+				Source:    SourceCodex,
+				Path:      pr.rf.Path,
+				Summary:   pr.summary,
+				ReqHashes: pr.reqHashes,
+				RawEvents: pr.rawEvents,
+			})
+			if pr.summary.HasEvents {
 				if pr.rf.ThreadID != "" {
 					coveredThreads[pr.rf.ThreadID] = struct{}{}
 				}
@@ -194,13 +216,16 @@ func scanCodex(codexDir string, cached map[string]cachedDBEntry) (codexScanResul
 	sort.Slice(uncachedZst, func(i, j int) bool {
 		return uncachedZst[i].Stamp.DBMtimeNano > uncachedZst[j].Stamp.DBMtimeNano
 	})
-	for _, rf := range uncachedZst {
-		res.PendingZst = append(res.PendingZst, CodexZstJob{
-			Path:          rf.Path,
-			ThreadID:      rf.ThreadID,
-			FallbackModel: threadModelMap[rf.ThreadID],
-			Stamp:         rf.Stamp,
-		})
+	if len(uncachedZst) > 0 {
+		res.PendingZst = make([]CodexZstJob, 0, len(uncachedZst))
+		for _, rf := range uncachedZst {
+			res.PendingZst = append(res.PendingZst, CodexZstJob{
+				Path:          rf.Path,
+				ThreadID:      rf.ThreadID,
+				FallbackModel: threadModelMap[rf.ThreadID],
+				Stamp:         rf.Stamp,
+			})
+		}
 	}
 
 	// Instant fallback from state_5.sqlite for any thread not yet covered by a parsed rollout.
@@ -220,16 +245,16 @@ func scanCodex(codexDir string, cached map[string]cachedDBEntry) (codexScanResul
 		if model == "" {
 			model = "codex"
 		}
-		res.Events = append(res.Events, CachedEvent{
+		out.Fallback = append(out.Fallback, CachedEvent{
 			Source:    SourceCodex,
-			ConvKey:   "codex:" + th.ID,
+			ConvKey:   internStr("codex:" + th.ID),
 			Timestamp: th.UpdatedAt,
-			Model:     model,
+			Model:     internStr(model),
 			TotalOnly: th.TokensUsed,
 		})
 	}
 
-	return res, dirty, newCache
+	return res, out
 }
 
 // EnrichCodexZstBatch unpacks up to maxFiles uncached .jsonl.zst rollouts into the default disk cache.
@@ -246,35 +271,41 @@ func EnrichCodexZstBatchWithCache(jobs []CodexZstJob, maxFiles int, cachePath st
 		jobs = jobs[:maxFiles]
 	}
 
-	type zRes struct {
-		path  string
-		entry cachedDBEntry
+	// Ensure cache is loaded before applying incremental upserts.
+	if cachePath != "" {
+		_, _ = loadScanCacheSnapshot(cachePath)
 	}
 
-	workers := min(runtime.NumCPU(), 4)
+	workers := min(runtime.NumCPU(), 4, len(jobs))
 	if workers < 1 {
 		workers = 1
 	}
 	jobCh := make(chan CodexZstJob, len(jobs))
-	resCh := make(chan zRes, len(jobs))
+	resCh := make(chan cacheUpsert, len(jobs))
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for j := range jobCh {
+				acquireParseSlot()
 				evts, err := parseCodexRollout(j.Path, j.ThreadID, j.FallbackModel)
+				releaseParseSlot()
 				errs := 0
 				if err != nil {
 					errs = 1
 				}
-				resCh <- zRes{
-					path: j.Path,
-					entry: cachedDBEntry{
-						Stamp:        j.Stamp,
-						DecodeErrors: errs,
-						Events:       evts,
-					},
+				fs, reqHashes := buildFileSummary(SourceCodex, j.Path, j.Stamp, errs, evts, nil)
+				var rawEvs []CachedEvent
+				if len(reqHashes) > 0 {
+					rawEvs = evts
+				}
+				resCh <- cacheUpsert{
+					Source:    SourceCodex,
+					Path:      j.Path,
+					Summary:   fs,
+					ReqHashes: reqHashes,
+					RawEvents: rawEvs,
 				}
 			}
 		}()
@@ -286,26 +317,38 @@ func EnrichCodexZstBatchWithCache(jobs []CodexZstJob, maxFiles int, cachePath st
 	wg.Wait()
 	close(resCh)
 
-	dc := loadCache(cachePath)
-	if dc.CodexEntries == nil {
-		dc.CodexEntries = map[string]cachedDBEntry{}
+	upserts := make([]cacheUpsert, 0, len(jobs))
+	for u := range resCh {
+		upserts = append(upserts, u)
 	}
-	processed := 0
-	for r := range resCh {
-		dc.CodexEntries[r.path] = r.entry
-		processed++
+	if len(upserts) > 0 && cachePath != "" {
+		applyAndPersistCacheDelta(cachePath, &cacheDelta{Upserts: upserts}, false)
 	}
-	if processed > 0 && cachePath != "" {
-		saveCache(cachePath, dc)
-	}
-	return processed
+	return len(upserts)
 }
 
-func readCodexStateThreads(codexDir string) []codexStateThread {
+func readCodexStateThreadsCached(codexDir string) ([]codexStateThread, dbStamp) {
 	stateDB := filepath.Join(codexDir, "state_5.sqlite")
-	if _, err := os.Stat(stateDB); err != nil {
-		return nil
+	st, ok := statDB(stateDB)
+	if !ok {
+		return nil, dbStamp{}
 	}
+	codexStateCacheMu.Lock()
+	if cached, hit := codexStateCache[stateDB]; hit && cached.stamp == st {
+		threads := cached.threads
+		codexStateCacheMu.Unlock()
+		return threads, st
+	}
+	codexStateCacheMu.Unlock()
+
+	threads := readCodexStateThreads(stateDB)
+	codexStateCacheMu.Lock()
+	codexStateCache[stateDB] = cachedCodexState{stamp: st, threads: threads}
+	codexStateCacheMu.Unlock()
+	return threads, st
+}
+
+func readCodexStateThreads(stateDB string) []codexStateThread {
 	db, err := sql.Open("sqlite", stateDB)
 	if err != nil {
 		return nil
@@ -332,10 +375,15 @@ func readCodexStateThreads(codexDir string) []codexStateThread {
 			if err := rows.Scan(&th.ID, &th.RolloutPath, &th.UpdatedAt, &th.Model, &th.TokensUsed, &th.Title, &th.FirstUserMessage, &th.CWD); err != nil {
 				continue
 			}
+			th.Title = truncateRunes(strings.TrimSpace(th.Title), 160)
+			th.FirstUserMessage = truncateRunes(collapseWhitespace(th.FirstUserMessage), 240)
+			th.CWD = internStr(strings.TrimSpace(th.CWD))
+			th.Model = internStr(strings.TrimSpace(th.Model))
 		} else {
 			if err := rows.Scan(&th.ID, &th.RolloutPath, &th.UpdatedAt, &th.Model, &th.TokensUsed); err != nil {
 				continue
 			}
+			th.Model = internStr(strings.TrimSpace(th.Model))
 		}
 		out = append(out, th)
 	}
@@ -447,11 +495,11 @@ func parseCodexRollout(path, threadID, fallbackModel string) ([]CachedEvent, err
 
 	var reader io.Reader = f
 	if strings.HasSuffix(path, ".zst") {
-		zr, err := zstd.NewReader(f)
+		zr, err := getZstdDecoder(f)
 		if err != nil {
 			return nil, err
 		}
-		defer zr.Close()
+		defer putZstdDecoder(zr)
 		reader = zr
 	}
 
@@ -460,7 +508,8 @@ func parseCodexRollout(path, threadID, fallbackModel string) ([]CachedEvent, err
 		fallbackTS = info.ModTime().Unix()
 	}
 
-	br := bufio.NewReaderSize(reader, 256*1024)
+	br := getBufioReader256(reader)
+	defer putBufioReader256(br)
 	convID := threadID
 	currentModel := strings.TrimSpace(fallbackModel)
 	if currentModel == "" {

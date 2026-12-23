@@ -1,8 +1,13 @@
 {
   "name": "TokBar",
   "identifier": "dev.tokbar.menubar",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "out": "build",
+  "resourcesExclude": [
+    "icon-dark.png",
+    "icon-dock-*.png",
+    "tray-icon.png"
+  ],
   "macos": {
     "infoPlist": {
       "LSUIElement": true

@@ -35,28 +35,43 @@ type openCodeMessageData struct {
 	} `json:"tokens"`
 }
 
-func scanOpenCode(dbPath string, cached map[string]cachedDBEntry) ([]CachedEvent, []SessionMeta, int, bool, map[string]cachedDBEntry) {
+func scanOpenCode(dbPath string, cached map[string]*fileSummary) sourceScanOutput {
+	var out sourceScanOutput
 	if dbPath == "" {
-		return nil, nil, 0, len(cached) > 0, map[string]cachedDBEntry{}
+		out.Deletes = collectDeletedPaths(SourceOpenCode, cached, nil)
+		out.Dirty = len(out.Deletes) > 0
+		return out
 	}
 	st, ok := statDB(dbPath)
 	if !ok {
-		return nil, nil, 0, len(cached) > 0, map[string]cachedDBEntry{}
+		out.Deletes = collectDeletedPaths(SourceOpenCode, cached, nil)
+		out.Dirty = len(out.Deletes) > 0
+		return out
 	}
+	seen := map[string]struct{}{dbPath: {}}
+	out.Deletes = collectDeletedPaths(SourceOpenCode, cached, seen)
 	if entry, found := cached[dbPath]; found && entry.Stamp == st {
-		return entry.Events, entry.Meta, entry.DecodeErrors, false, cached
+		out.Summaries = []*fileSummary{entry}
+		out.Dirty = len(out.Deletes) > 0
+		return out
 	}
 
 	events, metas, decodeErrs := parseOpenCodeDB(dbPath)
-	newMap := map[string]cachedDBEntry{
-		dbPath: {
-			Stamp:        st,
-			DecodeErrors: decodeErrs,
-			Events:       events,
-			Meta:         metas,
-		},
+	fs, reqHashes := buildFileSummary(SourceOpenCode, dbPath, st, decodeErrs, events, metas)
+	var rawEvs []CachedEvent
+	if len(reqHashes) > 0 {
+		rawEvs = events
 	}
-	return events, metas, decodeErrs, true, newMap
+	out.Summaries = []*fileSummary{fs}
+	out.Upserts = []cacheUpsert{{
+		Source:    SourceOpenCode,
+		Path:      dbPath,
+		Summary:   fs,
+		ReqHashes: reqHashes,
+		RawEvents: rawEvs,
+	}}
+	out.Dirty = true
+	return out
 }
 
 func parseOpenCodeDB(dbPath string) ([]CachedEvent, []SessionMeta, int) {

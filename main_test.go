@@ -6,10 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"agycount/internal/stats"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -125,18 +128,30 @@ func TestNativeView(t *testing.T) {
 	a.hide = func() { hidden = true }
 	refreshed := false
 	a.refresh = func() { refreshed = true }
-	var dockCalls []bool
-	a.setDock = func(v bool) { dockCalls = append(dockCalls, v) }
 	var layoutCalls []int
 	a.setLayout = func(m int) { layoutCalls = append(layoutCalls, m) }
+	var themeCalls []int
+	a.setAppTheme = func(m int) { themeCalls = append(themeCalls, m) }
 
 	tt := ui.NewTester(a.view, compactWidth, compactHeight)
 	tt.SetVibrancy(true)
 	tt.SetNativeGlass(true)
 
+	// Default Bar-series accent is Sapphire Blue (index 1).
+	if a.accentIdx.Peek() != defaultAccentIdx || getAccentPreset(a.accentIdx.Peek()).Key != "blue" {
+		t.Fatalf("expected default Bar-series blue accent, got idx=%d (%s)", a.accentIdx.Peek(), getAccentPreset(a.accentIdx.Peek()).Key)
+	}
+
 	// 25.5M + 14.5M + 10.0M + 2.0M + 3.0M + 1.0M + 1.0M = 57.0M
 	if !tt.HasText("TokBar") || !tt.HasText("57.0M") {
 		t.Fatalf("expected combined total 57.0M in view, got texts: %q", tt.Texts())
+	}
+
+	// Relocated settings must NOT clutter the simplified 3-control header.
+	for _, removed := range []string{"切换主题色", "切换主题", "切换 Dock 图标"} {
+		if _, found := tt.Find(removed); found {
+			t.Fatalf("expected relocated header control %q to be absent from slim header", removed)
+		}
 	}
 
 	primaryChecks := []struct {
@@ -213,13 +228,6 @@ func TestNativeView(t *testing.T) {
 		t.Fatal("expected refresh callback to be invoked")
 	}
 
-	if err := tt.Click("切换 Dock 图标"); err != nil {
-		t.Fatal(err)
-	}
-	if len(dockCalls) != 1 || !dockCalls[0] {
-		t.Fatalf("expected Dock toggle to turn on, calls=%v", dockCalls)
-	}
-
 	// Switch to 趋势 tab -> 曲线 trend mode and back
 	if err := tt.Click("趋势"); err != nil {
 		t.Fatal(err)
@@ -251,24 +259,147 @@ func TestNativeView(t *testing.T) {
 		t.Fatalf("expected layout switch back to 0 (紧凑), calls=%v", layoutCalls)
 	}
 
-	// Open accent theme picker and select 蔚蓝
-	if err := tt.Click("切换主题色"); err != nil {
-		t.Fatalf("open accent picker: %v", err)
+	// Relocated tray-menu theme/accent switches propagate cleanly through signals & app theme hook.
+	a.themeMode.Set(1)
+	a.accentIdx.Set(0)
+	tt.Frame()
+	if len(themeCalls) == 0 || themeCalls[len(themeCalls)-1] != 1 {
+		t.Fatalf("expected setAppTheme to sync themeMode=1, calls=%v", themeCalls)
 	}
-	if err := tt.Click("主题色 蔚蓝"); err != nil {
-		t.Fatalf("select blue accent: %v", err)
-	}
-	if a.accentIdx.Peek() != 1 {
-		t.Fatalf("expected accentIdx=1 (蔚蓝), got %d", a.accentIdx.Peek())
-	}
-	if err := tt.Click("切换主题色"); err != nil {
-		t.Fatalf("close accent picker: %v", err)
+	if a.accentIdx.Peek() != 0 {
+		t.Fatalf("expected accentIdx=0, got %d", a.accentIdx.Peek())
 	}
 
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("signals read outside bindings at %v", u)
 	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("static effects in TestNativeView: %v", se)
+	}
 	_ = hidden
+}
+
+func TestPrefsDefaultSapphireBlueAndPreserveSaved(t *testing.T) {
+	// Fresh install defaults to Bar-series Sapphire Blue (index 1).
+	def := defaultUserPrefs()
+	if def.AccentIdx != defaultAccentIdx || getAccentPreset(def.AccentIdx).Key != "blue" {
+		t.Fatalf("expected default accent blue (%d), got %+v", defaultAccentIdx, def)
+	}
+	// Existing saved prefs with accent_idx: 0 (Warm Orange) must be preserved.
+	saved := parseUserPrefs([]byte(`{"theme_mode": 1, "accent_idx": 0}`))
+	if saved.ThemeMode != 1 || saved.AccentIdx != 0 {
+		t.Fatalf("expected preserved saved prefs {1, 0}, got %+v", saved)
+	}
+	// Legacy JSON omitting accent_idx defaults to Sapphire Blue.
+	partial := parseUserPrefs([]byte(`{"theme_mode": 2}`))
+	if partial.ThemeMode != 2 || partial.AccentIdx != defaultAccentIdx {
+		t.Fatalf("expected partial prefs to default accent to %d, got %+v", defaultAccentIdx, partial)
+	}
+}
+
+func TestLiquidGlassRootAndReduceTransparency(t *testing.T) {
+	a := newApp(mockSnapshot())
+	tt := ui.NewTester(a.view, compactWidth, compactHeight)
+
+	// 1. Vibrancy enabled + ReduceTransparency off -> e.root corner must be transparent so NSGlassEffectView shows through.
+	tt.SetVibrancy(true)
+	tt.SetNativeGlass(true)
+	tt.SetPreferences(ui.Preferences{ReduceTransparency: false})
+	tt.Frame()
+	if alpha := tt.Image().RGBAAt(2, 2).A; alpha != 0 {
+		t.Fatalf("expected transparent root pixel (alpha=0) under VibrancyGlass, got alpha=%d", alpha)
+	}
+
+	// 2. ReduceTransparency enabled -> opaque colRootBg fallback.
+	tt.SetPreferences(ui.Preferences{ReduceTransparency: true})
+	tt.Frame()
+	if alpha := tt.Image().RGBAAt(2, 2).A; alpha != 255 {
+		t.Fatalf("expected opaque root pixel (alpha=255) under ReduceTransparency, got alpha=%d", alpha)
+	}
+
+	// 3. Vibrancy disabled + ReduceTransparency off -> opaque colRootBg fallback.
+	tt.SetPreferences(ui.Preferences{ReduceTransparency: false})
+	tt.SetVibrancy(false)
+	tt.Frame()
+	if alpha := tt.Image().RGBAAt(2, 2).A; alpha != 255 {
+		t.Fatalf("expected opaque root pixel (alpha=255) when vibrancy is off, got alpha=%d", alpha)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("signals read outside bindings: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("static effects: %v", se)
+	}
+}
+
+func TestModelsCardLiveUpdateAndExpand(t *testing.T) {
+	now := time.Now()
+	buildSnap := func(firstModelTokens int64, count int) *stats.Snapshot {
+		events := make([]stats.CachedEvent, 0, count)
+		for i := 0; i < count; i++ {
+			tok := int64(count-i) * 1_000_000
+			if i == 0 {
+				tok = firstModelTokens
+			}
+			events = append(events, stats.CachedEvent{
+				Source:    stats.SourceCodex,
+				ConvKey:   fmt.Sprintf("codex:m-%02d", i),
+				Timestamp: now.Add(-time.Duration(i) * time.Minute).Unix(),
+				Model:     fmt.Sprintf("model-%02d", i),
+				Input:     tok / 10,
+				CacheRead: tok - tok/10,
+			})
+		}
+		return stats.BuildSnapshotFromEvents(events, count, 0, now, 3*time.Millisecond)
+	}
+
+	a := newApp(buildSnap(25_000_000, 18))
+	tt := ui.NewTester(a.comfyView, comfyWidth, comfyHeight)
+	tt.SetVibrancy(true)
+	tt.SetNativeGlass(true)
+
+	// Initial render caps to Top 15 models and shows expand button.
+	if !tt.HasText("model-00") || !tt.HasText("25.0M") {
+		t.Fatalf("expected top model-00 with 25.0M, got texts: %q", tt.Texts())
+	}
+	if tt.HasText("model-17") {
+		t.Fatalf("expected model-17 to be collapsed behind Top 15 cap")
+	}
+	if !tt.HasText("展开全部 18 个模型") {
+		t.Fatalf("expected expand toggle for 18 models, got texts: %q", tt.Texts())
+	}
+
+	// Updating snapSig with new token count for existing model-00 MUST update live (no stale closure).
+	a.snapSig.Set(buildSnap(88_000_000, 18))
+	tt.Frame()
+	if !tt.HasText("88.0M") {
+		t.Fatalf("expected model-00 token text to live-update to 88.0M, got texts: %q", tt.Texts())
+	}
+
+	// Scroll to the bottom of Top 15, expand to reveal model-17, then collapse again.
+	scrollPt := ui.Point{X: comfyWidth / 2, Y: comfyHeight / 2}
+	tt.Scroll(scrollPt, 0, 800)
+	if err := tt.Click("展开或收起全部模型"); err != nil {
+		t.Fatalf("expand models: %v", err)
+	}
+	tt.Scroll(scrollPt, 0, 800)
+	if !tt.HasText("model-17") || !tt.HasText("收起模型列表") {
+		t.Fatalf("expected model-17 and collapse label after expanding, got texts: %q", tt.Texts())
+	}
+	if err := tt.Click("展开或收起全部模型"); err != nil {
+		t.Fatalf("collapse models: %v", err)
+	}
+	if tt.HasText("model-17") {
+		t.Fatalf("expected model-17 to hide after collapsing")
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("signals read outside bindings: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("static effects: %v", se)
+	}
 }
 
 func TestSearchView(t *testing.T) {
@@ -444,6 +575,51 @@ func TestChartHover(t *testing.T) {
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("signals read outside bindings in TestChartHover at %v", u)
 	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("static effects in TestChartHover: %v", se)
+	}
+}
+
+func TestChartFloatingTipBounds(t *testing.T) {
+	var ctx *ui.Context
+	tt := ui.NewTester(func() {
+		ctx = ui.Current()
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill))
+	}, compactWidth, compactHeight)
+	tt.Frame()
+	if ctx == nil {
+		t.Fatal("missing ui.Context")
+	}
+
+	tipStyle := s.Of(s.FontSize(11), s.FontWeight(s.Medium), s.FontFeatures("tnum"))
+	// Repro from live QA: daily trend tooltip in both Comfy (368px canvas) and Compact (388px canvas).
+	repro := formatDayInfo("2026-12-10", true, stats.DayStats{
+		Day:       "2026-12-10",
+		CacheRead: 644_700_000,
+		Input:     39_800_000,
+		Output:    4_100_000,
+	})
+	for _, canvasW := range []float32{368, 388} {
+		maxTextW := canvasW - 4 - 16
+		lay, truncated := shapeFloatingTipText(ctx, repro, tipStyle, maxTextW)
+		if truncated {
+			t.Fatalf("expected compact day tooltip %q to fit %.0fpx canvas without truncation (maxTextW=%.1f, width=%.1f)", repro, canvasW, maxTextW, lay.Width)
+		}
+		if lay.Width > maxTextW {
+			t.Fatalf("tooltip width %.1f exceeds maxTextW %.1f on %.0fpx canvas", lay.Width, maxTextW, canvasW)
+		}
+	}
+
+	// Extreme long string must cleanly clamp within maxTextW with ellipsis.
+	huge := strings.Repeat("2026-12-10 · 999.9B · ", 8)
+	maxTextW := float32(348)
+	lay, truncated := shapeFloatingTipText(ctx, huge, tipStyle, maxTextW)
+	if !truncated {
+		t.Fatalf("expected extreme tooltip string to be truncated")
+	}
+	if lay.Width > maxTextW {
+		t.Fatalf("clamped tooltip width %.1f still exceeds maxTextW %.1f", lay.Width, maxTextW)
+	}
 }
 
 func TestWindowDragTitleBarAndWholeScroll(t *testing.T) {
@@ -597,7 +773,7 @@ func TestRenderVisualPreviews(t *testing.T) {
 	a1.sourcesExpanded.Set(true)
 	savePNG(tt1, "preview_compact_expanded.png")
 
-	// 2. Compact Curve Trend mode (404x570, Dark theme)
+	// 2. Compact Curve Trend mode (436x612, Dark theme)
 	a1b := newApp(statsSnap)
 	a1b.themeMode.Set(1) // Dark
 	a1b.compactChartTab.Set(1)
@@ -605,7 +781,7 @@ func TestRenderVisualPreviews(t *testing.T) {
 	tt1b := ui.NewTester(a1b.view, compactWidth, compactHeight)
 	savePNG(tt1b, "preview_compact_trend.png")
 
-	// 3. Comfortable Standalone Window + Curve mode (780x700, with macOS traffic-light clearance)
+	// 3. Comfortable Standalone Window + Curve mode (824x736, with macOS traffic-light clearance)
 	a2 := newApp(statsSnap)
 	a2.themeMode.Set(2)
 	a2.trendMode.Set(1)
@@ -614,12 +790,28 @@ func TestRenderVisualPreviews(t *testing.T) {
 	savePNG(tt2, "preview_comfy_curve.png")
 
 	// 4. Compact Cmd+K Search mode (sanitized demo sessions to avoid leaking private paths)
+	// Click a hit row so the ui.List itself holds keyboard focus (regression check for row contrast).
 	a3 := newApp(snap)
 	a3.themeMode.Set(1) // Dark
 	a3.searchOpen.Set(true)
 	a3.searchQuery.Set("热力图")
 	tt3 := ui.NewTester(a3.view, compactWidth, compactHeight)
+	tt3.Frame()
+	if hitRect, ok := tt3.Find("会话示例 · gpt-6.1-sol"); ok {
+		tt3.ClickAt(hitRect.Center())
+	}
 	savePNG(tt3, "preview_compact_search.png")
+
+	a3l := newApp(snap)
+	a3l.themeMode.Set(2) // Light
+	a3l.searchOpen.Set(true)
+	a3l.searchQuery.Set("热力图")
+	tt3l := ui.NewTester(a3l.view, compactWidth, compactHeight)
+	tt3l.Frame()
+	if hitRect, ok := tt3l.Find("会话示例 · gpt-6.1-sol"); ok {
+		tt3l.ClickAt(hitRect.Center())
+	}
+	savePNG(tt3l, "preview_compact_search_light.png")
 
 	// 5. Comfortable Cmd+K Search mode
 	a4 := newApp(snap)
@@ -629,6 +821,82 @@ func TestRenderVisualPreviews(t *testing.T) {
 	tt4 := ui.NewTester(a4.comfyView, comfyWidth, comfyHeight)
 	tt4.SetTitleBar(ui.TitleBar{Height: 38, Left: 76, Bottom: 28})
 	savePNG(tt4, "preview_comfy_search.png")
+}
+
+func TestSearchListFocusedRowContrast(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		themeMode int
+		checkRGB  func(r, g, b uint8) error
+	}{
+		{
+			name:      "light",
+			themeMode: 2,
+			checkRGB: func(r, g, b uint8) error {
+				// Over light opaque glass plate (#fff@88% on #f5f5f7), 18% Sapphire Blue (#2563eb)
+				// must blend to a soft ice-blue tint — never solid #2563eb (37, 99, 235).
+				if r < 180 || g < 195 || b < 220 {
+					return fmt.Errorf("light focused row bg rgb(%d,%d,%d) is too dark/saturated for dark/muted text", r, g, b)
+				}
+				return nil
+			},
+		},
+		{
+			name:      "dark",
+			themeMode: 1,
+			checkRGB: func(r, g, b uint8) error {
+				// Over dark opaque plate (#202026), 18% Sapphire Blue (#2563eb) must stay a subtle
+				// translucent tint (~rgb(33,44,74)) — never solid #2563eb (37, 99, 235).
+				if b >= 140 || g >= 90 {
+					return fmt.Errorf("dark focused row bg rgb(%d,%d,%d) leaked solid accent fill", r, g, b)
+				}
+				return nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newApp(mockSnapshot())
+			a.themeMode.Set(tc.themeMode)
+			a.searchOpen.Set(true)
+
+			tt := ui.NewTester(a.view, compactWidth, compactHeight)
+			tt.SetVibrancy(false) // deterministic opaque backdrop for exact pixel assertions
+			tt.Frame()
+
+			rowTextRect, ok := tt.Find("Raycast Cmd+K palette")
+			if !ok {
+				t.Fatalf("expected Codex search hit row, got texts: %q", tt.Texts())
+			}
+			// Click the row so ui.List takes keyboard focus AND selects codex:t1.
+			tt.ClickAt(rowTextRect.Center())
+			tt.Frame()
+			if got := a.selectedSessKey.Peek(); got != "codex:t1" {
+				t.Fatalf("expected clicked row codex:t1 to be selected, got %q", got)
+			}
+
+			// Sample inside the selected row's top padding area (away from text glyphs).
+			sampleX := int(rowTextRect.X + 4)
+			sampleY := int(rowTextRect.Y - 4)
+			px := tt.Image().RGBAAt(sampleX, sampleY)
+			if err := tc.checkRGB(px.R, px.G, px.B); err != nil {
+				t.Fatalf("sample (%d,%d): %v (rgba=%+v)", sampleX, sampleY, err, px)
+			}
+
+			// Verify arrow key navigation still works while the list holds keyboard focus.
+			tt.Key(0, ui.KeyDown)
+			tt.Frame()
+			if a.selectedSessKey.Peek() == "codex:t1" {
+				t.Fatalf("expected KeyDown on focused search list to advance selection past codex:t1")
+			}
+
+			if u := tt.Untracked(); len(u) > 0 {
+				t.Fatalf("untracked signal reads: %v", u)
+			}
+			if se := tt.StaticEffects(); len(se) > 0 {
+				t.Fatalf("static effects: %v", se)
+			}
+		})
+	}
 }
 
 func TestSourceStripOverflowBounds(t *testing.T) {
@@ -663,7 +931,7 @@ func TestSourceStripOverflowBounds(t *testing.T) {
 	a := newApp(snap)
 	tt := ui.NewTester(a.view, compactWidth, compactHeight)
 
-	// Top sources by usage appear on Row 1 without clipping; overflow folds behind +4.
+	// Top sources by usage appear on Row 1 without clipping; overflow folds behind +N.
 	allRect, ok := tt.Find("全部")
 	if !ok {
 		t.Fatal("missing 全部 pill")
@@ -720,4 +988,32 @@ func TestSourceStripOverflowBounds(t *testing.T) {
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Fatalf("static effects: %v", se)
 	}
+}
+
+func TestPostUIAndAnyWindowVisibleNoDeadlockOrRace(t *testing.T) {
+	a := newApp(mockSnapshot())
+	ttPop := ui.NewTester(a.popoverView, compactWidth, compactHeight)
+	ttComfy := ui.NewTester(a.comfyView, comfyWidth, comfyHeight)
+	ttPop.Frame()
+	ttComfy.Frame()
+	a.hasWindows.Store(true)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				if i%2 == 0 {
+					a.comfyVisible.Store(id%2 == 0)
+					a.winVisible.Store(id%2 != 0)
+				}
+				_ = a.anyWindowVisible()
+				_ = a.shouldPushUI()
+				a.postUI(func() {})
+				a.flushSnapToUI()
+			}
+		}(g)
+	}
+	wg.Wait()
 }

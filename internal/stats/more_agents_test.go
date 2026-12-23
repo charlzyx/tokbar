@@ -13,10 +13,7 @@ import (
 )
 
 func TestNineNewClientsScanPreviewAndFTS(t *testing.T) {
-	memCacheMu.Lock()
-	memCache = emptyDiskCache()
-	memLoaded = false
-	memCacheMu.Unlock()
+	resetScanCache()
 
 	tmp := t.TempDir()
 	now := time.Date(2026, 12, 10, 18, 0, 0, 0, time.Local)

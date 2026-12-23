@@ -1,10 +1,10 @@
 package stats
 
 import (
-	"bufio"
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/url"
 	"os"
@@ -14,8 +14,6 @@ import (
 	"sync"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/klauspost/compress/zstd"
 )
 
 // SessionMeta stores searchable human-readable metadata for a single conversation.
@@ -30,23 +28,25 @@ type SessionMeta struct {
 
 // SessionInfo represents one aggregated local agent session across any supported tool.
 type SessionInfo struct {
-	ConvKey     string
-	Source      SourceKey
-	SessionID   string
-	Title       string
-	Preview     string
-	CWD         string
-	SourcePath  string
-	Model       string
-	Responses   int
-	Input       int64
-	Output      int64
-	CacheRead   int64
-	CacheWrite  int64
-	TotalOnly   int64
-	TotalTokens int64
-	FirstTS     int64
-	LastTS      int64
+	ConvKey         string
+	Source          SourceKey
+	SessionID       string
+	Title           string
+	Preview         string
+	CWD             string
+	SourcePath      string
+	SourceMtimeNano int64
+	SourceSize      int64
+	Model           string
+	Responses       int
+	Input           int64
+	Output          int64
+	CacheRead       int64
+	CacheWrite      int64
+	TotalOnly       int64
+	TotalTokens     int64
+	FirstTS         int64
+	LastTS          int64
 }
 
 // PreviewTurn is one conversational message shown in on-demand session preview.
@@ -338,9 +338,10 @@ var (
 	agySummaryCache   = map[string]cachedAgySummary{}
 )
 
-func readAgySummaries(agyDirs []string) map[string]SessionMeta {
+func readAgySummaries(agyDirs []string) (map[string]SessionMeta, string) {
 	out := make(map[string]SessionMeta)
 	seenDB := make(map[string]struct{})
+	var stampParts []string
 	for _, dir := range agyDirs {
 		if dir == "" {
 			continue
@@ -360,6 +361,7 @@ func readAgySummaries(agyDirs []string) map[string]SessionMeta {
 			if !ok {
 				continue
 			}
+			stampParts = append(stampParts, fmt.Sprintf("%s:%d:%d:%d:%d", dbPath, st.DBMtimeNano, st.DBSize, st.WALMtimeNano, st.WALSize))
 			agySummaryCacheMu.Lock()
 			cached, hit := agySummaryCache[dbPath]
 			agySummaryCacheMu.Unlock()
@@ -379,7 +381,7 @@ func readAgySummaries(agyDirs []string) map[string]SessionMeta {
 			}
 		}
 	}
-	return out
+	return out, strings.Join(stampParts, "|")
 }
 
 func readOneAgySummaryDB(dbPath string, out map[string]SessionMeta) {
@@ -511,6 +513,13 @@ func loadAgyPreview(s SessionInfo) ([]PreviewTurn, error) {
 		_, _ = db.Exec("PRAGMA query_only = ON;")
 		_, _ = db.Exec("PRAGMA busy_timeout = 2000;")
 
+		// Check PK in conversation_summaries first (0.1ms) before scanning unindexed conversations_fts.
+		var exists int
+		if db.QueryRow(`SELECT 1 FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`, s.SessionID).Scan(&exists) != nil {
+			_ = db.Close()
+			continue
+		}
+
 		var userBody, agentBody string
 		qErr := db.QueryRow(`SELECT coalesce(user_body, ''), coalesce(agent_body, '') FROM conversations_fts WHERE conversation_id = ? LIMIT 1`, s.SessionID).Scan(&userBody, &agentBody)
 		_ = db.Close()
@@ -540,7 +549,8 @@ func loadPiPreview(path string, maxTurns int) ([]PreviewTurn, error) {
 	}
 	defer f.Close()
 
-	br := bufio.NewReaderSize(f, 128*1024)
+	br := getBufioReader128(f)
+	defer putBufioReader128(br)
 	var turns []PreviewTurn
 	for len(turns) < maxTurns {
 		line, err := br.ReadBytes('\n')
@@ -581,7 +591,8 @@ func loadClaudePreview(path string, maxTurns int) ([]PreviewTurn, error) {
 	}
 	defer f.Close()
 
-	br := bufio.NewReaderSize(f, 128*1024)
+	br := getBufioReader128(f)
+	defer putBufioReader128(br)
 	var turns []PreviewTurn
 	for len(turns) < maxTurns {
 		line, err := br.ReadBytes('\n')
@@ -623,15 +634,16 @@ func loadCodexPreview(path string, maxTurns int) ([]PreviewTurn, error) {
 
 	var reader io.Reader = f
 	if strings.HasSuffix(path, ".zst") {
-		dec, err := zstd.NewReader(f)
+		dec, err := getZstdDecoder(f)
 		if err != nil {
 			return nil, err
 		}
-		defer dec.Close()
+		defer putZstdDecoder(dec)
 		reader = dec
 	}
 
-	br := bufio.NewReaderSize(reader, 128*1024)
+	br := getBufioReader128(reader)
+	defer putBufioReader128(br)
 	var turns []PreviewTurn
 	for len(turns) < maxTurns {
 		line, err := br.ReadBytes('\n')
@@ -718,79 +730,146 @@ func loadOpenCodePreview(dbPath, sessionID string, maxTurns int) ([]PreviewTurn,
 	return turns, nil
 }
 
-// buildSessionsFromEvents aggregates valid events into searchable SessionInfo items enriched with metaMap.
-func buildSessionsFromEvents(validEvents []CachedEvent, metaMap map[string]SessionMeta) []SessionInfo {
-	type sessAgg struct {
-		info          SessionInfo
-		firstModel    string
-		firstModelTok int64
-		modelTokens   map[string]int64
+type sessAgg struct {
+	info          SessionInfo
+	firstModel    string
+	firstModelTok int64
+	modelTokens   map[string]int64
+}
+
+type sessionAggregator struct {
+	byKey   map[string]*sessAgg
+	lastKey string
+	lastAgg *sessAgg
+}
+
+func newSessionAggregator(hint int) *sessionAggregator {
+	initCap := min(max(hint, 64), 16384)
+	return &sessionAggregator{
+		byKey: make(map[string]*sessAgg, initCap),
 	}
-	initCap := min(max(len(validEvents)/16, 64), 16384)
-	byKey := make(map[string]*sessAgg, initCap)
+}
 
-	var lastKey string
-	var lastAgg *sessAgg
+func (sa *sessionAggregator) getOrCreate(src SourceKey, convKey string, firstTS, lastTS int64) *sessAgg {
+	if convKey == sa.lastKey && sa.lastAgg != nil {
+		return sa.lastAgg
+	}
+	ag, ok := sa.byKey[convKey]
+	if !ok {
+		sid, srcPath := deriveSessionIDFromConvKey(src, convKey)
+		ag = &sessAgg{
+			info: SessionInfo{
+				ConvKey:    convKey,
+				Source:     src,
+				SessionID:  sid,
+				SourcePath: srcPath,
+				FirstTS:    firstTS,
+				LastTS:     lastTS,
+			},
+		}
+		sa.byKey[convKey] = ag
+	}
+	sa.lastKey = convKey
+	sa.lastAgg = ag
+	return ag
+}
 
-	for i := range validEvents {
-		ev := &validEvents[i]
-		if ev.ConvKey == "" {
+func (sa *sessionAggregator) addEvent(ev *CachedEvent) {
+	if ev.ConvKey == "" {
+		return
+	}
+	ag := sa.getOrCreate(ev.Source, ev.ConvKey, ev.Timestamp, ev.Timestamp)
+	ag.info.Responses++
+	ag.info.Input += ev.Input
+	ag.info.Output += ev.Output
+	ag.info.CacheRead += ev.CacheRead
+	ag.info.CacheWrite += ev.CacheWrite
+	ag.info.TotalOnly += ev.TotalOnly
+	tot := ev.Total()
+	ag.info.TotalTokens += tot
+	if ev.Timestamp > 0 && (ag.info.FirstTS == 0 || ev.Timestamp < ag.info.FirstTS) {
+		ag.info.FirstTS = ev.Timestamp
+	}
+	if ev.Timestamp > ag.info.LastTS {
+		ag.info.LastTS = ev.Timestamp
+	}
+	if ev.Model != "" {
+		if ag.modelTokens != nil {
+			ag.modelTokens[ev.Model] += tot
+		} else if ag.firstModel == "" || ag.firstModel == ev.Model {
+			ag.firstModel = ev.Model
+			ag.firstModelTok += tot
+		} else {
+			ag.modelTokens = map[string]int64{
+				ag.firstModel: ag.firstModelTok,
+				ev.Model:      tot,
+			}
+		}
+	}
+}
+
+func (sa *sessionAggregator) addEventWithStamp(ev *CachedEvent, srcPath string, st dbStamp) {
+	if ev.ConvKey == "" {
+		return
+	}
+	sa.addEvent(ev)
+	if sa.lastAgg != nil && sa.lastKey == ev.ConvKey {
+		if srcPath != "" && sa.lastAgg.info.SourcePath == "" {
+			sa.lastAgg.info.SourcePath = srcPath
+		}
+		if st.DBMtimeNano != 0 || st.DBSize != 0 {
+			sa.lastAgg.info.SourceMtimeNano = st.DBMtimeNano
+			sa.lastAgg.info.SourceSize = st.DBSize
+		}
+	}
+}
+
+func (sa *sessionAggregator) addRollupSession(src SourceKey, rs *rollupSession, srcPath string, st dbStamp) {
+	if rs.ConvKey == "" {
+		return
+	}
+	ag := sa.getOrCreate(src, rs.ConvKey, rs.FirstTS, rs.LastTS)
+	ag.info.Responses += int(rs.Responses)
+	ag.info.Input += rs.Input
+	ag.info.Output += rs.Output
+	ag.info.CacheRead += rs.CacheRead
+	ag.info.CacheWrite += rs.CacheWrite
+	ag.info.TotalOnly += rs.TotalOnly
+	ag.info.TotalTokens += rs.Input + rs.Output + rs.CacheRead + rs.CacheWrite + rs.TotalOnly
+	if rs.FirstTS > 0 && (ag.info.FirstTS == 0 || rs.FirstTS < ag.info.FirstTS) {
+		ag.info.FirstTS = rs.FirstTS
+	}
+	if rs.LastTS > ag.info.LastTS {
+		ag.info.LastTS = rs.LastTS
+	}
+	if srcPath != "" && ag.info.SourcePath == "" {
+		ag.info.SourcePath = srcPath
+	}
+	if st.DBMtimeNano != 0 || st.DBSize != 0 {
+		ag.info.SourceMtimeNano = st.DBMtimeNano
+		ag.info.SourceSize = st.DBSize
+	}
+	for _, mt := range rs.ModelTokens {
+		if mt.Model == "" {
 			continue
 		}
-		var ag *sessAgg
-		if ev.ConvKey == lastKey && lastAgg != nil {
-			ag = lastAgg
+		if ag.modelTokens != nil {
+			ag.modelTokens[mt.Model] += mt.Tokens
+		} else if ag.firstModel == "" || ag.firstModel == mt.Model {
+			ag.firstModel = mt.Model
+			ag.firstModelTok += mt.Tokens
 		} else {
-			var ok bool
-			ag, ok = byKey[ev.ConvKey]
-			if !ok {
-				sid, srcPath := deriveSessionIDFromConvKey(ev.Source, ev.ConvKey)
-				ag = &sessAgg{
-					info: SessionInfo{
-						ConvKey:    ev.ConvKey,
-						Source:     ev.Source,
-						SessionID:  sid,
-						SourcePath: srcPath,
-						FirstTS:    ev.Timestamp,
-						LastTS:     ev.Timestamp,
-					},
-				}
-				byKey[ev.ConvKey] = ag
-			}
-			lastKey = ev.ConvKey
-			lastAgg = ag
-		}
-		ag.info.Responses++
-		ag.info.Input += ev.Input
-		ag.info.Output += ev.Output
-		ag.info.CacheRead += ev.CacheRead
-		ag.info.CacheWrite += ev.CacheWrite
-		ag.info.TotalOnly += ev.TotalOnly
-		tot := ev.Total()
-		ag.info.TotalTokens += tot
-		if ev.Timestamp > 0 && (ag.info.FirstTS == 0 || ev.Timestamp < ag.info.FirstTS) {
-			ag.info.FirstTS = ev.Timestamp
-		}
-		if ev.Timestamp > ag.info.LastTS {
-			ag.info.LastTS = ev.Timestamp
-		}
-		if ev.Model != "" {
-			if ag.modelTokens != nil {
-				ag.modelTokens[ev.Model] += tot
-			} else if ag.firstModel == "" || ag.firstModel == ev.Model {
-				ag.firstModel = ev.Model
-				ag.firstModelTok += tot
-			} else {
-				ag.modelTokens = map[string]int64{
-					ag.firstModel: ag.firstModelTok,
-					ev.Model:      tot,
-				}
+			ag.modelTokens = map[string]int64{
+				ag.firstModel: ag.firstModelTok,
+				mt.Model:      mt.Tokens,
 			}
 		}
 	}
+}
 
-	out := make([]SessionInfo, 0, len(byKey))
-	for _, ag := range byKey {
+func (sa *sessionAggregator) finish(metaMap map[string]SessionMeta) []SessionInfo {
+	out := make([]SessionInfo, 0, len(sa.byKey))
+	for _, ag := range sa.byKey {
 		if ag.modelTokens != nil {
 			bestModel := ""
 			var bestTok int64 = -1
@@ -827,6 +906,15 @@ func buildSessionsFromEvents(validEvents []CachedEvent, metaMap map[string]Sessi
 		return out[i].ConvKey < out[j].ConvKey
 	})
 	return out
+}
+
+// buildSessionsFromEvents aggregates valid events into searchable SessionInfo items enriched with metaMap.
+func buildSessionsFromEvents(validEvents []CachedEvent, metaMap map[string]SessionMeta) []SessionInfo {
+	sa := newSessionAggregator(len(validEvents) / 16)
+	for i := range validEvents {
+		sa.addEvent(&validEvents[i])
+	}
+	return sa.finish(metaMap)
 }
 
 func applySessionMeta(s *SessionInfo, m SessionMeta) {

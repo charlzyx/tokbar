@@ -1,0 +1,11 @@
+name = "tokbar"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+assets = { directory = "../site", binding = "ASSETS", run_worker_first = ["/download/*", "/api/*", "/v1/*", "/releases/*", "/health"] }
+routes = [
+  { pattern = "tokbar.litechao.com", custom_domain = true }
+]
+
+[vars]
+PUBLIC_ORIGIN = "https://tokbar.litechao.com"
+GITHUB_REPO = "charlzyx/tokbar"

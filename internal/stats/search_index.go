@@ -1,25 +1,24 @@
 package stats
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/klauspost/compress/zstd"
 )
 
 // SearchSortMode controls how search results are ordered.
@@ -49,27 +48,31 @@ type SearchResult struct {
 
 // SearchIndex manages the persistent SQLite FTS5 + BM25 index for all local agent sessions.
 type SearchIndex struct {
-	db            *sql.DB
-	dbPath        string
-	legacyV1Path  string
-	writeMu       sync.Mutex
-	cachedIndexed atomic.Int64
-	cachedTotal   atomic.Int64
-	statsLoaded   atomic.Bool
+	db                 *sql.DB
+	dbPath             string
+	legacyV2Path       string
+	legacyV1Path       string
+	writeMu            sync.Mutex
+	cachedIndexed      atomic.Int64
+	cachedTotal        atomic.Int64
+	statsLoaded        atomic.Bool
+	lastSyncedVersion  uint64
+	lastSyncedAgyStamp string
 }
 
 const (
-	searchSchemaVersion = "2"
+	searchSchemaVersion = "3"
 	maxIndexedBodyBytes = 16 * 1024
+	agyRetryWindowSec   = 10 * 60
 )
 
-// DefaultSearchIndexPath returns ~/Library/Caches/agycount/search_index_v2.sqlite.
+// DefaultSearchIndexPath returns ~/Library/Caches/agycount/search_index_v3.sqlite.
 func DefaultSearchIndexPath() string {
 	dir, err := os.UserCacheDir()
 	if err != nil || dir == "" {
 		dir = os.TempDir()
 	}
-	return filepath.Join(dir, "agycount", "search_index_v2.sqlite")
+	return filepath.Join(dir, "agycount", "search_index_v3.sqlite")
 }
 
 // OpenDefaultSearchIndex opens or initializes the default persistent FTS5 index DB.
@@ -95,20 +98,23 @@ func OpenSearchIndex(dbPath string) (*SearchIndex, error) {
 	}
 	if isMem {
 		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
 	} else {
-		db.SetMaxOpenConns(4)
+		db.SetMaxOpenConns(2)
+		db.SetMaxIdleConns(1)
+		db.SetConnMaxIdleTime(30 * time.Second)
 	}
 
 	pragmas := []string{
 		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA temp_store = MEMORY;",
-		"PRAGMA cache_size = -16384;",
+		"PRAGMA cache_size = -4096;",
 	}
 	if !isMem {
 		pragmas = append(pragmas,
 			"PRAGMA journal_mode = WAL;",
 			"PRAGMA synchronous = NORMAL;",
-			"PRAGMA journal_size_limit = 33554432;",
+			"PRAGMA journal_size_limit = 16777216;",
 		)
 	}
 	for _, p := range pragmas {
@@ -125,12 +131,17 @@ func OpenSearchIndex(dbPath string) (*SearchIndex, error) {
 
 	var existingVer string
 	_ = db.QueryRow(`SELECT v FROM index_meta WHERE k = 'schema_version'`).Scan(&existingVer)
-	if existingVer != "" && existingVer != searchSchemaVersion {
+	upgradedInPlace := existingVer != "" && existingVer != searchSchemaVersion
+	if upgradedInPlace {
 		_, _ = db.Exec(`
 			DROP TABLE IF EXISTS sessions_fts;
 			DROP TABLE IF EXISTS sessions_body;
 			DROP TABLE IF EXISTS sessions_doc;
+			DELETE FROM index_meta WHERE k = 'agy_summary_stamp';
 		`)
+		if !isMem {
+			_, _ = db.Exec(`VACUUM;`)
+		}
 	}
 
 	schema := `
@@ -162,6 +173,7 @@ func OpenSearchIndex(dbPath string) (*SearchIndex, error) {
 		user_raw  TEXT NOT NULL,
 		agent_raw TEXT NOT NULL
 	);
+	CREATE INDEX IF NOT EXISTS idx_sessions_doc_sync ON sessions_doc(conv_key, doc_id, meta_sig, body_stamp, body_indexed);
 	CREATE INDEX IF NOT EXISTS idx_sessions_doc_body ON sessions_doc(body_indexed, last_ts DESC);
 	CREATE INDEX IF NOT EXISTS idx_sessions_doc_ts ON sessions_doc(last_ts DESC, total_tokens DESC);
 	CREATE INDEX IF NOT EXISTS idx_sessions_doc_tokens ON sessions_doc(total_tokens DESC, last_ts DESC);
@@ -173,7 +185,9 @@ func OpenSearchIndex(dbPath string) (*SearchIndex, error) {
 		agent_text,
 		title_text,
 		meta_text,
-		tokenize='unicode61 remove_diacritics 2'
+		tokenize='unicode61 remove_diacritics 2',
+		content='',
+		contentless_delete=1
 	);`
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -181,17 +195,23 @@ func OpenSearchIndex(dbPath string) (*SearchIndex, error) {
 	}
 	_, _ = db.Exec(`INSERT OR REPLACE INTO index_meta(k, v) VALUES ('schema_version', ?)`, searchSchemaVersion)
 
-	var legacyV1 string
-	if !isMem && filepath.Base(dbPath) == "search_index_v2.sqlite" {
-		cand := filepath.Join(filepath.Dir(dbPath), "search_index_v1.sqlite")
-		if _, stErr := os.Stat(cand); stErr == nil {
-			legacyV1 = cand
+	var legacyV2, legacyV1 string
+	if !isMem && filepath.Base(dbPath) == "search_index_v3.sqlite" {
+		dir := filepath.Dir(dbPath)
+		candV2 := filepath.Join(dir, "search_index_v2.sqlite")
+		if _, stErr := os.Stat(candV2); stErr == nil {
+			legacyV2 = candV2
+		}
+		candV1 := filepath.Join(dir, "search_index_v1.sqlite")
+		if _, stErr := os.Stat(candV1); stErr == nil {
+			legacyV1 = candV1
 		}
 	}
 
 	idx := &SearchIndex{
 		db:           db,
 		dbPath:       dbPath,
+		legacyV2Path: legacyV2,
 		legacyV1Path: legacyV1,
 	}
 	_, _, _ = idx.refreshStats()
@@ -212,7 +232,7 @@ func (idx *SearchIndex) refreshStats() (indexedBodies int, totalDocs int, err er
 	if idx == nil || idx.db == nil {
 		return 0, 0, nil
 	}
-	err = idx.db.QueryRow(`SELECT coalesce(sum(body_indexed), 0), count(*) FROM sessions_doc`).Scan(&indexedBodies, &totalDocs)
+	err = idx.db.QueryRow(`SELECT coalesce(sum(CASE WHEN body_indexed > 0 THEN 1 ELSE 0 END), 0), count(*) FROM sessions_doc`).Scan(&indexedBodies, &totalDocs)
 	if err == nil {
 		idx.cachedIndexed.Store(int64(indexedBodies))
 		idx.cachedTotal.Store(int64(totalDocs))
@@ -410,6 +430,33 @@ func BuildFTSQuery(query string) (ftsExpr string, likeTerms []string, rawTerms [
 	return strings.Join(ftsTokens, " "), likeTerms, rawTerms
 }
 
+func agySummariesStamp(agyDirs []string) string {
+	if len(agyDirs) == 0 {
+		return ""
+	}
+	seenDB := make(map[string]struct{}, len(agyDirs)*2)
+	var parts []string
+	for _, dir := range agyDirs {
+		if dir == "" {
+			continue
+		}
+		candidates := []string{
+			filepath.Join(filepath.Dir(dir), "conversation_summaries.db"),
+			filepath.Join(dir, "conversation_summaries.db"),
+		}
+		for _, dbPath := range candidates {
+			if _, ok := seenDB[dbPath]; ok {
+				continue
+			}
+			seenDB[dbPath] = struct{}{}
+			if st, ok := statDB(dbPath); ok {
+				parts = append(parts, fmt.Sprintf("%s:%d:%d:%d:%d", dbPath, st.DBMtimeNano, st.DBSize, st.WALMtimeNano, st.WALSize))
+			}
+		}
+	}
+	return strings.Join(parts, "|")
+}
+
 // SyncSnapshot incrementally synchronizes Snapshot.Sessions (plus Agy conversations_fts bodies)
 // into the FTS5 index inside a single transaction.
 func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedBodies int, totalDocs int, err error) {
@@ -419,6 +466,15 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 
 	idx.writeMu.Lock()
 	defer idx.writeMu.Unlock()
+
+	curAgyStamp := agySummariesStamp(agyDirs)
+	if snap.dataVersion != 0 && idx.lastSyncedVersion == snap.dataVersion && idx.lastSyncedAgyStamp == curAgyStamp {
+		return idx.Stats()
+	}
+
+	var storedAgyStamp string
+	_ = idx.db.QueryRow(`SELECT v FROM index_meta WHERE k = 'agy_summary_stamp'`).Scan(&storedAgyStamp)
+	agySummaryChanged := curAgyStamp != "" && curAgyStamp != storedAgyStamp
 
 	type existingRow struct {
 		docID       int64
@@ -440,10 +496,8 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 	}
 	_ = rows.Close()
 
-	type preparedSession struct {
-		metaSig   string
-		bodyStamp string
-	}
+	nowUnix := time.Now().Unix()
+
 	prepared := make([]preparedSession, len(snap.Sessions))
 	seen := make(map[string]struct{}, len(snap.Sessions))
 	neededAgyIDs := make(map[string]struct{})
@@ -462,12 +516,22 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 			}
 			continue
 		}
-		if s.Source == SourceAgy && ex.bodyIndexed == 0 && s.SessionID != "" {
-			neededAgyIDs[s.SessionID] = struct{}{}
+		if s.Source == SourceAgy && s.SessionID != "" {
+			if ex.bodyIndexed == 0 {
+				hasDiff = true
+				neededAgyIDs[s.SessionID] = struct{}{}
+			} else if ex.bodyIndexed == 2 {
+				if agySummaryChanged {
+					neededAgyIDs[s.SessionID] = struct{}{}
+				} else if nowUnix-s.LastTS >= agyRetryWindowSec {
+					// Promote aged absent Agy row to body_indexed=1 so it never stalls again.
+					hasDiff = true
+				}
+			}
 		}
 		if ex.metaSig != ms || ex.bodyStamp != bs {
 			hasDiff = true
-			if s.Source == SourceAgy && s.SessionID != "" {
+			if s.Source == SourceAgy && s.SessionID != "" && (agySummaryChanged || storedAgyStamp == "") {
 				neededAgyIDs[s.SessionID] = struct{}{}
 			}
 		}
@@ -482,12 +546,34 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 	}
 
 	var agyBodies map[string][2]string
+	var legacyAgyMigrated map[string][2]string
+	if len(neededAgyIDs) > 0 && idx.legacyV2Path != "" && len(existing) == 0 {
+		// On fresh v2->v3 migration, copy already-extracted Agy bodies from search_index_v2.sqlite
+		// before scanning the large conversation_summaries.db FTS table.
+		legacyAgyMigrated = loadLegacyV2AgyBodies(idx.legacyV2Path, snap.Sessions, prepared[0:len(snap.Sessions)])
+		if len(legacyAgyMigrated) > 0 {
+			agyBodies = make(map[string][2]string, len(legacyAgyMigrated))
+			for sid, pair := range legacyAgyMigrated {
+				agyBodies[sid] = pair
+				delete(neededAgyIDs, sid)
+			}
+		}
+	}
 	if len(neededAgyIDs) > 0 && len(agyDirs) > 0 {
-		agyBodies = readAgyFTSBodiesForIDs(agyDirs, neededAgyIDs)
+		fetched := readAgyFTSBodiesForIDs(agyDirs, neededAgyIDs)
+		if len(fetched) > 0 {
+			if agyBodies == nil {
+				agyBodies = fetched
+			} else {
+				for sid, pair := range fetched {
+					agyBodies[sid] = pair
+				}
+			}
+		}
 		if !hasDiff && len(agyBodies) > 0 {
 			for _, s := range snap.Sessions {
 				if s.Source == SourceAgy && s.SessionID != "" {
-					if ex, ok := existing[s.ConvKey]; ok && ex.bodyIndexed == 0 {
+					if ex, ok := existing[s.ConvKey]; ok && ex.bodyIndexed != 1 {
 						if _, hasBody := agyBodies[s.SessionID]; hasBody {
 							hasDiff = true
 							break
@@ -499,6 +585,11 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 	}
 
 	if !hasDiff {
+		if agySummaryChanged {
+			_, _ = idx.db.Exec(`INSERT OR REPLACE INTO index_meta(k, v) VALUES ('agy_summary_stamp', ?)`, curAgyStamp)
+		}
+		idx.lastSyncedVersion = snap.dataVersion
+		idx.lastSyncedAgyStamp = curAgyStamp
 		return idx.Stats()
 	}
 
@@ -597,7 +688,8 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 			agyPair, hasAgyBody = agyBodies[s.SessionID]
 		}
 
-		if exists && ex.metaSig == metaSig && ex.bodyStamp == curStamp {
+		needAgyResolve := s.Source == SourceAgy && exists && (ex.bodyIndexed == 0 || (ex.bodyIndexed == 2 && (hasAgyBody || nowUnix-s.LastTS >= agyRetryWindowSec)))
+		if exists && ex.metaSig == metaSig && ex.bodyStamp == curStamp && !needAgyResolve {
 			// Skip unchanged doc unless Agy full FTS body became newly available.
 			if !hasAgyBody || ex.bodyIndexed == 1 {
 				continue
@@ -618,6 +710,17 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 			}
 			agentRaw = agyPair[1]
 			bodyIndexed = 1
+		case s.Source == SourceAgy:
+			// Agy bodies only come from conversation_summaries.db (extractSessionBodies has no fallback).
+			// Retry recently active sessions while summary DB updates; otherwise mark checked (1) with Preview.
+			if userRaw == "" && strings.TrimSpace(s.Preview) != "" {
+				userRaw = capHeadTail(s.Preview, maxIndexedBodyBytes)
+			}
+			if len(agyDirs) > 0 && s.SessionID != "" && nowUnix-s.LastTS < agyRetryWindowSec {
+				bodyIndexed = 2
+			} else {
+				bodyIndexed = 1
+			}
 		case !exists || ex.bodyStamp != curStamp:
 			if strings.TrimSpace(s.Preview) != "" {
 				userRaw = capHeadTail(s.Preview, maxIndexedBodyBytes)
@@ -675,11 +778,30 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 		}
 	}
 
+	if curAgyStamp != "" {
+		_, _ = tx.Exec(`INSERT OR REPLACE INTO index_meta(k, v) VALUES ('agy_summary_stamp', ?)`, curAgyStamp)
+	}
+
 	if err = tx.Commit(); err != nil {
 		return 0, 0, err
 	}
 
-	return idx.refreshStats()
+	idx.lastSyncedVersion = snap.dataVersion
+	idx.lastSyncedAgyStamp = curAgyStamp
+	_, _ = idx.db.Exec("PRAGMA shrink_memory;")
+	indexedBodies, totalDocs, err = idx.refreshStats()
+	if err == nil && indexedBodies >= totalDocs && (idx.legacyV2Path != "" || idx.legacyV1Path != "") {
+		// Cleanup stale legacy index files immediately if all docs are already indexed (e.g. Agy-only).
+		v2 := idx.legacyV2Path
+		v1 := idx.legacyV1Path
+		idx.legacyV2Path = ""
+		idx.legacyV1Path = ""
+		if idx.dbPath != ":memory:" && !strings.Contains(idx.dbPath, ":memory:") {
+			_, _ = idx.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+		}
+		go removeLegacySQLiteFiles(v2, v1)
+	}
+	return indexedBodies, totalDocs, err
 }
 
 type jobItem struct {
@@ -693,6 +815,112 @@ type jobItem struct {
 	model      string
 	sourcePath string
 	stamp      string
+}
+
+type preparedSession struct {
+	metaSig   string
+	bodyStamp string
+}
+
+func loadLegacyV2AgyBodies(v2Path string, sessions []SessionInfo, prepared []preparedSession) map[string][2]string {
+	if v2Path == "" || len(sessions) == 0 {
+		return nil
+	}
+	if _, err := os.Stat(v2Path); err != nil {
+		return nil
+	}
+	db, err := sql.Open("sqlite", v2Path)
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+	_, _ = db.Exec("PRAGMA query_only = ON;")
+	_, _ = db.Exec("PRAGMA busy_timeout = 1000;")
+
+	want := make(map[string]struct {
+		sid   string
+		stamp string
+	})
+	for i, s := range sessions {
+		if s.Source == SourceAgy && s.SessionID != "" {
+			want[s.ConvKey] = struct {
+				sid   string
+				stamp string
+			}{sid: s.SessionID, stamp: prepared[i].bodyStamp}
+		}
+	}
+	if len(want) == 0 {
+		return nil
+	}
+
+	rows, err := db.Query(`
+		SELECT d.conv_key, d.body_stamp, b.user_raw, b.agent_raw
+		FROM sessions_doc d
+		JOIN sessions_body b ON b.doc_id = d.doc_id
+		WHERE d.source = 'agy' AND d.body_indexed = 1`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	out := make(map[string][2]string, len(want))
+	for rows.Next() {
+		var ck, stamp, uRaw, aRaw string
+		if rows.Scan(&ck, &stamp, &uRaw, &aRaw) == nil {
+			if w, ok := want[ck]; ok && w.stamp == stamp && (uRaw != "" || aRaw != "") {
+				out[w.sid] = [2]string{uRaw, aRaw}
+			}
+		}
+	}
+	return out
+}
+
+func loadLegacyV2Bodies(v2Path string, jobs []jobItem) map[string][2]string {
+	if v2Path == "" || len(jobs) == 0 {
+		return nil
+	}
+	if _, err := os.Stat(v2Path); err != nil {
+		return nil
+	}
+	db, err := sql.Open("sqlite", v2Path)
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+	_, _ = db.Exec("PRAGMA query_only = ON;")
+	_, _ = db.Exec("PRAGMA busy_timeout = 1000;")
+
+	stampByKey := make(map[string]string, len(jobs))
+	placeholders := make([]string, len(jobs))
+	args := make([]any, len(jobs))
+	for i, j := range jobs {
+		stampByKey[j.convKey] = j.stamp
+		placeholders[i] = "?"
+		args[i] = j.convKey
+	}
+
+	rows, err := db.Query(
+		`SELECT d.conv_key, d.body_stamp, b.user_raw, b.agent_raw
+		 FROM sessions_doc d
+		 JOIN sessions_body b ON b.doc_id = d.doc_id
+		 WHERE d.body_indexed = 1 AND d.conv_key IN (`+strings.Join(placeholders, ",")+`)`,
+		args...,
+	)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	out := make(map[string][2]string, len(jobs))
+	for rows.Next() {
+		var ck, stamp, uRaw, aRaw string
+		if rows.Scan(&ck, &stamp, &uRaw, &aRaw) == nil {
+			if wantStamp, ok := stampByKey[ck]; ok && wantStamp == stamp {
+				out[ck] = [2]string{uRaw, aRaw}
+			}
+		}
+	}
+	return out
 }
 
 func loadLegacyV1Bodies(v1Path string, jobs []jobItem) map[string][2]string {
@@ -740,20 +968,30 @@ func loadLegacyV1Bodies(v1Path string, jobs []jobItem) map[string][2]string {
 	return out
 }
 
-func (idx *SearchIndex) cleanupLegacyV1AndCheckpoint() {
+func removeLegacySQLiteFiles(paths ...string) {
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		_ = os.Remove(p)
+		_ = os.Remove(p + "-wal")
+		_ = os.Remove(p + "-shm")
+	}
+}
+
+func (idx *SearchIndex) cleanupLegacyAndCheckpoint() {
 	idx.writeMu.Lock()
+	v2 := idx.legacyV2Path
 	v1 := idx.legacyV1Path
+	idx.legacyV2Path = ""
 	idx.legacyV1Path = ""
 	if idx.db != nil && idx.dbPath != ":memory:" && !strings.Contains(idx.dbPath, ":memory:") {
-		_, _ = idx.db.Exec("PRAGMA wal_checkpoint(PASSIVE);")
+		_, _ = idx.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+		_, _ = idx.db.Exec("PRAGMA shrink_memory;")
 	}
 	idx.writeMu.Unlock()
 
-	if v1 != "" {
-		_ = os.Remove(v1)
-		_ = os.Remove(v1 + "-wal")
-		_ = os.Remove(v1 + "-shm")
-	}
+	removeLegacySQLiteFiles(v2, v1)
 }
 
 // IndexBodyBatch extracts full User + Agent text for up to maxSessions unindexed docs (newest first).
@@ -786,15 +1024,29 @@ func (idx *SearchIndex) IndexBodyBatch(maxSessions int) (processed int, remainin
 		indexed, total, _ := idx.refreshStats()
 		remaining = max(0, total-indexed)
 		if remaining == 0 {
-			idx.cleanupLegacyV1AndCheckpoint()
+			idx.cleanupLegacyAndCheckpoint()
 		}
 		return 0, remaining, nil
 	}
 
 	idx.writeMu.Lock()
+	v2Path := idx.legacyV2Path
 	v1Path := idx.legacyV1Path
 	idx.writeMu.Unlock()
-	v1Cached := loadLegacyV1Bodies(v1Path, jobs)
+
+	legacyCached := loadLegacyV2Bodies(v2Path, jobs)
+	if v1Path != "" && len(legacyCached) < len(jobs) {
+		v1 := loadLegacyV1Bodies(v1Path, jobs)
+		if legacyCached == nil {
+			legacyCached = v1
+		} else {
+			for k, v := range v1 {
+				if _, ok := legacyCached[k]; !ok {
+					legacyCached[k] = v
+				}
+			}
+		}
+	}
 
 	type jobResult struct {
 		job      jobItem
@@ -805,7 +1057,7 @@ func (idx *SearchIndex) IndexBodyBatch(maxSessions int) (processed int, remainin
 	results := make([]jobResult, 0, len(jobs))
 	var pendingJobs []jobItem
 	for _, j := range jobs {
-		if pair, ok := v1Cached[j.convKey]; ok {
+		if pair, ok := legacyCached[j.convKey]; ok {
 			uRaw, aRaw := pair[0], pair[1]
 			if uRaw == "" && j.preview != "" {
 				uRaw = capHeadTail(j.preview, maxIndexedBodyBytes)
@@ -928,12 +1180,13 @@ func (idx *SearchIndex) IndexBodyBatch(maxSessions int) (processed int, remainin
 		return 0, 0, err
 	}
 	commitOK = true
+	_, _ = idx.db.Exec("PRAGMA shrink_memory;")
 	indexed, total, _ := idx.refreshStats()
 	idx.writeMu.Unlock()
 
 	remaining = max(0, total-indexed)
 	if remaining == 0 {
-		idx.cleanupLegacyV1AndCheckpoint()
+		idx.cleanupLegacyAndCheckpoint()
 	}
 	return processed, remaining, nil
 }
@@ -1453,16 +1706,31 @@ func buildMetaText(s SessionInfo) string {
 }
 
 func computeMetaSig(s SessionInfo) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%d|%d|%d|%s",
-		s.Title, s.Preview, s.CWD, s.Model, s.Responses, s.TotalTokens, s.LastTS, s.SourcePath)
+	h := fnv.New64a()
+	writeField := func(v string) {
+		_, _ = h.Write([]byte(v))
+		_, _ = h.Write([]byte{0})
+	}
+	writeField(s.Title)
+	writeField(s.Preview)
+	writeField(s.CWD)
+	writeField(s.Model)
+	writeField(strconv.Itoa(s.Responses))
+	writeField(strconv.FormatInt(s.TotalTokens, 10))
+	writeField(strconv.FormatInt(s.LastTS, 10))
+	writeField(s.SourcePath)
+	return strconv.FormatUint(h.Sum64(), 16)
 }
 
 func sessionBodyStamp(s SessionInfo) string {
 	switch s.Source {
 	case SourceOMP, SourcePi, SourceClaude, SourceCodex:
+		if s.SourceMtimeNano != 0 || s.SourceSize != 0 {
+			return strconv.FormatInt(s.SourceMtimeNano, 10) + ":" + strconv.FormatInt(s.SourceSize, 10)
+		}
 		if s.SourcePath != "" {
 			if st, err := os.Stat(s.SourcePath); err == nil {
-				return fmt.Sprintf("%d:%d", st.ModTime().UnixNano(), st.Size())
+				return strconv.FormatInt(st.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(st.Size(), 10)
 			}
 		}
 	}
@@ -1767,7 +2035,8 @@ func extractPiBodies(path string) (string, string) {
 	}
 	defer f.Close()
 
-	br := bufio.NewReaderSize(f, 128*1024)
+	br := getBufioReader128(f)
+	defer putBufioReader128(br)
 	var userB, agentB strings.Builder
 	msgTag := []byte(`"message"`)
 
@@ -1807,7 +2076,8 @@ func extractClaudeBodies(path string) (string, string) {
 	}
 	defer f.Close()
 
-	br := bufio.NewReaderSize(f, 128*1024)
+	br := getBufioReader128(f)
+	defer putBufioReader128(br)
 	var userB, agentB strings.Builder
 	for {
 		line, err := br.ReadBytes('\n')
@@ -1848,15 +2118,16 @@ func extractCodexBodies(path string) (string, string) {
 
 	var reader io.Reader = f
 	if strings.HasSuffix(path, ".zst") {
-		dec, err := zstd.NewReader(f)
+		dec, err := getZstdDecoder(f)
 		if err != nil {
 			return "", ""
 		}
-		defer dec.Close()
+		defer putZstdDecoder(dec)
 		reader = dec
 	}
 
-	br := bufio.NewReaderSize(reader, 128*1024)
+	br := getBufioReader128(reader)
+	defer putBufioReader128(br)
 	var userB, agentB strings.Builder
 	for {
 		line, err := br.ReadBytes('\n')

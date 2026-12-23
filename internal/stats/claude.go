@@ -1,7 +1,6 @@
 package stats
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -27,53 +26,45 @@ func DefaultClaudeDirs() []string {
 	return nil
 }
 
-type claudeScanResult struct {
-	Events       []CachedEvent
-	Meta         []SessionMeta
-	DecodeErrors int
-	FileCount    int
-}
-
-func scanClaude(dirs []string, cached map[string]cachedDBEntry) (claudeScanResult, bool, map[string]cachedDBEntry) {
-	var res claudeScanResult
+func scanClaude(dirs []string, cached map[string]*fileSummary) sourceScanOutput {
+	var out sourceScanOutput
 	files := discoverPiSessions(dirs) // walks *.jsonl recursively
-	res.FileCount = len(files)
 	if len(files) == 0 {
-		return res, len(cached) > 0, map[string]cachedDBEntry{}
+		out.Deletes = collectDeletedPaths(SourceClaude, cached, nil)
+		out.Dirty = len(out.Deletes) > 0
+		return out
 	}
 
-	newCache := make(map[string]cachedDBEntry, len(files))
+	out.Summaries = make([]*fileSummary, 0, len(files))
+	seen := make(map[string]struct{}, len(files))
 	var jobs []piSessionFile
 	for _, sf := range files {
+		seen[sf.Path] = struct{}{}
 		if entry, ok := cached[sf.Path]; ok && entry.Stamp == sf.Stamp {
-			newCache[sf.Path] = entry
-			res.DecodeErrors += entry.DecodeErrors
-			res.Events = append(res.Events, entry.Events...)
-			res.Meta = append(res.Meta, entry.Meta...)
+			out.Summaries = append(out.Summaries, entry)
 			continue
 		}
 		jobs = append(jobs, sf)
 	}
 
-	dirty := len(jobs) > 0 || len(newCache) != len(cached)
+	out.Deletes = collectDeletedPaths(SourceClaude, cached, seen)
+	out.Dirty = len(jobs) > 0 || len(out.Deletes) > 0
 	if len(jobs) > 0 {
-		type cRes struct {
-			sf    piSessionFile
-			entry cachedDBEntry
-		}
-		workers := min(runtime.NumCPU(), 8)
+		workers := min(runtime.NumCPU(), 8, len(jobs))
 		if workers < 1 {
 			workers = 1
 		}
 		jobCh := make(chan piSessionFile, len(jobs))
-		resCh := make(chan cRes, len(jobs))
+		resCh := make(chan cacheUpsert, len(jobs))
 		var wg sync.WaitGroup
 		for range workers {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				for sf := range jobCh {
+					acquireParseSlot()
 					evts, meta, err := parseClaudeSession(sf.Path)
+					releaseParseSlot()
 					errs := 0
 					if err != nil {
 						errs = 1
@@ -82,14 +73,17 @@ func scanClaude(dirs []string, cached map[string]cachedDBEntry) (claudeScanResul
 					if meta.ConvKey != "" {
 						metas = []SessionMeta{meta}
 					}
-					resCh <- cRes{
-						sf: sf,
-						entry: cachedDBEntry{
-							Stamp:        sf.Stamp,
-							DecodeErrors: errs,
-							Events:       evts,
-							Meta:         metas,
-						},
+					fs, reqHashes := buildFileSummary(SourceClaude, sf.Path, sf.Stamp, errs, evts, metas)
+					var rawEvs []CachedEvent
+					if len(reqHashes) > 0 {
+						rawEvs = evts
+					}
+					resCh <- cacheUpsert{
+						Source:    SourceClaude,
+						Path:      sf.Path,
+						Summary:   fs,
+						ReqHashes: reqHashes,
+						RawEvents: rawEvs,
 					}
 				}
 			}()
@@ -101,15 +95,14 @@ func scanClaude(dirs []string, cached map[string]cachedDBEntry) (claudeScanResul
 		wg.Wait()
 		close(resCh)
 
-		for cr := range resCh {
-			newCache[cr.sf.Path] = cr.entry
-			res.DecodeErrors += cr.entry.DecodeErrors
-			res.Events = append(res.Events, cr.entry.Events...)
-			res.Meta = append(res.Meta, cr.entry.Meta...)
+		out.Upserts = make([]cacheUpsert, 0, len(jobs))
+		for u := range resCh {
+			out.Summaries = append(out.Summaries, u.Summary)
+			out.Upserts = append(out.Upserts, u)
 		}
 	}
 
-	return res, dirty, newCache
+	return out
 }
 
 type claudeUsageJSON struct {
@@ -149,7 +142,8 @@ func parseClaudeSession(path string) ([]CachedEvent, SessionMeta, error) {
 		fallbackTS = info.ModTime().Unix()
 	}
 
-	br := bufio.NewReaderSize(f, 256*1024)
+	br := getBufioReader256(f)
+	defer putBufioReader256(br)
 	assistantTag := []byte(`"assistant"`)
 	userTag := []byte(`"user"`)
 	usageTag := []byte(`"usage"`)

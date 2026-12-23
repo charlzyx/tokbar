@@ -9,10 +9,7 @@ import (
 )
 
 func TestPiSessionAndForkBoundary(t *testing.T) {
-	memCacheMu.Lock()
-	memCache = emptyDiskCache()
-	memLoaded = false
-	memCacheMu.Unlock()
+	resetScanCache()
 
 	piRoot := t.TempDir()
 	projDir := filepath.Join(piRoot, "--Users-dev-demo--")

@@ -2,14 +2,13 @@ package stats
 
 import (
 	"database/sql"
-	"encoding/gob"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -187,6 +186,7 @@ type Snapshot struct {
 	Ranges          map[RangeKey]RangeSummary
 	BySource        map[SourceKey]SourceSnapshot
 	Sessions        []SessionInfo
+	dataVersion     uint64
 }
 
 // CachedEvent is a single parsed generation/turn row cached per DB or rollout.
@@ -218,45 +218,11 @@ type dbStamp struct {
 	WALSize      int64
 }
 
-type cachedDBEntry struct {
-	Stamp        dbStamp
-	DecodeErrors int
-	Events       []CachedEvent
-	Meta         []SessionMeta
-}
-
-type diskCache struct {
-	Version         int
-	AgyEntries      map[string]cachedDBEntry
-	CodexEntries    map[string]cachedDBEntry
-	OMPEntries      map[string]cachedDBEntry
-	PiEntries       map[string]cachedDBEntry
-	ClaudeEntries   map[string]cachedDBEntry
-	OpenCodeEntries map[string]cachedDBEntry
-	CursorEntries   map[string]cachedDBEntry
-	CopilotEntries  map[string]cachedDBEntry
-	ZedEntries      map[string]cachedDBEntry
-	GeminiEntries   map[string]cachedDBEntry
-	ClineEntries    map[string]cachedDBEntry
-	RooEntries      map[string]cachedDBEntry
-	QwenEntries     map[string]cachedDBEntry
-	DroidEntries    map[string]cachedDBEntry
-	AmpEntries      map[string]cachedDBEntry
-}
-
-const cacheVersion = 7
-
 var (
-	memCacheMu       sync.Mutex
-	memCache         = emptyDiskCache()
-	memCachePath     string
-	memLoaded        bool
-	cacheWriteMu     sync.Mutex
-	cacheWriteInProg bool
-	cacheWriteHasNew bool
-	cacheWritePath   string
-	cacheWriteData   diskCache
-	cacheWriteDoneCh chan struct{}
+	lastSnapMu     sync.Mutex
+	lastSnapKey    string
+	lastSnapCached *Snapshot
+	snapVersionSeq atomic.Uint64
 )
 
 // DefaultSources returns the standard Antigravity conversation DB directories.
@@ -269,14 +235,6 @@ func DefaultSources() []string {
 		filepath.Join(home, ".gemini", "antigravity-cli", "conversations"),
 		filepath.Join(home, ".gemini", "antigravity", "conversations"),
 	}
-}
-
-func defaultCacheFilePath() string {
-	dir, err := os.UserCacheDir()
-	if err != nil || dir == "" {
-		dir = os.TempDir()
-	}
-	return filepath.Join(dir, "agycount", "db_cache_v7.gob")
 }
 
 // ScanOptions configures which local agent data sources are scanned.
@@ -360,97 +318,38 @@ func ScanWithOptions(opts ScanOptions) (*Snapshot, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	localNow := now.In(time.Local)
+	todayStr := localNow.Format("2006-01-02")
 
-	var cache diskCache
-	if opts.CachePath == "" {
-		cache = emptyDiskCache()
-	} else {
-		cache = loadCacheReadOnly(opts.CachePath)
-	}
+	cachedBySource, cacheGen := loadScanCacheSnapshot(opts.CachePath)
 
 	var (
-		dbPaths    []string
-		agyResults []cachedDBEntry
-		agyDirty   bool
-		newAgyMap  = cache.AgyEntries
+		agyDBCount int
+		agyOut     sourceScanOutput
 
-		codexRes    codexScanResult
-		codexDirty  bool
-		newCodexMap = cache.CodexEntries
+		codexRes codexScanResult
+		codexOut sourceScanOutput
 
-		ompRes    piScanResult
-		ompDirty  bool
-		newOMPMap = cache.OMPEntries
+		ompFiles int
+		ompOut   sourceScanOutput
 
-		piRes    piScanResult
-		piDirty  bool
-		newPiMap = cache.PiEntries
+		piFiles int
+		piOut   sourceScanOutput
 
-		claudeRes    claudeScanResult
-		claudeDirty  bool
-		newClaudeMap = cache.ClaudeEntries
+		claudeOut  sourceScanOutput
+		ocOut      sourceScanOutput
+		cursorOut  sourceScanOutput
+		copilotOut sourceScanOutput
+		zedOut     sourceScanOutput
+		geminiOut  sourceScanOutput
+		clineOut   sourceScanOutput
+		rooOut     sourceScanOutput
+		qwenOut    sourceScanOutput
+		droidOut   sourceScanOutput
+		ampOut     sourceScanOutput
 
-		ocEvents []CachedEvent
-		ocMeta   []SessionMeta
-		ocErrs   int
-		ocDirty  bool
-		newOCMap = cache.OpenCodeEntries
-
-		cursorEvents []CachedEvent
-		cursorMeta   []SessionMeta
-		cursorErrs   int
-		cursorDirty  bool
-		newCursorMap = cache.CursorEntries
-
-		copilotEvents []CachedEvent
-		copilotMeta   []SessionMeta
-		copilotErrs   int
-		copilotDirty  bool
-		newCopilotMap = cache.CopilotEntries
-
-		zedEvents []CachedEvent
-		zedMeta   []SessionMeta
-		zedErrs   int
-		zedDirty  bool
-		newZedMap = cache.ZedEntries
-
-		geminiEvents []CachedEvent
-		geminiMeta   []SessionMeta
-		geminiErrs   int
-		geminiDirty  bool
-		newGeminiMap = cache.GeminiEntries
-
-		clineEvents []CachedEvent
-		clineMeta   []SessionMeta
-		clineErrs   int
-		clineDirty  bool
-		newClineMap = cache.ClineEntries
-
-		rooEvents []CachedEvent
-		rooMeta   []SessionMeta
-		rooErrs   int
-		rooDirty  bool
-		newRooMap = cache.RooEntries
-
-		qwenEvents []CachedEvent
-		qwenMeta   []SessionMeta
-		qwenErrs   int
-		qwenDirty  bool
-		newQwenMap = cache.QwenEntries
-
-		droidEvents []CachedEvent
-		droidMeta   []SessionMeta
-		droidErrs   int
-		droidDirty  bool
-		newDroidMap = cache.DroidEntries
-
-		ampEvents []CachedEvent
-		ampMeta   []SessionMeta
-		ampErrs   int
-		ampDirty  bool
-		newAmpMap = cache.AmpEntries
-
-		metaMap map[string]SessionMeta
+		metaMap     map[string]SessionMeta
+		agySumStamp string
 	)
 
 	var wg sync.WaitGroup
@@ -463,51 +362,58 @@ func ScanWithOptions(opts ScanOptions) (*Snapshot, error) {
 	}
 
 	run(func() {
-		dbPaths = collectDBPaths(opts.AgyDirs)
+		dbPaths := collectDBPaths(opts.AgyDirs)
+		agyDBCount = len(dbPaths)
+		cached := cachedBySource[SourceAgy]
+		agyOut.Summaries = make([]*fileSummary, 0, len(dbPaths))
+		seen := make(map[string]struct{}, len(dbPaths))
+
 		type scanJob struct {
-			idx   int
 			path  string
 			stamp dbStamp
 		}
-		type scanResult struct {
-			idx   int
-			entry cachedDBEntry
-		}
-		agyResults = make([]cachedDBEntry, len(dbPaths))
 		var jobs []scanJob
-		for i, p := range dbPaths {
+		for _, p := range dbPaths {
 			st, ok := statDB(p)
 			if !ok {
 				continue
 			}
-			if cached, found := cache.AgyEntries[p]; found && cached.Stamp == st {
-				agyResults[i] = cached
+			seen[p] = struct{}{}
+			if entry, found := cached[p]; found && entry.Stamp == st {
+				agyOut.Summaries = append(agyOut.Summaries, entry)
 				continue
 			}
-			jobs = append(jobs, scanJob{idx: i, path: p, stamp: st})
+			jobs = append(jobs, scanJob{path: p, stamp: st})
 		}
-		agyDirty = len(jobs) > 0 || len(cache.AgyEntries) != len(dbPaths)
+		agyOut.Deletes = collectDeletedPaths(SourceAgy, cached, seen)
+		agyOut.Dirty = len(jobs) > 0 || len(agyOut.Deletes) > 0
 		if len(jobs) > 0 {
-			workers := min(runtime.NumCPU(), 8)
+			workers := min(runtime.NumCPU(), 8, len(jobs))
 			if workers < 1 {
 				workers = 1
 			}
 			jobCh := make(chan scanJob, len(jobs))
-			resCh := make(chan scanResult, len(jobs))
+			resCh := make(chan cacheUpsert, len(jobs))
 			var agyWG sync.WaitGroup
 			for range workers {
 				agyWG.Add(1)
 				go func() {
 					defer agyWG.Done()
 					for j := range jobCh {
+						acquireParseSlot()
 						evts, errs := parseSQLiteDB(j.path)
-						resCh <- scanResult{
-							idx: j.idx,
-							entry: cachedDBEntry{
-								Stamp:        j.stamp,
-								DecodeErrors: errs,
-								Events:       evts,
-							},
+						releaseParseSlot()
+						fs, reqHashes := buildFileSummary(SourceAgy, j.path, j.stamp, errs, evts, nil)
+						var rawEvs []CachedEvent
+						if len(reqHashes) > 0 {
+							rawEvs = evts
+						}
+						resCh <- cacheUpsert{
+							Source:    SourceAgy,
+							Path:      j.path,
+							Summary:   fs,
+							ReqHashes: reqHashes,
+							RawEvents: rawEvs,
 						}
 					}
 				}()
@@ -518,142 +424,141 @@ func ScanWithOptions(opts ScanOptions) (*Snapshot, error) {
 			close(jobCh)
 			agyWG.Wait()
 			close(resCh)
-			for r := range resCh {
-				agyResults[r.idx] = r.entry
-			}
-		}
-		if agyDirty {
-			newAgyMap = make(map[string]cachedDBEntry, len(dbPaths))
-			for i, p := range dbPaths {
-				if agyResults[i].Stamp.DBSize > 0 || len(agyResults[i].Events) > 0 {
-					newAgyMap[p] = agyResults[i]
-				}
+
+			agyOut.Upserts = make([]cacheUpsert, 0, len(jobs))
+			for u := range resCh {
+				agyOut.Summaries = append(agyOut.Summaries, u.Summary)
+				agyOut.Upserts = append(agyOut.Upserts, u)
 			}
 		}
 	})
 
-	run(func() { metaMap = readAgySummaries(opts.AgyDirs) })
+	run(func() { metaMap, agySumStamp = readAgySummaries(opts.AgyDirs) })
 
 	if opts.CodexDir != "" {
-		run(func() { codexRes, codexDirty, newCodexMap = scanCodex(opts.CodexDir, cache.CodexEntries) })
+		run(func() { codexRes, codexOut = scanCodex(opts.CodexDir, cachedBySource[SourceCodex]) })
 	}
 	if len(opts.OMPDirs) > 0 {
-		run(func() { ompRes, ompDirty, newOMPMap = scanPiFamily(opts.OMPDirs, SourceOMP, cache.OMPEntries) })
+		run(func() { ompFiles, ompOut = scanPiFamily(opts.OMPDirs, SourceOMP, cachedBySource[SourceOMP]) })
 	}
 	if len(opts.PiDirs) > 0 {
-		run(func() { piRes, piDirty, newPiMap = scanPiFamily(opts.PiDirs, SourcePi, cache.PiEntries) })
+		run(func() { piFiles, piOut = scanPiFamily(opts.PiDirs, SourcePi, cachedBySource[SourcePi]) })
 	}
 	if len(opts.ClaudeDirs) > 0 {
-		run(func() { claudeRes, claudeDirty, newClaudeMap = scanClaude(opts.ClaudeDirs, cache.ClaudeEntries) })
+		run(func() { claudeOut = scanClaude(opts.ClaudeDirs, cachedBySource[SourceClaude]) })
 	}
 	if opts.OpenCodeDB != "" {
-		run(func() { ocEvents, ocMeta, ocErrs, ocDirty, newOCMap = scanOpenCode(opts.OpenCodeDB, cache.OpenCodeEntries) })
+		run(func() { ocOut = scanOpenCode(opts.OpenCodeDB, cachedBySource[SourceOpenCode]) })
 	}
 	if opts.CursorStateDB != "" || len(opts.CursorChatDirs) > 0 {
-		run(func() {
-			cursorEvents, cursorMeta, cursorErrs, cursorDirty, newCursorMap = scanCursor(opts.CursorStateDB, opts.CursorChatDirs, cache.CursorEntries)
-		})
+		run(func() { cursorOut = scanCursor(opts.CursorStateDB, opts.CursorChatDirs, cachedBySource[SourceCursor]) })
 	}
 	if len(opts.CopilotDirs) > 0 {
-		run(func() { copilotEvents, copilotMeta, copilotErrs, copilotDirty, newCopilotMap = scanCopilot(opts.CopilotDirs, cache.CopilotEntries) })
+		run(func() { copilotOut = scanCopilot(opts.CopilotDirs, cachedBySource[SourceCopilot]) })
 	}
 	if opts.ZedDB != "" {
-		run(func() { zedEvents, zedMeta, zedErrs, zedDirty, newZedMap = scanZed(opts.ZedDB, cache.ZedEntries) })
+		run(func() { zedOut = scanZed(opts.ZedDB, cachedBySource[SourceZed]) })
 	}
 	if len(opts.GeminiDirs) > 0 {
-		run(func() { geminiEvents, geminiMeta, geminiErrs, geminiDirty, newGeminiMap = scanGemini(opts.GeminiDirs, cache.GeminiEntries) })
+		run(func() { geminiOut = scanGemini(opts.GeminiDirs, cachedBySource[SourceGemini]) })
 	}
 	if len(opts.ClineDirs) > 0 {
-		run(func() { clineEvents, clineMeta, clineErrs, clineDirty, newClineMap = scanClineFamily(SourceCline, opts.ClineDirs, cache.ClineEntries) })
+		run(func() { clineOut = scanClineFamily(SourceCline, opts.ClineDirs, cachedBySource[SourceCline]) })
 	}
 	if len(opts.RooDirs) > 0 {
-		run(func() { rooEvents, rooMeta, rooErrs, rooDirty, newRooMap = scanClineFamily(SourceRoo, opts.RooDirs, cache.RooEntries) })
+		run(func() { rooOut = scanClineFamily(SourceRoo, opts.RooDirs, cachedBySource[SourceRoo]) })
 	}
 	if len(opts.QwenDirs) > 0 {
-		run(func() { qwenEvents, qwenMeta, qwenErrs, qwenDirty, newQwenMap = scanQwen(opts.QwenDirs, cache.QwenEntries) })
+		run(func() { qwenOut = scanQwen(opts.QwenDirs, cachedBySource[SourceQwen]) })
 	}
 	if len(opts.DroidDirs) > 0 {
-		run(func() { droidEvents, droidMeta, droidErrs, droidDirty, newDroidMap = scanDroid(opts.DroidDirs, cache.DroidEntries) })
+		run(func() { droidOut = scanDroid(opts.DroidDirs, cachedBySource[SourceDroid]) })
 	}
 	if len(opts.AmpDirs) > 0 {
-		run(func() { ampEvents, ampMeta, ampErrs, ampDirty, newAmpMap = scanAmp(opts.AmpDirs, cache.AmpEntries) })
+		run(func() { ampOut = scanAmp(opts.AmpDirs, cachedBySource[SourceAmp]) })
 	}
 
 	wg.Wait()
 
-	anyDirty := agyDirty || codexDirty || ompDirty || piDirty || claudeDirty || ocDirty ||
-		cursorDirty || copilotDirty || zedDirty || geminiDirty || clineDirty || rooDirty || qwenDirty || droidDirty || ampDirty
-	if opts.CachePath != "" && anyDirty {
-		updated := diskCache{
-			Version:         cacheVersion,
-			AgyEntries:      newAgyMap,
-			CodexEntries:    newCodexMap,
-			OMPEntries:      newOMPMap,
-			PiEntries:       newPiMap,
-			ClaudeEntries:   newClaudeMap,
-			OpenCodeEntries: newOCMap,
-			CursorEntries:   newCursorMap,
-			CopilotEntries:  newCopilotMap,
-			ZedEntries:      newZedMap,
-			GeminiEntries:   newGeminiMap,
-			ClineEntries:    newClineMap,
-			RooEntries:      newRooMap,
-			QwenEntries:     newQwenMap,
-			DroidEntries:    newDroidMap,
-			AmpEntries:      newAmpMap,
+	allOuts := []*sourceScanOutput{
+		&agyOut, &codexOut, &ompOut, &piOut, &claudeOut, &ocOut, &cursorOut,
+		&copilotOut, &zedOut, &geminiOut, &clineOut, &rooOut, &qwenOut, &droidOut, &ampOut,
+	}
+
+	anyDirty := false
+	totalUpserts := 0
+	totalDeletes := 0
+	for _, o := range allOuts {
+		if o.Dirty {
+			anyDirty = true
 		}
-		if opts.AsyncCacheSave {
-			saveCacheAsync(opts.CachePath, updated)
+		totalUpserts += len(o.Upserts)
+		totalDeletes += len(o.Deletes)
+	}
+
+	// Fast short-circuit when ZERO files, summary DBs, day cutoffs, or cache gen changed.
+	if !anyDirty && opts.CachePath != "" {
+		key := computeOptionsKey(opts, todayStr, agySumStamp, codexRes.StateStamp, cacheGen)
+		lastSnapMu.Lock()
+		if lastSnapCached != nil && lastSnapKey == key {
+			cp := *lastSnapCached
+			cp.GeneratedAt = localNow
+			cp.ScanDuration = time.Since(start)
+			lastSnapMu.Unlock()
+			return &cp, nil
+		}
+		lastSnapMu.Unlock()
+	}
+
+	// Apply delta to in-memory rollup cache & persist only changed/deleted rows to SQLite.
+	if totalUpserts > 0 || totalDeletes > 0 {
+		delta := &cacheDelta{
+			Upserts: make([]cacheUpsert, 0, totalUpserts),
+			Deletes: make([]cacheDelete, 0, totalDeletes),
+		}
+		for _, o := range allOuts {
+			delta.Upserts = append(delta.Upserts, o.Upserts...)
+			delta.Deletes = append(delta.Deletes, o.Deletes...)
+		}
+		if opts.CachePath != "" {
+			cacheGen = applyAndPersistCacheDelta(opts.CachePath, delta, opts.AsyncCacheSave)
+			// If sync write promoted any previously-cached colliding files, refresh pointers.
+			if !opts.AsyncCacheSave {
+				freshMap, freshGen := loadScanCacheSnapshot(opts.CachePath)
+				cacheGen = freshGen
+				for _, o := range allOuts {
+					for i, fs := range o.Summaries {
+						if updated, ok := freshMap[fs.Source][fs.Path]; ok {
+							o.Summaries[i] = updated
+						}
+					}
+				}
+			}
 		} else {
-			saveCache(opts.CachePath, updated)
+			// CachePath == "" (memory-only scan): detect cross-file ReqID collisions within this scan.
+			detectBatchCrossCollisions(delta.Upserts)
 		}
 	}
-
-	agyEventCount := 0
-	decodeErrors := codexRes.DecodeErrors + ompRes.DecodeErrors + piRes.DecodeErrors + claudeRes.DecodeErrors +
-		ocErrs + cursorErrs + copilotErrs + zedErrs + geminiErrs + clineErrs + rooErrs + qwenErrs + droidErrs + ampErrs
-	for _, r := range agyResults {
-		decodeErrors += r.DecodeErrors
-		agyEventCount += len(r.Events)
-	}
-
-	totalEventCount := agyEventCount + len(codexRes.Events) + len(ompRes.Events) + len(piRes.Events) +
-		len(claudeRes.Events) + len(ocEvents) + len(cursorEvents) + len(copilotEvents) + len(zedEvents) +
-		len(geminiEvents) + len(clineEvents) + len(rooEvents) + len(qwenEvents) + len(droidEvents) + len(ampEvents)
-	allEvents := make([]CachedEvent, 0, totalEventCount)
-	for _, r := range agyResults {
-		allEvents = append(allEvents, r.Events...)
-	}
-	allEvents = append(allEvents, codexRes.Events...)
-	allEvents = append(allEvents, ompRes.Events...)
-	allEvents = append(allEvents, piRes.Events...)
-	allEvents = append(allEvents, claudeRes.Events...)
-	allEvents = append(allEvents, ocEvents...)
-	allEvents = append(allEvents, cursorEvents...)
-	allEvents = append(allEvents, copilotEvents...)
-	allEvents = append(allEvents, zedEvents...)
-	allEvents = append(allEvents, geminiEvents...)
-	allEvents = append(allEvents, clineEvents...)
-	allEvents = append(allEvents, rooEvents...)
-	allEvents = append(allEvents, qwenEvents...)
-	allEvents = append(allEvents, droidEvents...)
-	allEvents = append(allEvents, ampEvents...)
 
 	if metaMap == nil {
 		metaMap = make(map[string]SessionMeta)
 	}
-	for _, list := range [][]SessionMeta{
-		codexRes.Meta, ompRes.Meta, piRes.Meta, claudeRes.Meta, ocMeta,
-		cursorMeta, copilotMeta, zedMeta, geminiMeta, clineMeta, rooMeta, qwenMeta, droidMeta, ampMeta,
-	} {
-		for _, m := range list {
+	for _, o := range allOuts {
+		for _, m := range o.ExtraMeta {
 			if m.ConvKey != "" {
 				metaMap[m.ConvKey] = m
 			}
 		}
+		for _, fs := range o.Summaries {
+			for _, m := range fs.Meta {
+				if m.ConvKey != "" {
+					metaMap[m.ConvKey] = m
+				}
+			}
+		}
 	}
 
-	snap := BuildSnapshotFromEventsWithMeta(allEvents, len(dbPaths), decodeErrors, now, time.Since(start), metaMap)
+	snap := buildSnapshotFromSummaries(allOuts, agyDBCount, now, time.Since(start), metaMap)
 	for i := range snap.Sessions {
 		if snap.Sessions[i].SourcePath == "" {
 			switch snap.Sessions[i].Source {
@@ -666,14 +571,24 @@ func ScanWithOptions(opts ScanOptions) (*Snapshot, error) {
 			}
 		}
 	}
-	snap.AgyDBCount = len(dbPaths)
+	snap.AgyDBCount = agyDBCount
 	snap.AgyActiveCount = snap.BySource[SourceAgy].ActiveSessions
 	snap.CodexThreads = codexRes.ThreadCount
 	snap.CodexCachedZst = codexRes.CachedZst
 	snap.CodexTotalZst = codexRes.TotalZst
 	snap.PendingZst = codexRes.PendingZst
-	snap.PiFileCount = ompRes.FileCount + piRes.FileCount
+	snap.PiFileCount = ompFiles + piFiles
 	snap.PiActiveCount = snap.BySource[SourcePi].ActiveSessions
+	snap.dataVersion = snapVersionSeq.Add(1)
+
+	if opts.CachePath != "" {
+		key := computeOptionsKey(opts, todayStr, agySumStamp, codexRes.StateStamp, cacheGen)
+		lastSnapMu.Lock()
+		lastSnapKey = key
+		lastSnapCached = snap
+		lastSnapMu.Unlock()
+	}
+
 	return snap, nil
 }
 
@@ -1007,6 +922,63 @@ func (sa *sourceAgg) addEvent(ev *CachedEvent, dayCache *localDayCache, lastDay 
 	da.hourCells[hour].Responses++
 }
 
+func (sa *sourceAgg) addBucket(b *rollupBucket, src SourceKey, dayCache *localDayCache, lastDay *string, lastConv *string, lastDA **dayAgg) {
+	dayStr, wday, hour := dayCache.resolve(b.BucketTS)
+	var da *dayAgg
+	if *lastDA != nil && dayStr == *lastDay {
+		da = *lastDA
+	} else {
+		da = sa.days[dayStr]
+		if da == nil {
+			da = &dayAgg{
+				stats: DayStats{
+					Day:    dayStr,
+					Models: make(map[string]ModelUsage, 4),
+				},
+				wday:     wday,
+				sessions: make(map[string]struct{}, 8),
+			}
+			sa.days[dayStr] = da
+		}
+		*lastDay = dayStr
+		*lastConv = ""
+		*lastDA = da
+	}
+	if b.ConvKey != *lastConv {
+		da.sessions[b.ConvKey] = struct{}{}
+		*lastConv = b.ConvKey
+	}
+
+	ds := &da.stats
+	ds.Responses += int(b.Responses)
+	ds.Input += b.Input
+	ds.Output += b.Output
+	ds.Thinking += b.Thinking
+	ds.CacheRead += b.CacheRead
+	ds.CacheWrite += b.CacheWrite
+	ds.TotalOnly += b.TotalOnly
+	if b.LongestMs > ds.LongestMs {
+		ds.LongestMs = b.LongestMs
+	}
+
+	mu := ds.Models[b.Model]
+	mu.Model = b.Model
+	if mu.Source == "" {
+		mu.Source = src
+	}
+	mu.Responses += int(b.Responses)
+	mu.Input += b.Input
+	mu.Output += b.Output
+	mu.Thinking += b.Thinking
+	mu.CacheRead += b.CacheRead
+	mu.CacheWrite += b.CacheWrite
+	mu.TotalOnly += b.TotalOnly
+	ds.Models[b.Model] = mu
+
+	da.hourCells[hour].Tokens += b.Total()
+	da.hourCells[hour].Responses += int(b.Responses)
+}
+
 func mergeSourceAggs(parts []*sourceAgg) *sourceAgg {
 	all := &sourceAgg{
 		days: make(map[string]*dayAgg, 256),
@@ -1212,8 +1184,7 @@ func finalizeSourceAgg(sa *sourceAgg, todayStr string, cutoffs [5]string) Source
 	}
 }
 
-// BuildSnapshotFromEventsWithMeta aggregates cached events and attaches session search metadata.
-func BuildSnapshotFromEventsWithMeta(events []CachedEvent, dbCount, decodeErrors int, now time.Time, dur time.Duration, metaMap map[string]SessionMeta) *Snapshot {
+func buildSnapshotFromSummaries(outs []*sourceScanOutput, dbCount int, now time.Time, dur time.Duration, metaMap map[string]SessionMeta) *Snapshot {
 	localNow := now.In(time.Local)
 	todayStr := localNow.Format("2006-01-02")
 	cutoffs := [5]string{
@@ -1224,56 +1195,110 @@ func BuildSnapshotFromEventsWithMeta(events []CachedEvent, dbCount, decodeErrors
 		"0000-00-00",
 	}
 
-	seenReq := make(map[string]struct{}, min(len(events), 65536))
-	dedupedCount := 0
-	unreportedCount := 0
-
-	validEvents := make([]CachedEvent, 0, len(events))
 	sourceAggs := make(map[SourceKey]*sourceAgg, len(AllSourceKeys))
 	dayCache := newLocalDayCache()
+	sessAgg := newSessionAggregator(256)
 
 	var (
-		lastSrc  SourceKey
-		lastSA   *sourceAgg
-		lastDay  string
-		lastConv string
-		lastDA   *dayAgg
+		decodeErrors    int
+		dedupedCount    int
+		unreportedCount int
+		seenReq         map[string]struct{}
 	)
 
-	for i := range events {
-		ev := events[i]
-		if ev.Source == "" {
-			ev.Source = SourceAgy
+	getSA := func(sk SourceKey) *sourceAgg {
+		sa := sourceAggs[sk]
+		if sa == nil {
+			sa = newSourceAgg()
+			sourceAggs[sk] = sa
 		}
-		if ev.ReqID != "" {
-			if _, dup := seenReq[ev.ReqID]; dup {
-				dedupedCount++
+		return sa
+	}
+
+	for _, o := range outs {
+		if len(o.Summaries) > 1 {
+			sort.Slice(o.Summaries, func(i, j int) bool {
+				return o.Summaries[i].Path < o.Summaries[j].Path
+			})
+		}
+		var (
+			lastSrc  SourceKey
+			lastSA   *sourceAgg
+			lastDay  string
+			lastConv string
+			lastDA   *dayAgg
+		)
+		for _, fs := range o.Summaries {
+			decodeErrors += fs.DecodeErrors
+			src := fs.Source
+			if src == "" {
+				src = SourceAgy
+			}
+			if src != lastSrc || lastSA == nil {
+				lastSrc = src
+				lastSA = getSA(src)
+				lastDay = ""
+				lastConv = ""
+				lastDA = nil
+			}
+
+			if !fs.HasCrossDup {
+				dedupedCount += fs.InternalDedup
+				unreportedCount += fs.Unreported
+				for i := range fs.Buckets {
+					lastSA.addBucket(&fs.Buckets[i], src, dayCache, &lastDay, &lastConv, &lastDA)
+				}
+				for i := range fs.Sessions {
+					sessAgg.addRollupSession(src, &fs.Sessions[i], fs.Path, fs.Stamp)
+				}
 				continue
 			}
-			seenReq[ev.ReqID] = struct{}{}
-		}
-		if ev.Unreported || ev.Total() == 0 {
-			unreportedCount++
-			continue
-		}
-		validEvents = append(validEvents, ev)
 
-		var sa *sourceAgg
-		if ev.Source == lastSrc && lastSA != nil {
-			sa = lastSA
-		} else {
-			sa = sourceAggs[ev.Source]
-			if sa == nil {
-				sa = newSourceAgg()
-				sourceAggs[ev.Source] = sa
+			// Cross-file colliding file (~0.5% of files): exact ReqID dedup over its RawEvents.
+			if seenReq == nil {
+				seenReq = make(map[string]struct{}, 256)
 			}
-			lastSrc = ev.Source
-			lastSA = sa
-			lastDay = ""
-			lastConv = ""
-			lastDA = nil
+			for i := range fs.RawEvents {
+				ev := fs.RawEvents[i]
+				if ev.Source == "" {
+					ev.Source = src
+				}
+				if ev.ReqID != "" {
+					if _, dup := seenReq[ev.ReqID]; dup {
+						dedupedCount++
+						continue
+					}
+					seenReq[ev.ReqID] = struct{}{}
+				}
+				if ev.Unreported || ev.Total() == 0 {
+					unreportedCount++
+					continue
+				}
+				lastSA.addEvent(&ev, dayCache, &lastDay, &lastConv, &lastDA)
+				sessAgg.addEventWithStamp(&ev, fs.Path, fs.Stamp)
+			}
 		}
-		sa.addEvent(&ev, dayCache, &lastDay, &lastConv, &lastDA)
+
+		// Fallback events (e.g., Codex state_5.sqlite uncached .zst threads)
+		for i := range o.Fallback {
+			ev := o.Fallback[i]
+			if ev.Source == "" {
+				ev.Source = SourceCodex
+			}
+			if ev.Unreported || ev.Total() == 0 {
+				unreportedCount++
+				continue
+			}
+			if ev.Source != lastSrc || lastSA == nil {
+				lastSrc = ev.Source
+				lastSA = getSA(ev.Source)
+				lastDay = ""
+				lastConv = ""
+				lastDA = nil
+			}
+			lastSA.addEvent(&ev, dayCache, &lastDay, &lastConv, &lastDA)
+			sessAgg.addEvent(&ev)
+		}
 	}
 
 	bySource := make(map[SourceKey]SourceSnapshot, len(AllSourceKeys))
@@ -1307,7 +1332,106 @@ func BuildSnapshotFromEventsWithMeta(events []CachedEvent, dbCount, decodeErrors
 		AllDays:            allSnap.AllDays,
 		Ranges:             allSnap.Ranges,
 		BySource:           bySource,
-		Sessions:           buildSessionsFromEvents(validEvents, metaMap),
+		Sessions:           sessAgg.finish(metaMap),
+	}
+}
+
+// BuildSnapshotFromEventsWithMeta aggregates cached events and attaches session search metadata.
+func BuildSnapshotFromEventsWithMeta(events []CachedEvent, dbCount, decodeErrors int, now time.Time, dur time.Duration, metaMap map[string]SessionMeta) *Snapshot {
+	localNow := now.In(time.Local)
+	todayStr := localNow.Format("2006-01-02")
+	cutoffs := [5]string{
+		todayStr,
+		shiftDay(todayStr, -6),
+		shiftDay(todayStr, -29),
+		shiftDay(todayStr, -89),
+		"0000-00-00",
+	}
+
+	seenReq := make(map[string]struct{}, min(len(events), 65536))
+	dedupedCount := 0
+	unreportedCount := 0
+
+	sourceAggs := make(map[SourceKey]*sourceAgg, len(AllSourceKeys))
+	dayCache := newLocalDayCache()
+	sessAgg := newSessionAggregator(len(events) / 16)
+
+	var (
+		lastSrc  SourceKey
+		lastSA   *sourceAgg
+		lastDay  string
+		lastConv string
+		lastDA   *dayAgg
+	)
+
+	for i := range events {
+		ev := events[i]
+		if ev.Source == "" {
+			ev.Source = SourceAgy
+		}
+		if ev.ReqID != "" {
+			if _, dup := seenReq[ev.ReqID]; dup {
+				dedupedCount++
+				continue
+			}
+			seenReq[ev.ReqID] = struct{}{}
+		}
+		if ev.Unreported || ev.Total() == 0 {
+			unreportedCount++
+			continue
+		}
+
+		var sa *sourceAgg
+		if ev.Source == lastSrc && lastSA != nil {
+			sa = lastSA
+		} else {
+			sa = sourceAggs[ev.Source]
+			if sa == nil {
+				sa = newSourceAgg()
+				sourceAggs[ev.Source] = sa
+			}
+			lastSrc = ev.Source
+			lastSA = sa
+			lastDay = ""
+			lastConv = ""
+			lastDA = nil
+		}
+		sa.addEvent(&ev, dayCache, &lastDay, &lastConv, &lastDA)
+		sessAgg.addEvent(&ev)
+	}
+
+	bySource := make(map[SourceKey]SourceSnapshot, len(AllSourceKeys))
+	nonEmptyAggs := make([]*sourceAgg, 0, len(AllSourceKeys))
+	for _, sk := range AllSourceKeys[1:] {
+		sa := sourceAggs[sk]
+		if sa != nil && len(sa.days) > 0 {
+			nonEmptyAggs = append(nonEmptyAggs, sa)
+		}
+		bySource[sk] = finalizeSourceAgg(sa, todayStr, cutoffs)
+	}
+	bySource[SourceAll] = finalizeSourceAgg(mergeSourceAggs(nonEmptyAggs), todayStr, cutoffs)
+
+	allSnap := bySource[SourceAll]
+	srcCounts := make(map[SourceKey]int, len(AllSourceKeys))
+	for _, sk := range AllSourceKeys {
+		srcCounts[sk] = bySource[sk].ActiveSessions
+	}
+	return &Snapshot{
+		GeneratedAt:        localNow,
+		FirstDate:          allSnap.FirstDate,
+		LastDate:           allSnap.LastDate,
+		Today:              todayStr,
+		DBCount:            dbCount,
+		ActiveDBCount:      allSnap.ActiveSessions,
+		SourceActiveCounts: srcCounts,
+		DedupedCount:       dedupedCount,
+		UnreportedCount:    unreportedCount,
+		DecodeErrors:       decodeErrors,
+		ScanDuration:       dur,
+		AllDays:            allSnap.AllDays,
+		Ranges:             allSnap.Ranges,
+		BySource:           bySource,
+		Sessions:           sessAgg.finish(metaMap),
 	}
 }
 
@@ -1350,239 +1474,4 @@ func shiftDay(day string, offset int) string {
 		return day
 	}
 	return t.AddDate(0, 0, offset).Format("2006-01-02")
-}
-
-func emptyDiskCache() diskCache {
-	return diskCache{
-		Version:         cacheVersion,
-		AgyEntries:      map[string]cachedDBEntry{},
-		CodexEntries:    map[string]cachedDBEntry{},
-		OMPEntries:      map[string]cachedDBEntry{},
-		PiEntries:       map[string]cachedDBEntry{},
-		ClaudeEntries:   map[string]cachedDBEntry{},
-		OpenCodeEntries: map[string]cachedDBEntry{},
-		CursorEntries:   map[string]cachedDBEntry{},
-		CopilotEntries:  map[string]cachedDBEntry{},
-		ZedEntries:      map[string]cachedDBEntry{},
-		GeminiEntries:   map[string]cachedDBEntry{},
-		ClineEntries:    map[string]cachedDBEntry{},
-		RooEntries:      map[string]cachedDBEntry{},
-		QwenEntries:     map[string]cachedDBEntry{},
-		DroidEntries:    map[string]cachedDBEntry{},
-		AmpEntries:      map[string]cachedDBEntry{},
-	}
-}
-
-func normalizeDiskCache(dc *diskCache) {
-	dc.Version = cacheVersion
-	if dc.AgyEntries == nil {
-		dc.AgyEntries = map[string]cachedDBEntry{}
-	}
-	if dc.CodexEntries == nil {
-		dc.CodexEntries = map[string]cachedDBEntry{}
-	}
-	if dc.OMPEntries == nil {
-		dc.OMPEntries = map[string]cachedDBEntry{}
-	}
-	if dc.PiEntries == nil {
-		dc.PiEntries = map[string]cachedDBEntry{}
-	}
-	if dc.ClaudeEntries == nil {
-		dc.ClaudeEntries = map[string]cachedDBEntry{}
-	}
-	if dc.OpenCodeEntries == nil {
-		dc.OpenCodeEntries = map[string]cachedDBEntry{}
-	}
-	if dc.CursorEntries == nil {
-		dc.CursorEntries = map[string]cachedDBEntry{}
-	}
-	if dc.CopilotEntries == nil {
-		dc.CopilotEntries = map[string]cachedDBEntry{}
-	}
-	if dc.ZedEntries == nil {
-		dc.ZedEntries = map[string]cachedDBEntry{}
-	}
-	if dc.GeminiEntries == nil {
-		dc.GeminiEntries = map[string]cachedDBEntry{}
-	}
-	if dc.ClineEntries == nil {
-		dc.ClineEntries = map[string]cachedDBEntry{}
-	}
-	if dc.RooEntries == nil {
-		dc.RooEntries = map[string]cachedDBEntry{}
-	}
-	if dc.QwenEntries == nil {
-		dc.QwenEntries = map[string]cachedDBEntry{}
-	}
-	if dc.DroidEntries == nil {
-		dc.DroidEntries = map[string]cachedDBEntry{}
-	}
-	if dc.AmpEntries == nil {
-		dc.AmpEntries = map[string]cachedDBEntry{}
-	}
-}
-
-func cloneEntryMap(m map[string]cachedDBEntry) map[string]cachedDBEntry {
-	out := make(map[string]cachedDBEntry, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
-}
-
-func loadCacheReadOnly(cachePath string) diskCache {
-	memCacheMu.Lock()
-	defer memCacheMu.Unlock()
-	if memLoaded && memCachePath == cachePath {
-		return memCache
-	}
-	memLoaded = true
-	memCachePath = cachePath
-	memCache = emptyDiskCache()
-	go cleanupLegacyGobCaches(cachePath)
-
-	f, err := os.Open(cachePath)
-	if err != nil {
-		return memCache
-	}
-	defer f.Close()
-
-	var dc diskCache
-	if err := gob.NewDecoder(f).Decode(&dc); err == nil && dc.Version == cacheVersion {
-		normalizeDiskCache(&dc)
-		memCache = dc
-	}
-	return memCache
-}
-
-func loadCache(cachePath string) diskCache {
-	return cloneDiskCache(loadCacheReadOnly(cachePath))
-}
-
-func cleanupLegacyGobCaches(cachePath string) {
-	if cachePath == "" {
-		return
-	}
-	base := filepath.Base(cachePath)
-	if !strings.HasPrefix(base, "db_cache_v") || !strings.HasSuffix(base, ".gob") {
-		return
-	}
-	dir := filepath.Dir(cachePath)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		name := e.Name()
-		if name == base {
-			continue
-		}
-		if strings.HasPrefix(name, "db_cache_v") && strings.HasSuffix(name, ".gob") {
-			_ = os.Remove(filepath.Join(dir, name))
-		}
-	}
-}
-
-func cloneDiskCache(dc diskCache) diskCache {
-	return diskCache{
-		Version:         cacheVersion,
-		AgyEntries:      cloneEntryMap(dc.AgyEntries),
-		CodexEntries:    cloneEntryMap(dc.CodexEntries),
-		OMPEntries:      cloneEntryMap(dc.OMPEntries),
-		PiEntries:       cloneEntryMap(dc.PiEntries),
-		ClaudeEntries:   cloneEntryMap(dc.ClaudeEntries),
-		OpenCodeEntries: cloneEntryMap(dc.OpenCodeEntries),
-		CursorEntries:   cloneEntryMap(dc.CursorEntries),
-		CopilotEntries:  cloneEntryMap(dc.CopilotEntries),
-		ZedEntries:      cloneEntryMap(dc.ZedEntries),
-		GeminiEntries:   cloneEntryMap(dc.GeminiEntries),
-		ClineEntries:    cloneEntryMap(dc.ClineEntries),
-		RooEntries:      cloneEntryMap(dc.RooEntries),
-		QwenEntries:     cloneEntryMap(dc.QwenEntries),
-		DroidEntries:    cloneEntryMap(dc.DroidEntries),
-		AmpEntries:      cloneEntryMap(dc.AmpEntries),
-	}
-}
-
-func writeDiskCacheFile(cachePath string, dc diskCache) {
-	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
-		return
-	}
-	tmp := fmt.Sprintf("%s.tmp.%d", cachePath, time.Now().UnixNano())
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return
-	}
-	err = gob.NewEncoder(f).Encode(dc)
-	_ = f.Close()
-	if err != nil {
-		_ = os.Remove(tmp)
-		return
-	}
-	_ = os.Rename(tmp, cachePath)
-}
-
-func saveCache(cachePath string, dc diskCache) {
-	normalizeDiskCache(&dc)
-	memCacheMu.Lock()
-	memCache = cloneDiskCache(dc)
-	memCachePath = cachePath
-	memLoaded = true
-	memCacheMu.Unlock()
-
-	writeDiskCacheFile(cachePath, dc)
-}
-
-func saveCacheAsync(cachePath string, dc diskCache) {
-	normalizeDiskCache(&dc)
-	memCacheMu.Lock()
-	memCache = dc
-	memCachePath = cachePath
-	memLoaded = true
-	memCacheMu.Unlock()
-
-	cacheWriteMu.Lock()
-	cacheWritePath = cachePath
-	cacheWriteData = dc
-	cacheWriteHasNew = true
-	if cacheWriteInProg {
-		cacheWriteMu.Unlock()
-		return
-	}
-	cacheWriteInProg = true
-	doneCh := make(chan struct{})
-	cacheWriteDoneCh = doneCh
-	cacheWriteMu.Unlock()
-
-	go func() {
-		defer close(doneCh)
-		for {
-			cacheWriteMu.Lock()
-			if !cacheWriteHasNew {
-				cacheWriteInProg = false
-				cacheWriteMu.Unlock()
-				return
-			}
-			p := cacheWritePath
-			data := cacheWriteData
-			cacheWriteHasNew = false
-			cacheWriteMu.Unlock()
-
-			writeDiskCacheFile(p, data)
-		}
-	}()
-}
-
-// FlushCache waits for any in-flight asynchronous cache persistence to finish.
-func FlushCache() {
-	cacheWriteMu.Lock()
-	ch := cacheWriteDoneCh
-	inProg := cacheWriteInProg
-	cacheWriteMu.Unlock()
-	if inProg && ch != nil {
-		<-ch
-	}
 }

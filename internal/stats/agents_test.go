@@ -10,10 +10,7 @@ import (
 )
 
 func TestClaudeOpenCodeAndSeparatedOMP(t *testing.T) {
-	memCacheMu.Lock()
-	memCache = emptyDiskCache()
-	memLoaded = false
-	memCacheMu.Unlock()
+	resetScanCache()
 
 	now := time.Date(2026, 12, 10, 18, 0, 0, 0, time.Local)
 	tsISO := now.Add(-1 * time.Hour).UTC().Format(time.RFC3339Nano)

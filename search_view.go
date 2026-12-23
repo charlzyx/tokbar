@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	searchHitLimit      = 120
-	searchTypingDelay   = 28 * time.Millisecond
+	searchHitLimit    = 120
+	searchTypingDelay = 28 * time.Millisecond
 )
 
 type indexedTurn struct {
@@ -33,6 +33,44 @@ type searchReqKey struct {
 type selectedSessState struct {
 	sess stats.SessionInfo
 	ok   bool
+}
+
+func selectedSessStateEqual(x, y selectedSessState) bool {
+	if x.ok != y.ok {
+		return false
+	}
+	if !x.ok {
+		return true
+	}
+	return x.sess.ConvKey == y.sess.ConvKey &&
+		x.sess.SessionID == y.sess.SessionID &&
+		x.sess.CWD == y.sess.CWD &&
+		x.sess.Model == y.sess.Model &&
+		x.sess.Title == y.sess.Title &&
+		x.sess.TotalTokens == y.sess.TotalTokens &&
+		x.sess.Responses == y.sess.Responses &&
+		x.sess.LastTS == y.sess.LastTS
+}
+
+func searchHitsEqual(x, y []stats.SearchHit) bool {
+	if len(x) != len(y) {
+		return false
+	}
+	for i := range x {
+		a, b := x[i], y[i]
+		if a.Session.ConvKey != b.Session.ConvKey ||
+			a.Session.TotalTokens != b.Session.TotalTokens ||
+			a.Session.Responses != b.Session.Responses ||
+			a.Session.LastTS != b.Session.LastTS ||
+			a.Session.Title != b.Session.Title ||
+			a.Session.CWD != b.Session.CWD ||
+			a.Session.Model != b.Session.Model ||
+			a.MatchField != b.MatchField ||
+			a.MatchSnippet != b.MatchSnippet {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *app) openSearch() {
@@ -225,12 +263,15 @@ func fallbackSearchResult(snap *stats.Snapshot, sk stats.SourceKey, q string, mo
 	}
 }
 
-func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mutedText, numAttr s.Attr, searchInputRef *ui.Element) {
+func (a *app) searchPanelView(
+	c *ui.Context,
+	isComfy func() bool,
+	glassActive func() bool,
+	plateStyle, mutedText, numAttr s.Attr,
+	searchInputRef *ui.Element,
+) {
 	initSnap := a.snapSig.Peek()
-	initSource := stats.SourceAll
-	if idx := a.sourceIdx.Peek(); idx >= 0 && idx < len(stats.AllSourceKeys) {
-		initSource = stats.AllSourceKeys[idx]
-	}
+	initSource := a.currentSourceKeyPeek()
 	initQuery := a.searchQuery.Peek()
 	initMode := stats.SearchSortMode(a.searchSortMode.Peek())
 
@@ -358,7 +399,7 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 	selectedSessMemo := ui.NewMemoFunc(func() selectedSessState {
 		sess, ok := activeSessionFromHits(searchResSig.Get().Hits, a.selectedSessKey.Get())
 		return selectedSessState{sess: sess, ok: ok}
-	}, nil)
+	}, selectedSessStateEqual)
 
 	focusSearchInput := func() {
 		if searchInputRef != nil && searchInputRef.Valid() {
@@ -366,36 +407,41 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 		}
 	}
 
-	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Gap(9)).Children(func() {
-		// 1. Prominent Search Input Bar + 3-way Sort Toggle (相关 / 最近 / 用量)
+	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Gap(7)).Children(func() {
+		// 1. Clean Liquid Glass Search Bar + Capsule 3-way Sort Toggle
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Align(s.Center),
 			s.Dynamic(func() s.Attr {
 				acc := getAccentPreset(a.accentIdx.Get()).Accent
-				minH := s.MinHeight(44)
-				pad := s.Padding(7, 11)
+				minH := s.MinHeight(40)
+				pad := s.Padding(5, 10)
 				gap := s.Gap(8)
-				rad := s.Radius(12.5)
+				rad := s.Radius(12)
 				if isComfy() {
-					minH = s.MinHeight(48)
-					pad = s.Padding(8, 14)
+					minH = s.MinHeight(44)
+					pad = s.Padding(6, 12)
 					gap = s.Gap(10)
-					rad = s.Radius(13.5)
+					rad = s.Radius(13)
+				}
+				bg := colOpaquePlateBg
+				border := colOpaquePlateBorder
+				if glassActive() {
+					bg = colSearchBarBg
+					border = colGlassPlateBorder
+				} else {
+					bg = colSearchBarOpaqueBg
 				}
 				return s.Of(
 					minH,
 					pad,
 					gap,
 					rad,
-					s.Background(colSearchBarBg),
+					s.Background(bg),
 					s.BorderWidth(1.25),
-					s.BorderColor(colCardBorder),
+					s.BorderColor(border),
 					s.Hover(s.BorderColor(acc.Alpha(0.32))),
-					s.FocusWithin(
-						s.BorderColor(acc.Alpha(0.62)),
-						s.Shadow(s.BoxShadow{Blur: 10, Spread: 0, Color: acc.Alpha(0.14)}),
-					),
+					s.FocusWithin(s.BorderColor(acc.Alpha(0.68))),
 				)
 			}),
 		).Children(func() {
@@ -405,9 +451,9 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 				Children(func() {
 					ui.Icon(svgSearch).Style(
 						s.Dynamic(func() s.Attr {
-							sz := s.FontSize(16)
+							sz := s.FontSize(15)
 							if isComfy() {
-								sz = s.FontSize(17)
+								sz = s.FontSize(16)
 							}
 							if a.searchQuery.Get() != "" {
 								return s.Of(sz, s.TextColor(getAccentPreset(a.accentIdx.Get()).Accent))
@@ -446,17 +492,17 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 				Style(
 					s.Grow(1),
 					s.MinWidth(0),
-					s.MinHeight(30),
+					s.MinHeight(28),
 					s.Background(s.Transparent),
 					s.BorderWidth(0),
 					s.Hover(s.BorderWidth(0)),
 					s.Focused(s.BorderWidth(0)),
-					s.Padding(4, 2),
+					s.Padding(3, 2),
 					s.Dynamic(func() s.Attr {
 						if isComfy() {
-							return s.FontSize(15)
+							return s.FontSize(14.5)
 						}
-						return s.FontSize(14.5)
+						return s.FontSize(14)
 					}),
 				).
 				Ref(searchInputRef)
@@ -465,9 +511,9 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 				ui.Button("清空").Label("清空搜索").Style(
 					s.Background(colPillTrack),
 					s.BorderWidth(0),
-					s.Radius(6.5),
-					s.Padding(4, 8.5),
-					s.FontSize(11.5),
+					s.Radius(999),
+					s.Padding(3.5, 8.5),
+					s.FontSize(11),
 					s.FontWeight(s.Medium),
 					s.TextColor(s.Palette.TextMuted),
 					s.Cursor(s.CursorPointer),
@@ -478,10 +524,10 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 				})
 			})
 
-			// Balanced Sort Pill (相关 / 最近 / 用量)
+			// Capsule Sort Pill (相关 / 最近 / 用量)
 			ui.Row().Style(
 				s.Background(colPillTrack),
-				s.Radius(8.5),
+				s.Radius(999),
 				s.Padding(2.5),
 				s.Gap(1.5),
 				s.Align(s.Center),
@@ -489,9 +535,9 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 				sortBtn := func(label string, mode int) {
 					ui.Button(label).Style(
 						s.BorderWidth(0),
-						s.Radius(6.5),
-						s.Padding(4, 8),
-						s.FontSize(11.5),
+						s.Radius(999),
+						s.Padding(3.5, 8),
+						s.FontSize(11),
 						s.FontWeight(s.Medium),
 						s.Cursor(s.CursorPointer),
 						s.Dynamic(func() s.Attr {
@@ -514,7 +560,7 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 			})
 		})
 
-		// 2. Match Count & Index Status
+		// 2. Quiet Match Count & Index Status
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(0, 3), s.Gap(8)).Children(func() {
 			ui.Text(func() string {
 				res := searchResSig.Get()
@@ -530,15 +576,15 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 					return st
 				}
 				return "Enter 复制"
-			}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), numAttr, s.SingleLine(true))
+			}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.SingleLine(true))
 		})
 
-		// 3. Virtualized FTS5 Hit List
+		// 3. Virtualized FTS5 Hit List inside single clean glass plate
 		ui.Column().Style(
-			cardStyle,
+			plateStyle,
 			s.Grow(1),
 			s.MinHeight(124),
-			s.Padding(6),
+			s.Padding(5),
 			s.Gap(0),
 		).Children(func() {
 			ui.Show(
@@ -551,7 +597,7 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 				func() {
 					hitsMemo := ui.NewMemoFunc(func() []stats.SearchHit {
 						return searchResSig.Get().Hits
-					}, nil)
+					}, searchHitsEqual)
 					ui.List(
 						hitsMemo.Get,
 						func(h stats.SearchHit) string { return h.Session.ConvKey },
@@ -594,18 +640,25 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 
 							ui.Column().Style(
 								s.Width(s.Fill),
-								s.Height(60),
-								s.Padding(7, 11),
-								s.Radius(8.5),
+								s.Height(56),
+								s.Padding(6, 10),
+								s.Radius(9),
 								s.Justify(s.Center),
-								s.Gap(4),
+								s.Gap(3.5),
 								s.Dynamic(func() s.Attr {
 									acc := getAccentPreset(a.accentIdx.Get()).Accent
 									if r.Selected() {
+										if r.Focused() {
+											return s.Of(
+												s.Background(acc.Alpha(0.18)),
+												s.BorderWidth(1),
+												s.BorderColor(acc.Alpha(0.42)),
+											)
+										}
 										return s.Of(
-											s.Background(acc.Alpha(0.16)),
+											s.Background(acc.Alpha(0.15)),
 											s.BorderWidth(1),
-											s.BorderColor(acc.Alpha(0.35)),
+											s.BorderColor(acc.Alpha(0.32)),
 										)
 									}
 									return s.Of(
@@ -616,12 +669,12 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 									)
 								}),
 							).Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7.5)).Children(func() {
-									ui.Box().Style(s.Width(6.5), s.Height(6.5), s.Radius(3.5), s.Background(dotCol))
-									ui.Text(title).Style(s.Grow(1), s.MinWidth(0), s.FontSize(13), s.FontWeight(s.Medium), s.SingleLine(true))
-									ui.Text(stats.CompactTokens(it.TotalTokens)).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), numAttr)
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7)).Children(func() {
+									ui.Box().Style(s.Width(5.5), s.Height(5.5), s.Radius(3), s.Background(dotCol))
+									ui.Text(title).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true))
+									ui.Text(stats.CompactTokens(it.TotalTokens)).Style(s.FontSize(12), s.FontWeight(s.Semibold), numAttr)
 								})
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5.5)).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5)).Children(func() {
 									ui.Text(sourceLabel(it.Source)).Style(
 										s.FontSize(11),
 										s.FontWeight(s.Semibold),
@@ -631,9 +684,9 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 										ui.Box().Style(
 											s.Radius(4),
 											s.Padding(1, 4.5),
-											s.Background(badgeColor.Alpha(0.16)),
+											s.Background(badgeColor.Alpha(0.15)),
 										).Children(func() {
-											ui.Text(badgeLabel).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(badgeColor))
+											ui.Text(badgeLabel).Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(badgeColor))
 										})
 									}
 									ui.Text(subLeft).Style(mutedText, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
@@ -642,8 +695,10 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 							})
 						},
 					).
-						RowHeight(62).
-						RowStyle(s.Of(s.Radius(8.5), s.Padding(0), s.Cursor(s.CursorPointer))).
+						RowHeight(58).
+						RowStyle(s.Of(s.Radius(9), s.Padding(0), s.Cursor(s.CursorPointer))).
+						SelectionColor(s.Transparent).
+						SelectionTextColor(s.Palette.Text).
 						Select(a.selectedSessKey).
 						OnActivate(func(h stats.SearchHit) {
 							a.selectedSessKey.Set(h.Session.ConvKey)
@@ -655,23 +710,23 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 			)
 		})
 
-		// 4. Collapsible On-Demand Preview Card
+		// 4. Collapsible On-Demand Preview Plate
 		ui.Show(func() bool { return a.previewOpen.Get() }, func() {
 			ui.Column().Style(
-				cardStyle,
-				s.Padding(11, 13),
-				s.Gap(6.5),
-				s.MaxHeight(186),
+				plateStyle,
+				s.Padding(9, 11),
+				s.Gap(6),
+				s.MaxHeight(176),
 			).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text("对话预览").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+					ui.Text("对话预览").Style(s.FontSize(12), s.FontWeight(s.Semibold))
 					ui.Spacer()
 					ui.Button("收起").Style(
 						s.Background(s.Transparent),
 						s.BorderWidth(0),
-						s.Padding(2.5, 7),
-						s.Radius(5.5),
-						s.FontSize(11.5),
+						s.Padding(2, 7),
+						s.Radius(999),
+						s.FontSize(11),
 						s.TextColor(s.Palette.TextMuted),
 						s.Cursor(s.CursorPointer),
 						s.Hover(s.Background(colGhostHover), s.TextColor(s.Palette.Text)),
@@ -693,7 +748,7 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 								turnsMemo := ui.NewMemoFunc(func() []indexedTurn {
 									return a.previewTurns.Get()
 								}, nil)
-								ui.ScrollView().Scrollbars(false).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(5.5)).Children(func() {
+								ui.ScrollView().Scrollbars(false).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(5)).Children(func() {
 									ui.For(turnsMemo, func(t indexedTurn) int { return t.Index }, func(t indexedTurn) {
 										roleLabel := "AI"
 										roleColor := colorCacheRead
@@ -704,7 +759,7 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 											roleLabel = "标题"
 											roleColor = s.Palette.TextMuted
 										}
-										ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(6.5)).Children(func() {
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(6)).Children(func() {
 											ui.Text(roleLabel).Style(
 												s.FontSize(11),
 												s.FontWeight(s.Semibold),
@@ -715,7 +770,7 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 												s.Grow(1),
 												s.MinWidth(0),
 												s.FontSize(12),
-												s.LineHeight(1.42),
+												s.LineHeight(1.4),
 											)
 										})
 									})
@@ -727,28 +782,27 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 			})
 		})
 
-		// 5. Pinned Action Dock
+		// 5. Compact 1-Row Pinned Action Dock
 		ui.Show(func() bool {
 			return selectedSessMemo.Get().ok
 		}, func() {
-			ui.Column().Style(cardStyle, s.Padding(9, 11), s.Gap(7)).Children(func() {
-				// Command / Meta line
+			ui.Column().Style(plateStyle, s.Padding(7, 9), s.Gap(5.5)).Children(func() {
 				ui.Text(func() string {
 					st := selectedSessMemo.Get()
 					if !st.ok {
 						return ""
 					}
 					return st.sess.ResumeCommand()
-				}).Style(mutedText, numAttr, s.SingleLine(true))
+				}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.SingleLine(true))
 
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5)).Children(func() {
-					// Primary CTA: Copy Resume Command
+					// Primary Capsule CTA: Copy Resume Command
 					ui.Button("").Label("复制命令").Style(
 						s.Grow(1),
 						s.TextColor(s.Hex("#ffffff")),
 						s.BorderWidth(0),
-						s.Radius(8.5),
-						s.Padding(6.5, 10),
+						s.Radius(999),
+						s.Padding(5.5, 11),
 						s.Cursor(s.CursorPointer),
 						s.Dynamic(func() s.Attr {
 							p := getAccentPreset(a.accentIdx.Get())
@@ -761,37 +815,37 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 						a.copySelectedResumeCmd(c, searchResSig.Peek().Hits)
 					}).Children(func() {
 						ui.Row().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(4.5)).Children(func() {
-							ui.Icon(svgCopy).Style(s.FontSize(12.5))
+							ui.Icon(svgCopy).Style(s.FontSize(12))
 							ui.Text("复制命令").Style(s.FontSize(12), s.FontWeight(s.Semibold))
 						})
 					})
 
-					// Secondary: Open CWD
+					// Secondary Capsule: Open CWD
 					ui.Button("").Label("打开目录").Disabled(func() bool {
 						st := selectedSessMemo.Get()
 						return !st.ok || strings.TrimSpace(st.sess.CWD) == ""
 					}).Style(
 						s.Background(colPillTrack),
 						s.BorderWidth(0),
-						s.Radius(8.5),
-						s.Padding(6.5, 9),
+						s.Radius(999),
+						s.Padding(5.5, 9),
 						s.Cursor(s.CursorPointer),
 						s.Hover(s.Background(colGhostHover)),
 					).OnClick(func() {
 						a.openSelectedCWD(c, searchResSig.Peek().Hits)
 					}).Children(func() {
-						ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-							ui.Icon(svgFolder).Style(s.FontSize(12.5))
+						ui.Row().Style(s.Align(s.Center), s.Gap(3.5)).Children(func() {
+							ui.Icon(svgFolder).Style(s.FontSize(12))
 							ui.Text("目录").Style(s.FontSize(11.5), s.FontWeight(s.Medium))
 						})
 					})
 
-					// Secondary: Copy ID
+					// Secondary Capsule: Copy ID
 					ui.Button("").Label("复制 ID").Style(
 						s.Background(colPillTrack),
 						s.BorderWidth(0),
-						s.Radius(8.5),
-						s.Padding(6.5, 9),
+						s.Radius(999),
+						s.Padding(5.5, 9),
 						s.Cursor(s.CursorPointer),
 						s.Hover(s.Background(colGhostHover)),
 					).OnClick(func() {
@@ -800,24 +854,24 @@ func (a *app) searchPanelView(c *ui.Context, isComfy func() bool, cardStyle, mut
 						ui.Text("ID").Style(s.FontSize(11.5), s.FontWeight(s.Medium))
 					})
 
-					// Secondary: Toggle Preview
+					// Secondary Capsule: Toggle Preview
 					ui.Button("").Label("预览").Style(
 						s.BorderWidth(0),
-						s.Radius(8.5),
-						s.Padding(6.5, 9),
+						s.Radius(999),
+						s.Padding(5.5, 9),
 						s.Cursor(s.CursorPointer),
 						s.Dynamic(func() s.Attr {
 							if a.previewOpen.Get() {
 								acc := getAccentPreset(a.accentIdx.Get()).Accent
-								return s.Of(s.Background(acc.Alpha(0.18)), s.TextColor(acc))
+								return s.Of(s.Background(acc.Alpha(0.16)), s.TextColor(acc))
 							}
 							return s.Of(s.Background(colPillTrack), s.Hover(s.Background(colGhostHover)))
 						}),
 					).OnClick(func() {
 						a.toggleSelectedPreview(searchResSig.Peek().Hits)
 					}).Children(func() {
-						ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-							ui.Icon(svgEye).Style(s.FontSize(13))
+						ui.Row().Style(s.Align(s.Center), s.Gap(3.5)).Children(func() {
+							ui.Icon(svgEye).Style(s.FontSize(12.5))
 							ui.Text(func() string {
 								if a.previewOpen.Get() {
 									return "收起"

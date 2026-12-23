@@ -15,8 +15,6 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-
-	"github.com/klauspost/compress/zstd"
 )
 
 // estimateTextTokens approximates token count when an IDE log does not persist server-side token usage.
@@ -129,29 +127,32 @@ func DefaultCursorChatDirs() []string {
 	return out
 }
 
-func scanCursor(stateDBPath string, chatDirs []string, cached map[string]cachedDBEntry) ([]CachedEvent, []SessionMeta, int, bool, map[string]cachedDBEntry) {
-	var allEvents []CachedEvent
-	var allMeta []SessionMeta
-	decodeErrs := 0
-	newCache := make(map[string]cachedDBEntry)
-	dirty := false
+func scanCursor(stateDBPath string, chatDirs []string, cached map[string]*fileSummary) sourceScanOutput {
+	var out sourceScanOutput
+	seen := make(map[string]struct{})
 
 	// 1. Cursor Desktop state.vscdb (cursorDiskKV)
 	if stateDBPath != "" {
 		if st, ok := statDB(stateDBPath); ok {
+			seen[stateDBPath] = struct{}{}
 			if entry, found := cached[stateDBPath]; found && entry.Stamp == st {
-				newCache[stateDBPath] = entry
-				allEvents = append(allEvents, entry.Events...)
-				allMeta = append(allMeta, entry.Meta...)
-				decodeErrs += entry.DecodeErrors
+				out.Summaries = append(out.Summaries, entry)
 			} else {
 				evts, metas, errs := parseCursorStateDB(stateDBPath)
-				entry := cachedDBEntry{Stamp: st, DecodeErrors: errs, Events: evts, Meta: metas}
-				newCache[stateDBPath] = entry
-				allEvents = append(allEvents, evts...)
-				allMeta = append(allMeta, metas...)
-				decodeErrs += errs
-				dirty = true
+				fs, reqHashes := buildFileSummary(SourceCursor, stateDBPath, st, errs, evts, metas)
+				var rawEvs []CachedEvent
+				if len(reqHashes) > 0 {
+					rawEvs = evts
+				}
+				out.Summaries = append(out.Summaries, fs)
+				out.Upserts = append(out.Upserts, cacheUpsert{
+					Source:    SourceCursor,
+					Path:      stateDBPath,
+					Summary:   fs,
+					ReqHashes: reqHashes,
+					RawEvents: rawEvs,
+				})
+				out.Dirty = true
 			}
 		}
 	}
@@ -177,26 +178,33 @@ func scanCursor(stateDBPath string, chatDirs []string, cached map[string]cachedD
 		if !ok {
 			continue
 		}
+		seen[p] = struct{}{}
 		if entry, found := cached[p]; found && entry.Stamp == st {
-			newCache[p] = entry
-			allEvents = append(allEvents, entry.Events...)
-			allMeta = append(allMeta, entry.Meta...)
-			decodeErrs += entry.DecodeErrors
+			out.Summaries = append(out.Summaries, entry)
 			continue
 		}
 		evts, metas, errs := parseCursorChatStoreDB(p)
-		entry := cachedDBEntry{Stamp: st, DecodeErrors: errs, Events: evts, Meta: metas}
-		newCache[p] = entry
-		allEvents = append(allEvents, evts...)
-		allMeta = append(allMeta, metas...)
-		decodeErrs += errs
-		dirty = true
+		fs, reqHashes := buildFileSummary(SourceCursor, p, st, errs, evts, metas)
+		var rawEvs []CachedEvent
+		if len(reqHashes) > 0 {
+			rawEvs = evts
+		}
+		out.Summaries = append(out.Summaries, fs)
+		out.Upserts = append(out.Upserts, cacheUpsert{
+			Source:    SourceCursor,
+			Path:      p,
+			Summary:   fs,
+			ReqHashes: reqHashes,
+			RawEvents: rawEvs,
+		})
+		out.Dirty = true
 	}
 
-	if len(newCache) != len(cached) {
-		dirty = true
+	out.Deletes = collectDeletedPaths(SourceCursor, cached, seen)
+	if len(out.Deletes) > 0 {
+		out.Dirty = true
 	}
-	return allEvents, allMeta, decodeErrs, dirty, newCache
+	return out
 }
 
 type cursorComposerInfo struct {
@@ -807,7 +815,8 @@ func DefaultCopilotDirs() []string {
 	return out
 }
 
-func scanCopilot(wsRoots []string, cached map[string]cachedDBEntry) ([]CachedEvent, []SessionMeta, int, bool, map[string]cachedDBEntry) {
+func scanCopilot(wsRoots []string, cached map[string]*fileSummary) sourceScanOutput {
+	var out sourceScanOutput
 	var files []piSessionFile
 	for _, root := range wsRoots {
 		if root == "" {
@@ -834,33 +843,35 @@ func scanCopilot(wsRoots []string, cached map[string]cachedDBEntry) ([]CachedEve
 				if !strings.HasSuffix(name, ".jsonl") && !strings.HasSuffix(name, ".json") {
 					continue
 				}
-				p := filepath.Join(chatDir, name)
-				if st, ok := statDB(p); ok && st.DBSize > 0 {
-					files = append(files, piSessionFile{
-						Path:  p,
-						Stamp: st,
-					})
+				info, err := ce.Info()
+				if err != nil || info.Size() <= 0 {
+					continue
 				}
+				p := filepath.Join(chatDir, name)
+				files = append(files, piSessionFile{
+					Path: p,
+					Stamp: dbStamp{
+						DBMtimeNano: info.ModTime().UnixNano(),
+						DBSize:      info.Size(),
+					},
+				})
 			}
 		}
 	}
 
 	if len(files) == 0 {
-		return nil, nil, 0, len(cached) > 0, map[string]cachedDBEntry{}
+		out.Deletes = collectDeletedPaths(SourceCopilot, cached, nil)
+		out.Dirty = len(out.Deletes) > 0
+		return out
 	}
 
-	var allEvents []CachedEvent
-	var allMeta []SessionMeta
-	decodeErrs := 0
-	newCache := make(map[string]cachedDBEntry, len(files))
-	dirty := false
+	out.Summaries = make([]*fileSummary, 0, len(files))
+	seen := make(map[string]struct{}, len(files))
 
 	for _, sf := range files {
+		seen[sf.Path] = struct{}{}
 		if entry, ok := cached[sf.Path]; ok && entry.Stamp == sf.Stamp {
-			newCache[sf.Path] = entry
-			allEvents = append(allEvents, entry.Events...)
-			allMeta = append(allMeta, entry.Meta...)
-			decodeErrs += entry.DecodeErrors
+			out.Summaries = append(out.Summaries, entry)
 			continue
 		}
 		evts, meta, err := parseCopilotSession(sf.Path)
@@ -872,18 +883,27 @@ func scanCopilot(wsRoots []string, cached map[string]cachedDBEntry) ([]CachedEve
 		if meta.ConvKey != "" {
 			metas = []SessionMeta{meta}
 		}
-		entry := cachedDBEntry{Stamp: sf.Stamp, DecodeErrors: errs, Events: evts, Meta: metas}
-		newCache[sf.Path] = entry
-		allEvents = append(allEvents, evts...)
-		allMeta = append(allMeta, metas...)
-		decodeErrs += errs
-		dirty = true
+		fs, reqHashes := buildFileSummary(SourceCopilot, sf.Path, sf.Stamp, errs, evts, metas)
+		var rawEvs []CachedEvent
+		if len(reqHashes) > 0 {
+			rawEvs = evts
+		}
+		out.Summaries = append(out.Summaries, fs)
+		out.Upserts = append(out.Upserts, cacheUpsert{
+			Source:    SourceCopilot,
+			Path:      sf.Path,
+			Summary:   fs,
+			ReqHashes: reqHashes,
+			RawEvents: rawEvs,
+		})
+		out.Dirty = true
 	}
 
-	if len(newCache) != len(cached) {
-		dirty = true
+	out.Deletes = collectDeletedPaths(SourceCopilot, cached, seen)
+	if len(out.Deletes) > 0 {
+		out.Dirty = true
 	}
-	return allEvents, allMeta, decodeErrs, dirty, newCache
+	return out
 }
 
 type copilotParsedSession struct {
@@ -1066,12 +1086,6 @@ func loadCopilotFile(path string) (copilotParsedSession, error) {
 	var out copilotParsedSession
 	out.CWD = readCopilotWorkspaceCWD(path)
 
-	f, err := os.Open(path)
-	if err != nil {
-		return out, err
-	}
-	defer f.Close()
-
 	parseRoot := func(raw []byte) {
 		var root struct {
 			SessionID    string             `json:"sessionId"`
@@ -1098,6 +1112,12 @@ func loadCopilotFile(path string) (copilotParsedSession, error) {
 		parseRoot(raw)
 		return out, nil
 	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return out, err
+	}
+	defer f.Close()
 
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
@@ -1288,22 +1308,42 @@ func DefaultZedDB() string {
 	return ""
 }
 
-func scanZed(dbPath string, cached map[string]cachedDBEntry) ([]CachedEvent, []SessionMeta, int, bool, map[string]cachedDBEntry) {
+func scanZed(dbPath string, cached map[string]*fileSummary) sourceScanOutput {
+	var out sourceScanOutput
 	if dbPath == "" {
-		return nil, nil, 0, len(cached) > 0, map[string]cachedDBEntry{}
+		out.Deletes = collectDeletedPaths(SourceZed, cached, nil)
+		out.Dirty = len(out.Deletes) > 0
+		return out
 	}
 	st, ok := statDB(dbPath)
 	if !ok {
-		return nil, nil, 0, len(cached) > 0, map[string]cachedDBEntry{}
+		out.Deletes = collectDeletedPaths(SourceZed, cached, nil)
+		out.Dirty = len(out.Deletes) > 0
+		return out
 	}
+	seen := map[string]struct{}{dbPath: {}}
+	out.Deletes = collectDeletedPaths(SourceZed, cached, seen)
 	if entry, found := cached[dbPath]; found && entry.Stamp == st {
-		return entry.Events, entry.Meta, entry.DecodeErrors, false, cached
+		out.Summaries = []*fileSummary{entry}
+		out.Dirty = len(out.Deletes) > 0
+		return out
 	}
 	evts, metas, errs := parseZedDB(dbPath)
-	newMap := map[string]cachedDBEntry{
-		dbPath: {Stamp: st, DecodeErrors: errs, Events: evts, Meta: metas},
+	fs, reqHashes := buildFileSummary(SourceZed, dbPath, st, errs, evts, metas)
+	var rawEvs []CachedEvent
+	if len(reqHashes) > 0 {
+		rawEvs = evts
 	}
-	return evts, metas, errs, true, newMap
+	out.Summaries = []*fileSummary{fs}
+	out.Upserts = []cacheUpsert{{
+		Source:    SourceZed,
+		Path:      dbPath,
+		Summary:   fs,
+		ReqHashes: reqHashes,
+		RawEvents: rawEvs,
+	}}
+	out.Dirty = true
+	return out
 }
 
 type zedTokenUsage struct {
@@ -1326,11 +1366,11 @@ type zedThreadPayload struct {
 
 func decodeZedBlob(dtype string, data []byte) ([]byte, error) {
 	if dtype == "zstd" {
-		dec, err := zstd.NewReader(nil)
+		dec, err := getZstdDecoder(nil)
 		if err != nil {
 			return nil, err
 		}
-		defer dec.Close()
+		defer putZstdDecoder(dec)
 		return dec.DecodeAll(data, nil)
 	}
 	return data, nil

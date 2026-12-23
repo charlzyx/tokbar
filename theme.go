@@ -6,6 +6,16 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+const (
+	// defaultAccentIdx selects Bar-series Sapphire Blue ("蔚蓝") for fresh installs
+	// while keeping index 0 ("暖橙") intact so previously saved prefs.json files
+	// retain their chosen preset.
+	defaultAccentIdx = 1
+
+	// Neutral whisper tint for macOS 26+ NSGlassEffectView (light-dark responsive).
+	glassVibrancyTint = "light-dark(rgba(255, 255, 255, 0.08), rgba(14, 15, 21, 0.16))"
+)
+
 var (
 	// Source accents
 	colorAgy      = s.Hex("#e06324")
@@ -27,21 +37,32 @@ var (
 	// Chart stack colors
 	colorInput      = s.Hex("#e06324")
 	colorOutput     = s.Hex("#f2a679")
-	colorCacheRead  = s.Hex("#5b9bf8")
+	colorCacheRead  = s.Hex("#38bdf8")
 	colorCacheWrite = s.Hex("#64748b")
 	colorTotalOnly  = s.Hex("#10b981")
 
-	// Adaptive frosted glass surfaces over macOS Liquid Glass
-	colRootBg      = s.LightDark(s.RGBA(246, 246, 244, 0.88), s.RGBA(18, 18, 22, 0.84))
-	colRootBorder  = s.LightDark(s.RGBA(0, 0, 0, 0.10), s.RGBA(255, 255, 255, 0.14))
-	colCardBg      = s.LightDark(s.RGBA(255, 255, 255, 0.56), s.RGBA(255, 255, 255, 0.07))
-	colCardBorder  = s.LightDark(s.RGBA(255, 255, 255, 0.65), s.RGBA(255, 255, 255, 0.14))
-	colSearchBarBg = s.LightDark(s.RGBA(255, 255, 255, 0.78), s.RGBA(255, 255, 255, 0.10))
-	colPillTrack   = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.085))
-	colPillActive  = s.LightDark(s.RGBA(255, 255, 255, 0.88), s.RGBA(255, 255, 255, 0.17))
-	colGhostHover  = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.11))
-	colHairline    = s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(255, 255, 255, 0.10))
-	colBarTrack    = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.08))
+	// Opaque root fallbacks (non-vibrant environments or Reduce Transparency)
+	colRootBg     = s.LightDark(s.Hex("#f5f5f7"), s.Hex("#16161a"))
+	colRootBorder = s.LightDark(s.RGBA(15, 23, 42, 0.09), s.RGBA(255, 255, 255, 0.14))
+
+	// Liquid Glass inner plates: breathable translucent luminance over NSGlassEffectView
+	colGlassPlateBg     = s.LightDark(s.RGBA(255, 255, 255, 0.42), s.RGBA(255, 255, 255, 0.055))
+	colGlassPlateBorder = s.LightDark(s.RGBA(15, 23, 42, 0.075), s.RGBA(255, 255, 255, 0.11))
+
+	// High-legibility opaque plates for Reduce Transparency / non-vibrant fallback
+	colOpaquePlateBg     = s.LightDark(s.RGBA(255, 255, 255, 0.88), s.Hex("#202026"))
+	colOpaquePlateBorder = s.LightDark(s.RGBA(15, 23, 42, 0.09), s.RGBA(255, 255, 255, 0.14))
+
+	// Search input surfaces
+	colSearchBarBg       = s.LightDark(s.RGBA(255, 255, 255, 0.56), s.RGBA(255, 255, 255, 0.075))
+	colSearchBarOpaqueBg = s.LightDark(s.Hex("#ffffff"), s.Hex("#24242b"))
+
+	// Achromatic capsule controls & separators
+	colPillTrack  = s.LightDark(s.RGBA(15, 23, 42, 0.055), s.RGBA(255, 255, 255, 0.075))
+	colPillActive = s.LightDark(s.RGBA(255, 255, 255, 0.84), s.RGBA(255, 255, 255, 0.16))
+	colGhostHover = s.LightDark(s.RGBA(15, 23, 42, 0.06), s.RGBA(255, 255, 255, 0.10))
+	colHairline   = s.LightDark(s.RGBA(15, 23, 42, 0.075), s.RGBA(255, 255, 255, 0.09))
+	colBarTrack   = s.LightDark(s.RGBA(15, 23, 42, 0.065), s.RGBA(255, 255, 255, 0.085))
 )
 
 type accentThemePreset struct {
@@ -113,38 +134,14 @@ var accentPresets = []accentThemePreset{
 
 func getAccentPreset(idx int) accentThemePreset {
 	if idx < 0 || idx >= len(accentPresets) {
-		return accentPresets[0]
+		return accentPresets[defaultAccentIdx]
 	}
 	return accentPresets[idx]
 }
 
-func heroGradient(dark bool, accentIdx int) ui.LinearGradient {
-	p := getAccentPreset(accentIdx)
-	if dark {
-		return ui.LinearGradient{
-			Angle: 155,
-			Oklab: true,
-			Stops: []ui.GradientStop{
-				{Color: p.Accent.Alpha(0.17), At: 0},
-				{Color: s.RGBA(255, 255, 255, 0.065), At: 0.45},
-				{Color: s.RGBA(255, 255, 255, 0.045), At: 1},
-			},
-		}
-	}
-	return ui.LinearGradient{
-		Angle: 155,
-		Oklab: true,
-		Stops: []ui.GradientStop{
-			{Color: p.Accent.Alpha(0.12), At: 0},
-			{Color: s.RGBA(255, 255, 255, 0.68), At: 0.48},
-			{Color: s.RGBA(255, 255, 255, 0.60), At: 1},
-		},
-	}
-}
-
 var (
 	sourceDarkRamps = map[stats.SourceKey][4]s.Color{
-		stats.SourceAll:      {s.Hex("#6e2c0f"), s.Hex("#a84114"), s.Hex("#e06324"), s.Hex("#ff8b47")},
+		stats.SourceAll:      {s.Hex("#1e3a8a"), s.Hex("#1d4ed8"), s.Hex("#3b82f6"), s.Hex("#60a5fa")},
 		stats.SourceAgy:      {s.Hex("#6e2c0f"), s.Hex("#a84114"), s.Hex("#e06324"), s.Hex("#ff8b47")},
 		stats.SourceCodex:    {s.Hex("#065f46"), s.Hex("#059669"), s.Hex("#10b981"), s.Hex("#34d399")},
 		stats.SourceOMP:      {s.Hex("#4c1d95"), s.Hex("#6d28d9"), s.Hex("#8b5cf6"), s.Hex("#a78bfa")},
@@ -162,7 +159,7 @@ var (
 		stats.SourceAmp:      {s.Hex("#881337"), s.Hex("#e11d48"), s.Hex("#fb7185"), s.Hex("#fda4af")},
 	}
 	sourceLightRamps = map[stats.SourceKey][4]s.Color{
-		stats.SourceAll:      {s.Hex("#fbd3bd"), s.Hex("#f49d70"), s.Hex("#e06324"), s.Hex("#b5400c")},
+		stats.SourceAll:      {s.Hex("#dbeafe"), s.Hex("#93c5fd"), s.Hex("#2563eb"), s.Hex("#1d4ed8")},
 		stats.SourceAgy:      {s.Hex("#fbd3bd"), s.Hex("#f49d70"), s.Hex("#e06324"), s.Hex("#b5400c")},
 		stats.SourceCodex:    {s.Hex("#bbf7d0"), s.Hex("#6ee7b7"), s.Hex("#10b981"), s.Hex("#047857")},
 		stats.SourceOMP:      {s.Hex("#ddd6fe"), s.Hex("#c4b5fd"), s.Hex("#8b5cf6"), s.Hex("#6d28d9")},
@@ -258,7 +255,7 @@ func heatmapColor(val, maxVal float64, dark bool, sk stats.SourceKey, accentIdx 
 		if dark {
 			return s.RGBA(255, 255, 255, 0.055)
 		}
-		return s.RGBA(0, 0, 0, 0.055)
+		return s.RGBA(15, 23, 42, 0.055)
 	}
 	ratio := val / maxVal
 	idx := 0
@@ -291,18 +288,25 @@ func heatmapColor(val, maxVal float64, dark bool, sk stats.SourceKey, accentIdx 
 	return getAccentPreset(accentIdx).LightRamp[idx]
 }
 
-func tokDarkTheme(accentIdx int) *ui.Theme {
+// applyAccessibilityPrefs applies system HighContrast & TextScale without
+// overwriting TokBar's explicit accent preset.
+func applyAccessibilityPrefs(t *ui.Theme, prefs ui.Preferences) *ui.Theme {
+	prefs.Accent = s.Color{}
+	return t.WithPreferences(prefs)
+}
+
+func tokDarkTheme(accentIdx int, prefs ui.Preferences) *ui.Theme {
 	p := getAccentPreset(accentIdx)
 	t := *ui.DarkTheme()
 	t.Dark = true
-	t.Background = s.Hex("#121216")
-	t.Surface = s.RGBA(255, 255, 255, 0.05)
-	t.SurfaceHover = s.RGBA(255, 255, 255, 0.09)
-	t.SurfacePressed = s.RGBA(255, 255, 255, 0.14)
-	t.Border = s.RGBA(255, 255, 255, 0.12)
+	t.Background = s.Hex("#16161a")
+	t.Surface = s.RGBA(255, 255, 255, 0.06)
+	t.SurfaceHover = s.RGBA(255, 255, 255, 0.10)
+	t.SurfacePressed = s.RGBA(255, 255, 255, 0.15)
+	t.Border = s.RGBA(255, 255, 255, 0.11)
 	t.BorderStrong = s.RGBA(255, 255, 255, 0.24)
 	t.Text = s.RGBA(255, 255, 255, 0.94)
-	t.TextMuted = s.RGBA(255, 255, 255, 0.56)
+	t.TextMuted = s.RGBA(255, 255, 255, 0.58)
 	t.Accent = p.Accent
 	t.AccentHover = p.Hover
 	t.AccentPressed = p.Pressed
@@ -310,21 +314,21 @@ func tokDarkTheme(accentIdx int) *ui.Theme {
 	t.Focus = p.Accent.Alpha(0.65)
 	t.Radius = 8
 	t.Spacing = 4
-	return &t
+	return applyAccessibilityPrefs(&t, prefs)
 }
 
-func tokLightTheme(accentIdx int) *ui.Theme {
+func tokLightTheme(accentIdx int, prefs ui.Preferences) *ui.Theme {
 	p := getAccentPreset(accentIdx)
 	t := *ui.LightTheme()
 	t.Dark = false
-	t.Background = s.Hex("#f6f6f4")
-	t.Surface = s.RGBA(255, 255, 255, 0.85)
-	t.SurfaceHover = s.RGBA(0, 0, 0, 0.05)
-	t.SurfacePressed = s.RGBA(0, 0, 0, 0.09)
-	t.Border = s.RGBA(0, 0, 0, 0.08)
-	t.BorderStrong = s.RGBA(0, 0, 0, 0.18)
-	t.Text = s.Hex("#141418")
-	t.TextMuted = s.RGBA(20, 20, 24, 0.58)
+	t.Background = s.Hex("#f5f5f7")
+	t.Surface = s.RGBA(255, 255, 255, 0.78)
+	t.SurfaceHover = s.RGBA(15, 23, 42, 0.055)
+	t.SurfacePressed = s.RGBA(15, 23, 42, 0.09)
+	t.Border = s.RGBA(15, 23, 42, 0.08)
+	t.BorderStrong = s.RGBA(15, 23, 42, 0.18)
+	t.Text = s.Hex("#111318")
+	t.TextMuted = s.RGBA(17, 19, 24, 0.56)
 	t.Accent = p.Accent
 	t.AccentHover = p.Hover
 	t.AccentPressed = p.Pressed
@@ -332,5 +336,5 @@ func tokLightTheme(accentIdx int) *ui.Theme {
 	t.Focus = p.Accent.Alpha(0.60)
 	t.Radius = 8
 	t.Spacing = 4
-	return &t
+	return applyAccessibilityPrefs(&t, prefs)
 }

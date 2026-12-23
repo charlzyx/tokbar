@@ -11,9 +11,12 @@ import (
 
 	"agycount/internal/stats"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
+
+const defaultVisibleModels = 15
 
 type app struct {
 	win             *mygo.Window
@@ -22,38 +25,41 @@ type app struct {
 	tray            *mygo.Tray
 	quitting        bool
 	lastBlurHide    time.Time
+	trayModeVal     atomic.Int32 // 0=today, 1=all, 2=icon-only
+	hasWindows      atomic.Bool
+	winVisible      atomic.Bool
+	comfyVisible    atomic.Bool
 
-	mu           sync.Mutex
-	ctx          *ui.Context
-	popoverCtx   *ui.Context
-	comfyCtx     *ui.Context
-	latestSnap   *stats.Snapshot
-	searchIdx    *stats.SearchIndex
-	scanningFlag bool
-	backfilling  bool
-	bodyIndexing bool
+	mu            sync.Mutex
+	ctx           *ui.Context
+	popoverCtx    *ui.Context
+	comfyCtx      *ui.Context
+	latestSnap    *stats.Snapshot
+	searchIdx     *stats.SearchIndex
+	scanningFlag  bool
+	backfilling   bool
+	bodyIndexing  bool
+	lastScanAt    time.Time
 	searchPending atomic.Int32
 
-	snapSig       *ui.Signal[*stats.Snapshot]
-	scanningSig   *ui.Signal[bool]
-	backfillSig   *ui.Signal[string]
-	indexRevSig   *ui.Signal[int]
-	indexStatusSig *ui.Signal[string]
+	snapSig         *ui.Signal[*stats.Snapshot]
+	scanningSig     *ui.Signal[bool]
+	backfillSig     *ui.Signal[string]
+	indexRevSig     *ui.Signal[int]
+	indexStatusSig  *ui.Signal[string]
 	sourceIdx       *ui.Signal[int] // index into stats.AllSourceKeys
 	sourcesExpanded *ui.Signal[bool]
 	rangeIdx        *ui.Signal[int] // 0=今天, 1=7天, 2=30天, 3=90天, 4=全部
-	heatMetric     *ui.Signal[int] // 0=Token, 1=次数
-	heatMode       *ui.Signal[int] // 0=日历, 1=时段
-	heatHover      *ui.Signal[string]
-	dailyHover     *ui.Signal[string]
+	heatMetric      *ui.Signal[int] // 0=Token, 1=次数
+	heatMode        *ui.Signal[int] // 0=日历, 1=时段
+	heatHover       *ui.Signal[string]
+	dailyHover      *ui.Signal[string]
 	trendMode       *ui.Signal[int] // 0=柱状, 1=曲线
 	compactChartTab *ui.Signal[int] // 0=热力, 1=趋势 (紧凑模式切换)
-	layoutMode       *ui.Signal[int] // 0=紧凑, 1=舒适
-	themeMode        *ui.Signal[int] // 0=auto, 1=dark, 2=light
-	accentIdx        *ui.Signal[int] // index into accentPresets
-	accentPickerOpen *ui.Signal[bool]
-	trayMode         *ui.Signal[int] // 0=today, 1=all, 2=icon-only
-	showDock         *ui.Signal[bool]
+	layoutMode      *ui.Signal[int] // 0=紧凑, 1=舒适
+	themeMode       *ui.Signal[int] // 0=auto, 1=dark, 2=light
+	accentIdx       *ui.Signal[int] // index into accentPresets
+	showDock        *ui.Signal[bool]
 
 	searchOpen      *ui.Signal[bool]
 	searchQuery     *ui.Signal[string]
@@ -64,39 +70,38 @@ type app struct {
 	previewConvKey  *ui.Signal[string]
 	previewTurns    *ui.Signal[[]indexedTurn]
 
-	hide      func()
-	refresh   func()
-	quit      func()
-	setDock   func(bool)
-	setLayout func(int)
-	savePrefs func()
-	copyText  func(string)
-	openDir   func(string)
+	hide        func()
+	refresh     func()
+	quit        func()
+	setDock     func(bool)
+	setLayout   func(int)
+	setAppTheme func(int)
+	savePrefs   func()
+	copyText    func(string)
+	openDir     func(string)
 }
 
 func newApp(initial *stats.Snapshot) *app {
 	a := &app{
-		latestSnap:     initial,
-		snapSig:        ui.NewSignalFunc(initial, func(x, y *stats.Snapshot) bool { return x == y }),
-		scanningSig:    ui.NewSignal(false),
-		backfillSig:    ui.NewSignal(""),
-		indexRevSig:    ui.NewSignal(0),
-		indexStatusSig: ui.NewSignal(""),
+		latestSnap:      initial,
+		snapSig:         ui.NewSignalFunc(initial, func(x, y *stats.Snapshot) bool { return x == y }),
+		scanningSig:     ui.NewSignal(false),
+		backfillSig:     ui.NewSignal(""),
+		indexRevSig:     ui.NewSignal(0),
+		indexStatusSig:  ui.NewSignal(""),
 		sourceIdx:       ui.NewSignal(0), // 全部
 		sourcesExpanded: ui.NewSignal(false),
 		rangeIdx:        ui.NewSignal(4), // 全部
-		heatMetric:     ui.NewSignal(0), // Token
-		heatMode:       ui.NewSignal(0), // 日历
-		heatHover:      ui.NewSignal(""),
-		dailyHover:     ui.NewSignal(""),
-		trendMode:       ui.NewSignal(0), // 柱状
-		compactChartTab: ui.NewSignal(0), // 紧凑卡片默认热力
-		layoutMode:       ui.NewSignal(0), // 默认紧凑 (380x560)
-		themeMode:        ui.NewSignal(0), // 默认跟随系统深浅色
-		accentIdx:        ui.NewSignal(0), // 默认暖橙主题色
-		accentPickerOpen: ui.NewSignal(false),
-		trayMode:         ui.NewSignal(0), // 菜单栏默认今日
-		showDock:         ui.NewSignal(false),
+		heatMetric:      ui.NewSignal(0), // Token
+		heatMode:        ui.NewSignal(0), // 日历
+		heatHover:       ui.NewSignal(""),
+		dailyHover:      ui.NewSignal(""),
+		trendMode:       ui.NewSignal(0),                // 柱状
+		compactChartTab: ui.NewSignal(0),                // 紧凑卡片默认热力
+		layoutMode:      ui.NewSignal(0),                // 默认紧凑
+		themeMode:       ui.NewSignal(0),                // 默认跟随系统深浅色
+		accentIdx:       ui.NewSignal(defaultAccentIdx), // 默认 Bar 系列蔚蓝主题色
+		showDock:        ui.NewSignal(false),
 
 		searchOpen:      ui.NewSignal(false),
 		searchQuery:     ui.NewSignal(""),
@@ -141,9 +146,13 @@ func (a *app) attachContext(c *ui.Context, standalone bool) {
 }
 
 func (a *app) postUI(fn func()) {
+	// Never call any mygo.Window method while holding a.mu: Window.IsVisible
+	// dispatches synchronously to the AppKit main thread, which would AB-BA
+	// deadlock with main-thread handlers acquiring a.mu.
+	comfyVis := a.comfyVisible.Load()
 	a.mu.Lock()
 	c := a.popoverCtx
-	if a.comfyCtx != nil && (c == nil || (a.comfyWin != nil && a.comfyWin.IsVisible())) {
+	if a.comfyCtx != nil && (c == nil || comfyVis) {
 		c = a.comfyCtx
 	}
 	if c == nil {
@@ -163,6 +172,14 @@ func (a *app) currentSourceKey() stats.SourceKey {
 	return stats.AllSourceKeys[idx]
 }
 
+func (a *app) currentSourceKeyPeek() stats.SourceKey {
+	idx := a.sourceIdx.Peek()
+	if idx < 0 || idx >= len(stats.AllSourceKeys) {
+		return stats.SourceAll
+	}
+	return stats.AllSourceKeys[idx]
+}
+
 func (a *app) currentRangeKey() stats.RangeKey {
 	idx := a.rangeIdx.Get()
 	if idx < 0 || idx >= len(stats.AllRangeKeys) {
@@ -171,12 +188,18 @@ func (a *app) currentRangeKey() stats.RangeKey {
 	return stats.AllRangeKeys[idx]
 }
 
-func (a *app) currentSourceSnapshot() stats.SourceSnapshot {
-	snap := a.snapSig.Get()
+func (a *app) currentRangeKeyPeek() stats.RangeKey {
+	idx := a.rangeIdx.Peek()
+	if idx < 0 || idx >= len(stats.AllRangeKeys) {
+		return stats.RangeAll
+	}
+	return stats.AllRangeKeys[idx]
+}
+
+func sourceSnapshotFrom(snap *stats.Snapshot, sk stats.SourceKey) stats.SourceSnapshot {
 	if snap == nil {
 		return stats.SourceSnapshot{}
 	}
-	sk := a.currentSourceKey()
 	if ss, ok := snap.BySource[sk]; ok {
 		return ss
 	}
@@ -188,9 +211,8 @@ func (a *app) currentSourceSnapshot() stats.SourceSnapshot {
 	}
 }
 
-func (a *app) currentSummary() stats.RangeSummary {
-	ss := a.currentSourceSnapshot()
-	rk := a.currentRangeKey()
+func summaryFrom(snap *stats.Snapshot, sk stats.SourceKey, rk stats.RangeKey) stats.RangeSummary {
+	ss := sourceSnapshotFrom(snap, sk)
 	if sum, ok := ss.Ranges[rk]; ok {
 		return sum
 	}
@@ -225,12 +247,27 @@ func (a *app) comfyView() {
 
 func (a *app) renderView(standalone bool) {
 	c := ui.Current()
-	c.SetThemes(tokLightTheme(a.accentIdx.Peek()), tokDarkTheme(a.accentIdx.Peek()))
+	c.SetThemes(tokLightTheme(a.accentIdx.Peek(), ui.Preferences{}), tokDarkTheme(a.accentIdx.Peek(), ui.Preferences{}))
 	a.attachContext(c, standalone)
 
 	var searchInputEl ui.Element
 	statsScroll := ui.NewScrollState()
 	titleBar := c.TitleBar()
+	vibrant := c.Vibrancy()
+
+	glassActive := func() bool {
+		return vibrant.Get() && !c.Preferences().ReduceTransparency
+	}
+
+	// True Liquid Glass: clear e.root so NSGlassEffectView shows through
+	// whenever vibrancy is active and Reduce Transparency is off.
+	c.Root().Style(s.Dynamic(func() s.Attr {
+		if glassActive() {
+			return s.Background(s.Transparent)
+		}
+		return s.Background(colRootBg)
+	}))
+
 	isComfy := func() bool {
 		if standalone {
 			return true
@@ -251,15 +288,37 @@ func (a *app) renderView(standalone bool) {
 		chartLayoutMode = ui.NewSignal(1)
 	}
 
+	// Memoized per-view snapshot & summary (avoids repeated map lookups across ~25 bindings).
+	srcSnapMemo := ui.NewMemoFunc(func() stats.SourceSnapshot {
+		return sourceSnapshotFrom(a.snapSig.Get(), a.currentSourceKey())
+	}, nil)
+	summaryMemo := ui.NewMemoFunc(func() stats.RangeSummary {
+		return summaryFrom(a.snapSig.Get(), a.currentSourceKey(), a.currentRangeKey())
+	}, nil)
+	srcSnapPeek := func() stats.SourceSnapshot {
+		return sourceSnapshotFrom(a.snapSig.Peek(), a.currentSourceKeyPeek())
+	}
+	summaryPeek := func() stats.RangeSummary {
+		return summaryFrom(a.snapSig.Peek(), a.currentSourceKeyPeek(), a.currentRangeKeyPeek())
+	}
+
 	ui.Effect(func() {
 		ai := a.accentIdx.Get()
 		tm := a.themeMode.Get()
-		c.SetThemes(tokLightTheme(ai), tokDarkTheme(ai))
+		prefs := c.Preferences()
+		light := tokLightTheme(ai, prefs)
+		dark := tokDarkTheme(ai, prefs)
+		c.SetThemes(light, dark)
+		if a.setAppTheme != nil {
+			a.setAppTheme(tm)
+			c.SetTheme(nil)
+			return
+		}
 		switch tm {
 		case 1:
-			c.SetTheme(tokDarkTheme(ai))
+			c.SetTheme(dark)
 		case 2:
-			c.SetTheme(tokLightTheme(ai))
+			c.SetTheme(light)
 		default:
 			c.SetTheme(nil)
 		}
@@ -286,10 +345,6 @@ func (a *app) renderView(standalone bool) {
 
 	ui.Shortcut(ui.Cmd, ui.KeyK, a.toggleSearch)
 	ui.Shortcut(0, ui.KeyEscape, func() {
-		if a.accentPickerOpen.Peek() {
-			a.accentPickerOpen.Set(false)
-			return
-		}
 		if a.previewOpen.Peek() {
 			a.previewOpen.Set(false)
 			return
@@ -306,7 +361,6 @@ func (a *app) renderView(standalone bool) {
 	ui.Shortcut(ui.Cmd, ui.KeyR, a.refresh)
 	ui.Shortcut(ui.Cmd, ui.KeyQ, a.quit)
 
-	vibrant := c.Vibrancy()
 	rootStyle := s.Of(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
@@ -317,25 +371,31 @@ func (a *app) renderView(standalone bool) {
 				pad = s.Padding(12, 15)
 				gap = s.Gap(9)
 			}
-			radius := s.Radius(20)
+			radius := s.Radius(22)
 			if standalone && vibrant.Get() {
 				radius = s.Radius(0)
 			}
-			if vibrant.Get() {
+			if glassActive() {
 				return s.Of(pad, gap, radius, s.Background(s.Transparent), s.BorderWidth(0))
 			}
 			return s.Of(pad, gap, radius, s.Background(colRootBg), s.BorderWidth(1), s.BorderColor(colRootBorder))
 		}),
 	)
-	cardStyle := s.Of(
+
+	plateStyle := s.Of(
 		s.Width(s.Fill),
-		s.Background(colCardBg),
+		s.Radius(14),
 		s.BorderWidth(1),
-		s.BorderColor(colCardBorder),
-		s.Radius(12.5),
-		s.Padding(11, 13),
-		s.Gap(6.5),
+		s.Padding(10, 12),
+		s.Gap(6),
+		s.Dynamic(func() s.Attr {
+			if glassActive() {
+				return s.Of(s.Background(colGlassPlateBg), s.BorderColor(colGlassPlateBorder))
+			}
+			return s.Of(s.Background(colOpaquePlateBg), s.BorderColor(colOpaquePlateBorder))
+		}),
 	)
+
 	mutedText := s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 	cardTitle := s.Of(s.FontSize(12.5), s.FontWeight(s.Semibold))
 	numAttr := s.FontFeatures("tnum")
@@ -351,30 +411,34 @@ func (a *app) renderView(standalone bool) {
 			}).
 			Style(
 				s.Shrink(0),
-				s.Radius(8.5),
+				s.Radius(999),
 				s.BorderWidth(1),
-				s.Padding(4, 9.5),
+				s.Padding(3.5, 9),
 				s.Cursor(s.CursorPointer),
 				s.Dynamic(func() s.Attr {
 					if a.searchOpen.Get() {
 						acc := getAccentPreset(a.accentIdx.Get()).Accent
 						return s.Of(
 							s.Background(acc.Alpha(0.16)),
-							s.BorderColor(acc.Alpha(0.45)),
+							s.BorderColor(acc.Alpha(0.42)),
 							s.TextColor(acc),
 						)
 					}
+					border := colOpaquePlateBorder
+					if glassActive() {
+						border = colGlassPlateBorder
+					}
 					return s.Of(
 						s.Background(colPillTrack),
-						s.BorderColor(colCardBorder),
+						s.BorderColor(border),
 						s.TextColor(s.Palette.TextMuted),
-						s.Hover(s.Background(colGhostHover), s.BorderColor(colCardBorder), s.TextColor(s.Palette.Text)),
+						s.Hover(s.Background(colGhostHover), s.BorderColor(border), s.TextColor(s.Palette.Text)),
 					)
 				}),
 			).
 			OnClick(a.toggleSearch).
 			Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(5.5)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
 					ui.Icon(func() *ui.SVG {
 						if a.searchOpen.Get() {
 							return svgChart
@@ -387,11 +451,11 @@ func (a *app) renderView(standalone bool) {
 							return "统计"
 						}
 						return "搜索"
-					}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.SingleLine(true))
+					}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.SingleLine(true))
 
 					ui.Box().Style(
-						s.Radius(4.5),
-						s.Padding(1.5, 5),
+						s.Radius(999),
+						s.Padding(1, 5),
 						s.Background(colPillActive),
 					).Children(func() {
 						ui.Text(func() string {
@@ -399,14 +463,14 @@ func (a *app) renderView(standalone bool) {
 								return "Esc"
 							}
 							return "⌘K"
-						}).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), numAttr)
+						}).Style(s.FontSize(10), s.FontWeight(s.Semibold), numAttr)
 					})
 				})
 			})
 	}
 
 	ui.Column().Style(rootStyle).Children(func() {
-		// Sticky Header adapts cleanly between Compact popover and Comfortable standalone window.
+		// Slim Sticky Header (3 controls: Search, Refresh, Layout — settings live in tray right-click menu).
 		ui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
 			ui.Row().DragWindow().Style(
 				s.Width(s.Fill),
@@ -415,39 +479,34 @@ func (a *app) renderView(standalone bool) {
 				s.Dynamic(func() s.Attr {
 					bar := titleBar.Get()
 					if bar.Left <= 0 {
-						return s.Padding(0, 0, 0, 5)
+						return s.Padding(0, 0, 0, 1)
 					}
 					padH := float32(13)
 					if isComfy() {
 						padH = 15
 					}
-					leftInset := max(float32(0), bar.Left-padH+6)
+					leftInset := max(float32(0), bar.Left-padH+4)
 					return s.Padding(0, 0, 0, leftInset)
 				}),
 			).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(6.5)).Children(func() {
-					ui.Box().Style(
-						s.Width(8.5),
-						s.Height(8.5),
-						s.Radius(2.8),
-						s.Dynamic(func() s.Attr {
-							acc := getAccentPreset(a.accentIdx.Get()).Accent
-							return s.Of(
-								s.Background(acc),
-								s.Shadow(s.BoxShadow{Blur: 4, Spread: 0, Color: acc.Alpha(0.38)}),
-							)
-						}),
+				ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+					ui.Image(func() ui.ImageSource {
+						return appIconBitmap(c.Theme().Dark)
+					}).Label("TokBar 图标").Style(
+						s.Width(22),
+						s.Height(22),
+						s.Shrink(0),
 					)
-					ui.Text("TokBar").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.LetterSpacing(-0.1))
+					ui.Text("TokBar").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.LetterSpacing(-0.15))
 				})
 
 				ui.Spacer()
 
-				// In Compact, place [🔍 搜索 ⌘K] right in the top bar; in Comfortable, place it inline with client strip.
-				ui.Show(func() bool { return !isComfy() }, renderSearchPill)
+				renderSearchPill()
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
 					accentColorFn := func() s.Color { return getAccentPreset(a.accentIdx.Get()).Accent }
+					ghostIconButton("刷新数据", "刷新 (⌘R)", svgRefresh, a.scanningSig.Get, nil, accentColorFn, a.refresh)
 					ghostIconButton("切换布局", func() string {
 						if isComfy() {
 							return "切回菜单栏紧凑卡片"
@@ -468,474 +527,329 @@ func (a *app) renderView(standalone bool) {
 							a.setLayout(next)
 						}
 					})
-					ghostIconButton("刷新数据", "刷新 (⌘R)", svgRefresh, a.scanningSig.Get, nil, accentColorFn, a.refresh)
-					ui.Button("").
-						Label("切换主题色").
-						Tooltip(func() string {
-							return "主题色：" + getAccentPreset(a.accentIdx.Get()).Name
-						}).
-						Style(
-							s.Width(28),
-							s.Height(28),
-							s.Padding(0),
-							s.Radius(7.5),
-							s.BorderWidth(0),
-							s.Align(s.Center),
-							s.Justify(s.Center),
-							s.Cursor(s.CursorPointer),
-							s.Dynamic(func() s.Attr {
-								acc := getAccentPreset(a.accentIdx.Get()).Accent
-								if a.accentPickerOpen.Get() {
-									return s.Background(acc.Alpha(0.18))
-								}
-								return s.Of(s.Background(s.Transparent), s.Hover(s.Background(colGhostHover)))
-							}),
-						).
-						OnClick(func() {
-							a.accentPickerOpen.Set(!a.accentPickerOpen.Peek())
-						}).
-						Children(func() {
-							ui.Box().Style(
-								s.Width(11),
-								s.Height(11),
-								s.Radius(6),
-								s.Dynamic(func() s.Attr {
-									acc := getAccentPreset(a.accentIdx.Get()).Accent
-									return s.Of(
-										s.Background(acc),
-										s.BorderWidth(1.5),
-										s.BorderColor(s.RGBA(255, 255, 255, 0.72)),
-									)
-								}),
-							)
-						})
-					ghostIconButton("切换主题", func() string {
-						switch a.themeMode.Get() {
-						case 1:
-							return "当前：深色主题（点击切换）"
-						case 2:
-							return "当前：浅色主题（点击切换）"
-						default:
-							return "当前：跟随系统（点击切换）"
-						}
-					}, func() *ui.SVG {
-						switch a.themeMode.Get() {
-						case 1:
-							return svgMoon
-						case 2:
-							return svgSun
-						default:
-							return svgAuto
-						}
-					}, nil, nil, accentColorFn, func() {
-						a.themeMode.Update(func(v int) int { return (v + 1) % 3 })
-						if a.savePrefs != nil {
-							a.savePrefs()
-						}
-					})
-					ghostIconButton("切换 Dock 图标", func() string {
-						if a.showDock.Get() {
-							return "隐藏 Dock 图标"
-						}
-						return "在 Dock 显示图标"
-					}, svgDock, nil, a.showDock.Get, accentColorFn, func() {
-						next := !a.showDock.Peek()
-						a.showDock.Set(next)
-						if a.setDock != nil {
-							a.setDock(next)
-						}
-					})
 				})
 			})
 
-			// Row 2: Client Switcher (plus inline Search pill in Comfortable wide layout)
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-				a.sourcePillStrip(chartLayoutMode)
-				ui.Show(isComfy, func() {
-					ui.Spacer()
-					renderSearchPill()
-				})
-			})
-
-			// Optional Row 3: Inline Accent Theme Color Picker
-			ui.Show(a.accentPickerOpen.Get, func() {
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Align(s.Center),
-					s.Gap(8),
-					s.Background(colCardBg),
-					s.BorderWidth(1),
-					s.BorderColor(colCardBorder),
-					s.Radius(10),
-					s.Padding(6, 10),
-				).Children(func() {
-					ui.Text("主题色").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-						for i, preset := range accentPresets {
-							idx := i
-							p := preset
-							ui.Button("").
-								Label("主题色 " + p.Name).
-								Tooltip(p.Name).
-								Style(
-									s.Width(20),
-									s.Height(20),
-									s.Padding(0),
-									s.Radius(10),
-									s.Align(s.Center),
-									s.Justify(s.Center),
-									s.Cursor(s.CursorPointer),
-									s.Dynamic(func() s.Attr {
-										if a.accentIdx.Get() == idx {
-											return s.Of(
-												s.Background(p.Accent.Alpha(0.20)),
-												s.BorderWidth(1.5),
-												s.BorderColor(p.Accent),
-											)
-										}
-										return s.Of(
-											s.Background(s.Transparent),
-											s.BorderWidth(1),
-											s.BorderColor(s.Transparent),
-											s.Hover(s.Background(colGhostHover)),
-										)
-									}),
-								).
-								OnClick(func() {
-									a.accentIdx.Set(idx)
-									if a.savePrefs != nil {
-										a.savePrefs()
-									}
-								}).
-								Children(func() {
-									ui.Box().Style(s.Width(11), s.Height(11), s.Radius(6), s.Background(p.Accent))
-								})
-						}
-					})
-					ui.Spacer()
-					ui.Text(func() string {
-						return getAccentPreset(a.accentIdx.Get()).Name
-					}).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-				})
-			})
+			// Row 2: Capsule Client Switcher
+			a.sourcePillStrip(chartLayoutMode)
 		})
-
-		// Subtle divider only when stats content scrolls beneath the sticky header
-		ui.Box().Style(
-			s.Width(s.Fill),
-			s.Height(1),
-			s.Dynamic(func() s.Attr {
-				if !a.searchOpen.Get() && statsScroll.Y() > 4 {
-					return s.Background(colHairline)
-				}
-				return s.Background(s.Transparent)
-			}),
-		)
 
 		// Main body switches between Cmd+K Search & Whole-Body Scrollable Stats Dashboard
 		ui.Show(
 			a.searchOpen.Get,
 			func() {
 				ui.Show(isActiveWindow, func() {
-					a.searchPanelView(c, isComfy, cardStyle, mutedText, numAttr, &searchInputEl)
+					a.searchPanelView(c, isComfy, glassActive, plateStyle, mutedText, numAttr, &searchInputEl)
 				})
 			},
 			func() {
-				ui.ScrollView().
-					Scrollbars(false).
-					TrackScroll(statsScroll).
-					Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).
-					Children(func() {
-						ui.Show(
-							isComfy,
-							// ======================== COMFORTABLE (780 x 700, 2-Column) ========================
-							func() {
-								ui.Column().Style(s.Width(s.Fill), s.Gap(9)).Children(func() {
-							// 1. Wide Hero Card
-							heroCard := ui.Column().Style(
-								cardStyle,
-								s.Padding(11, 14),
-								s.Gap(7),
-								s.Dynamic(func() s.Attr {
-									return ui.GradientFill(heroGradient(c.Theme().Dark, a.accentIdx.Get()))
-								}),
-							)
-							heroCard.Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-									ui.Text(func() string {
-										return sourceHeaderCaption(a.currentSourceKey())
-									}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-									ui.Spacer()
-									pillGroup(a.rangeIdx, []pillOption{
-										{Label: "今天"}, {Label: "7天"}, {Label: "30天"}, {Label: "90天"}, {Label: "全部"},
-									}, true)
-								})
+				ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+					ui.ScrollView().
+						Scrollbars(false).
+						TrackScroll(statsScroll).
+						Style(s.Width(s.Fill), s.Height(s.Fill)).
+						Children(func() {
+							ui.Show(
+								isComfy,
+								// ======================== COMFORTABLE (824 x 736, 2-Column) ========================
+								func() {
+									ui.Column().Style(s.Width(s.Fill), s.Gap(9)).Children(func() {
+										// 1. Clean Hero Glass Plate (no orange wash on glass)
+										ui.Column().Style(plateStyle, s.Padding(12, 14), s.Gap(7)).Children(func() {
+											ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+												ui.Text(func() string {
+													return sourceHeaderCaption(a.currentSourceKey())
+												}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+												ui.Spacer()
+												pillGroup(a.rangeIdx, []pillOption{
+													{Label: "今天"}, {Label: "7天"}, {Label: "30天"}, {Label: "90天"}, {Label: "全部"},
+												}, true)
+											})
 
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.End), s.Gap(10)).Children(func() {
-									ui.Text(func() string {
-										return stats.CompactTokens(a.currentSummary().Total)
-									}).Style(s.FontSize(25), s.FontWeight(s.Bold), s.LineHeight(1.05), s.LetterSpacing(-0.4), numAttr)
-									ui.Spacer()
-									ui.Text(func() string {
-										sum := a.currentSummary()
-										if sum.From == "" {
-											return ""
-										}
-										return fmt.Sprintf("%s — %s", sum.From, sum.To)
-									}).Style(mutedText, numAttr, s.Padding(0, 0, 2, 0))
-								})
+											ui.Row().Style(s.Width(s.Fill), s.Align(s.End), s.Gap(10)).Children(func() {
+												ui.Text(func() string {
+													return stats.CompactTokens(summaryMemo.Get().Total)
+												}).Style(s.FontSize(27), s.FontWeight(s.Bold), s.LineHeight(1.05), s.LetterSpacing(-0.5), numAttr)
+												ui.Spacer()
+												ui.Text(func() string {
+													sum := summaryMemo.Get()
+													if sum.From == "" {
+														return ""
+													}
+													return fmt.Sprintf("%s — %s", sum.From, sum.To)
+												}).Style(mutedText, numAttr, s.Padding(0, 0, 2, 0))
+											})
 
-								ui.Show(func() bool { return a.currentSourceKey() == stats.SourceAll }, func() {
-									ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.GapX(11), s.GapY(4)).Children(func() {
-										for _, sk := range stats.AllSourceKeys[1:] {
-											srcKey := sk
-											ui.Show(func() bool { return a.summaryForSource(srcKey).Total > 0 }, func() {
-												sourceBadge(sourceLabel(srcKey), sourceColor(srcKey), func() string {
-													return stats.CompactTokens(a.summaryForSource(srcKey).Total)
+											ui.Show(func() bool { return a.currentSourceKey() == stats.SourceAll }, func() {
+												ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.GapX(11), s.GapY(4)).Children(func() {
+													for _, sk := range stats.AllSourceKeys[1:] {
+														srcKey := sk
+														ui.Show(func() bool { return a.summaryForSource(srcKey).Total > 0 }, func() {
+															sourceBadge(sourceLabel(srcKey), sourceColor(srcKey), func() string {
+																return stats.CompactTokens(a.summaryForSource(srcKey).Total)
+															})
+														})
+													}
 												})
 											})
-										}
-									})
-								})
 
-								compositionBar(a.currentSummary)
+											compositionBar(summaryMemo.Get, summaryPeek)
 
-								ui.Text(func() string {
-									sum := a.currentSummary()
-									if sum.Total == 0 {
-										return "暂无数据"
-									}
-									if sum.TotalOnly > 0 && sum.Input+sum.CacheRead == 0 {
-										return fmt.Sprintf("归档 %s · 解包中…", stats.CompactTokens(sum.TotalOnly))
-									}
-									base := fmt.Sprintf("缓存 %s · 输入 %s · 输出 %s",
-										stats.CompactTokens(sum.CacheRead),
-										stats.CompactTokens(sum.Input),
-										stats.CompactTokens(sum.Output),
-									)
-									if sum.TotalOnly > 0 {
-										base += fmt.Sprintf(" · 归档 %s", stats.CompactTokens(sum.TotalOnly))
-									}
-									return base
-								}).Style(mutedText, numAttr, s.SingleLine(true))
+											ui.Text(func() string {
+												sum := summaryMemo.Get()
+												if sum.Total == 0 {
+													return "暂无数据"
+												}
+												if sum.TotalOnly > 0 && sum.Input+sum.CacheRead == 0 {
+													return fmt.Sprintf("归档 %s · 解包中…", stats.CompactTokens(sum.TotalOnly))
+												}
+												base := fmt.Sprintf("缓存 %s · 输入 %s · 输出 %s",
+													stats.CompactTokens(sum.CacheRead),
+													stats.CompactTokens(sum.Input),
+													stats.CompactTokens(sum.Output),
+												)
+												if sum.TotalOnly > 0 {
+													base += fmt.Sprintf(" · 归档 %s", stats.CompactTokens(sum.TotalOnly))
+												}
+												return base
+											}).Style(mutedText, numAttr, s.SingleLine(true))
 
-								ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(colHairline))
+											ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(colHairline))
 
-								ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-									heroMetric("缓存命中", func() string {
-										sum := a.currentSummary()
-										if sum.Input+sum.CacheRead == 0 {
-											return "—"
-										}
-										return fmt.Sprintf("%.1f%%", sum.CacheHitRate)
-									}, func() string {
-										sum := a.currentSummary()
-										if sum.BusiestDay == "" {
-											return "—"
-										}
-										return fmt.Sprintf("峰值 %s", sum.BusiestDay[5:])
-									})
+											ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+												heroMetric("缓存命中", func() string {
+													sum := summaryMemo.Get()
+													if sum.Input+sum.CacheRead == 0 {
+														return "—"
+													}
+													return fmt.Sprintf("%.1f%%", sum.CacheHitRate)
+												}, func() string {
+													sum := summaryMemo.Get()
+													if sum.BusiestDay == "" {
+														return "—"
+													}
+													return fmt.Sprintf("峰值 %s", sum.BusiestDay[5:])
+												})
 
-									heroMetric("活跃会话", func() string {
-										return stats.FormatNumber(int64(a.currentSummary().Sessions))
-									}, func() string {
-										return fmt.Sprintf("%s 次", stats.FormatNumber(int64(a.currentSummary().Responses)))
-									})
+												heroMetric("活跃会话", func() string {
+													return stats.FormatNumber(int64(summaryMemo.Get().Sessions))
+												}, func() string {
+													return fmt.Sprintf("%s 次", stats.FormatNumber(int64(summaryMemo.Get().Responses)))
+												})
 
-									heroMetric("活跃天数", func() string {
-										return fmt.Sprintf("%d 天", a.currentSummary().ActiveDays)
-									}, func() string {
-										sum := a.currentSummary()
-										if sum.BusiestTokens == 0 {
-											return "—"
-										}
-										return "峰 " + stats.CompactTokens(sum.BusiestTokens)
-									})
+												heroMetric("活跃天数", func() string {
+													return fmt.Sprintf("%d 天", summaryMemo.Get().ActiveDays)
+												}, func() string {
+													sum := summaryMemo.Get()
+													if sum.BusiestTokens == 0 {
+														return "—"
+													}
+													return "峰 " + stats.CompactTokens(sum.BusiestTokens)
+												})
 
-									heroMetric("连续活跃", func() string {
-										return fmt.Sprintf("%d 天", a.currentSummary().LongestStreak)
-									}, func() string {
-										return fmt.Sprintf("当前 %d 天", a.currentSummary().CurrentStreak)
-									})
-								})
-							})
-
-							// 2 & 3. Side-by-Side Heatmap + Daily Trend
-							chartCardStyle := s.Of(cardStyle, s.Grow(1), s.MinWidth(0), s.Padding(10, 12), s.Gap(6))
-							ui.Row().Style(s.Width(s.Fill), s.Align(s.Stretch), s.Gap(9)).Children(func() {
-								ui.Column().Style(chartCardStyle).Children(func() {
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-										ui.Text("活跃热力").Style(cardTitle)
-										ui.Spacer()
-										pillGroup(a.heatMetric, []pillOption{{Label: "Token"}, {Label: "次数"}}, true)
-										pillGroup(a.heatMode, []pillOption{{Label: "日历"}, {Label: "时段"}}, true)
-									})
-
-									heatmapChart(c, a.currentSourceSnapshot, a.currentSummary, a.sourceIdx, a.heatMetric, a.heatMode, chartLayoutMode, a.accentIdx, a.heatHover)
-
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-										ui.Text(func() string {
-											if h := a.heatHover.Get(); h != "" {
-												return h
-											}
-											if a.heatMode.Get() == 0 {
-												return "近 22 周"
-											}
-											return "星期 × 时段"
-										}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-										heatmapLegend(c, a.currentSourceKey, a.accentIdx)
-									})
-								})
-
-								ui.Column().Style(chartCardStyle).Children(func() {
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-										ui.Text("每日趋势").Style(cardTitle)
-										ui.Spacer()
-										pillGroup(a.trendMode, []pillOption{{Label: "柱状"}, {Label: "曲线"}}, true)
-									})
-
-									dailyStackedChart(c, a.currentSummary, a.sourceIdx, a.trendMode, chartLayoutMode, a.accentIdx, a.dailyHover)
-
-									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-										ui.Text(func() string {
-											if h := a.dailyHover.Get(); h != "" {
-												return h
-											}
-											return fmt.Sprintf("%d 天有记录", len(a.currentSummary().Days))
-										}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-										trendLegend(a.trendMode, a.accentIdx)
-									})
-								})
-							})
-
-							// 4. Models List (flows inside whole-body ScrollView)
-							modelsCard(a, cardStyle, mutedText, numAttr, false)
-						})
-					},
-					// ======================== COMPACT (404 x 570, Slim Vertical Card) ========================
-					func() {
-						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-							// 1. Sleek Compact Hero Card
-							heroCard := ui.Column().Style(
-								cardStyle,
-								s.Padding(8, 10),
-								s.Gap(4.5),
-								s.Dynamic(func() s.Attr {
-									return ui.GradientFill(heroGradient(c.Theme().Dark, a.accentIdx.Get()))
-								}),
-							)
-							heroCard.Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-									ui.Text(func() string {
-										return sourceHeaderCaption(a.currentSourceKey())
-									}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-									ui.Spacer()
-									pillGroup(a.rangeIdx, []pillOption{
-										{Label: "今天"}, {Label: "7天"}, {Label: "30天"}, {Label: "90天"}, {Label: "全部"},
-									}, true)
-								})
-
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.End), s.Gap(8)).Children(func() {
-									ui.Text(func() string {
-										return stats.CompactTokens(a.currentSummary().Total)
-									}).Style(s.FontSize(22), s.FontWeight(s.Bold), s.LineHeight(1.05), s.LetterSpacing(-0.4), numAttr)
-
-									ui.Spacer()
-
-									ui.Text(func() string {
-										sum := a.currentSummary()
-										if sum.Input+sum.CacheRead > 0 {
-											return fmt.Sprintf("命中 %.1f%% · %s 次", sum.CacheHitRate, stats.FormatNumber(int64(sum.Responses)))
-										}
-										return fmt.Sprintf("%s 次", stats.FormatNumber(int64(sum.Responses)))
-									}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), numAttr, s.Padding(0, 0, 1.5, 0))
-								})
-
-								compositionBar(a.currentSummary)
-
-								ui.Text(func() string {
-									sum := a.currentSummary()
-									if sum.Total == 0 {
-										return "暂无数据"
-									}
-									return fmt.Sprintf("%s 会话 · %d 天 · 连续 %d 天",
-										stats.FormatNumber(int64(sum.Sessions)),
-										sum.ActiveDays,
-										sum.LongestStreak,
-									)
-								}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), numAttr, s.SingleLine(true))
-							})
-
-							// 2. Single Switchable Chart Card (热力 / 趋势)
-							ui.Column().Style(cardStyle, s.Padding(8, 10), s.Gap(5)).Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-									pillGroup(a.compactChartTab, []pillOption{{Label: "热力"}, {Label: "趋势"}}, true)
-									ui.Spacer()
-									ui.Show(
-										func() bool { return a.compactChartTab.Get() == 0 },
-										func() {
-											ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-												pillGroup(a.heatMetric, []pillOption{{Label: "Token"}, {Label: "次数"}}, true)
-												pillGroup(a.heatMode, []pillOption{{Label: "日历"}, {Label: "时段"}}, true)
+												heroMetric("连续活跃", func() string {
+													return fmt.Sprintf("%d 天", summaryMemo.Get().LongestStreak)
+												}, func() string {
+													return fmt.Sprintf("当前 %d 天", summaryMemo.Get().CurrentStreak)
+												})
 											})
-										},
-										func() {
-											pillGroup(a.trendMode, []pillOption{{Label: "柱状"}, {Label: "曲线"}}, true)
-										},
-									)
-								})
-
-								ui.Show(
-									func() bool { return a.compactChartTab.Get() == 0 },
-									func() {
-										heatmapChart(c, a.currentSourceSnapshot, a.currentSummary, a.sourceIdx, a.heatMetric, a.heatMode, chartLayoutMode, a.accentIdx, a.heatHover)
-										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-											ui.Text(func() string {
-												if h := a.heatHover.Get(); h != "" {
-													return h
-												}
-												if a.heatMode.Get() == 0 {
-													return "近 22 周"
-												}
-												return "星期 × 时段"
-											}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-											heatmapLegend(c, a.currentSourceKey, a.accentIdx)
 										})
-									},
-									func() {
-										dailyStackedChart(c, a.currentSummary, a.sourceIdx, a.trendMode, chartLayoutMode, a.accentIdx, a.dailyHover)
-										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-											ui.Text(func() string {
-												if h := a.dailyHover.Get(); h != "" {
-													return h
-												}
-												return fmt.Sprintf("%d 天有记录", len(a.currentSummary().Days))
-											}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-											trendLegend(a.trendMode, a.accentIdx)
-										})
-									},
-								)
-							})
 
-							// 3. Models Breakdown Card (flows inside whole-body ScrollView)
-							modelsCard(a, cardStyle, mutedText, numAttr, true)
+										// 2 & 3. Side-by-Side Heatmap + Daily Trend
+										chartCardStyle := s.Of(plateStyle, s.Grow(1), s.MinWidth(0), s.Padding(10, 12), s.Gap(6))
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Stretch), s.Gap(9)).Children(func() {
+											ui.Column().Style(chartCardStyle).Children(func() {
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+													ui.Text("活跃热力").Style(cardTitle)
+													ui.Spacer()
+													pillGroup(a.heatMetric, []pillOption{{Label: "Token"}, {Label: "次数"}}, true)
+													pillGroup(a.heatMode, []pillOption{{Label: "日历"}, {Label: "时段"}}, true)
+												})
+
+												heatmapChart(
+													c, a.snapSig,
+													srcSnapMemo.Get, srcSnapPeek,
+													summaryMemo.Get, summaryPeek,
+													a.sourceIdx, a.rangeIdx, a.heatMetric, a.heatMode, chartLayoutMode, a.accentIdx, a.heatHover,
+												)
+
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+													ui.Text(func() string {
+														if h := a.heatHover.Get(); h != "" {
+															return h
+														}
+														if a.heatMode.Get() == 0 {
+															return "近 22 周"
+														}
+														return "星期 × 时段"
+													}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+													heatmapLegend(c, a.currentSourceKey, a.accentIdx)
+												})
+											})
+
+											ui.Column().Style(chartCardStyle).Children(func() {
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+													ui.Text("每日趋势").Style(cardTitle)
+													ui.Spacer()
+													pillGroup(a.trendMode, []pillOption{{Label: "柱状"}, {Label: "曲线"}}, true)
+												})
+
+												dailyStackedChart(
+													c, a.snapSig,
+													summaryMemo.Get, summaryPeek,
+													a.sourceIdx, a.rangeIdx, a.trendMode, chartLayoutMode, a.accentIdx, a.dailyHover,
+												)
+
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+													ui.Text(func() string {
+														if h := a.dailyHover.Get(); h != "" {
+															return h
+														}
+														return fmt.Sprintf("%d 天有记录", len(summaryMemo.Get().Days))
+													}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+													trendLegend(a.trendMode, a.accentIdx)
+												})
+											})
+										})
+
+										// 4. Models List (Top 15 + expand toggle, live reactive rows)
+										modelsCard(a, summaryMemo.Get, plateStyle, mutedText, numAttr, false)
+									})
+								},
+								// ======================== COMPACT (436 x 612, Slim Vertical Card) ========================
+								func() {
+									ui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
+										// 1. Sleek Compact Hero Plate
+										ui.Column().Style(plateStyle, s.Padding(9, 11), s.Gap(5)).Children(func() {
+											ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+												ui.Text(func() string {
+													return sourceHeaderCaption(a.currentSourceKey())
+												}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+												ui.Spacer()
+												pillGroup(a.rangeIdx, []pillOption{
+													{Label: "今天"}, {Label: "7天"}, {Label: "30天"}, {Label: "90天"}, {Label: "全部"},
+												}, true)
+											})
+
+											ui.Row().Style(s.Width(s.Fill), s.Align(s.End), s.Gap(8)).Children(func() {
+												ui.Text(func() string {
+													return stats.CompactTokens(summaryMemo.Get().Total)
+												}).Style(s.FontSize(25), s.FontWeight(s.Bold), s.LineHeight(1.05), s.LetterSpacing(-0.5), numAttr)
+
+												ui.Spacer()
+
+												ui.Text(func() string {
+													sum := summaryMemo.Get()
+													if sum.Input+sum.CacheRead > 0 {
+														return fmt.Sprintf("命中 %.1f%% · %s 次", sum.CacheHitRate, stats.FormatNumber(int64(sum.Responses)))
+													}
+													return fmt.Sprintf("%s 次", stats.FormatNumber(int64(sum.Responses)))
+												}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), numAttr, s.Padding(0, 0, 2, 0))
+											})
+
+											compositionBar(summaryMemo.Get, summaryPeek)
+
+											ui.Text(func() string {
+												sum := summaryMemo.Get()
+												if sum.Total == 0 {
+													return "暂无数据"
+												}
+												return fmt.Sprintf("%s 会话 · %d 天 · 连续 %d 天",
+													stats.FormatNumber(int64(sum.Sessions)),
+													sum.ActiveDays,
+													sum.LongestStreak,
+												)
+											}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), numAttr, s.SingleLine(true))
+										})
+
+										// 2. Single Switchable Chart Plate (热力 / 趋势)
+										ui.Column().Style(plateStyle, s.Padding(9, 11), s.Gap(5.5)).Children(func() {
+											ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+												pillGroup(a.compactChartTab, []pillOption{{Label: "热力"}, {Label: "趋势"}}, true)
+												ui.Spacer()
+												ui.Show(
+													func() bool { return a.compactChartTab.Get() == 0 },
+													func() {
+														ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+															pillGroup(a.heatMetric, []pillOption{{Label: "Token"}, {Label: "次数"}}, true)
+															pillGroup(a.heatMode, []pillOption{{Label: "日历"}, {Label: "时段"}}, true)
+														})
+													},
+													func() {
+														pillGroup(a.trendMode, []pillOption{{Label: "柱状"}, {Label: "曲线"}}, true)
+													},
+												)
+											})
+
+											ui.Show(
+												func() bool { return a.compactChartTab.Get() == 0 },
+												func() {
+													heatmapChart(
+														c, a.snapSig,
+														srcSnapMemo.Get, srcSnapPeek,
+														summaryMemo.Get, summaryPeek,
+														a.sourceIdx, a.rangeIdx, a.heatMetric, a.heatMode, chartLayoutMode, a.accentIdx, a.heatHover,
+													)
+													ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+														ui.Text(func() string {
+															if h := a.heatHover.Get(); h != "" {
+																return h
+															}
+															if a.heatMode.Get() == 0 {
+																return "近 22 周"
+															}
+															return "星期 × 时段"
+														}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+														heatmapLegend(c, a.currentSourceKey, a.accentIdx)
+													})
+												},
+												func() {
+													dailyStackedChart(
+														c, a.snapSig,
+														summaryMemo.Get, summaryPeek,
+														a.sourceIdx, a.rangeIdx, a.trendMode, chartLayoutMode, a.accentIdx, a.dailyHover,
+													)
+													ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+														ui.Text(func() string {
+															if h := a.dailyHover.Get(); h != "" {
+																return h
+															}
+															return fmt.Sprintf("%d 天有记录", len(summaryMemo.Get().Days))
+														}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), numAttr, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+														trendLegend(a.trendMode, a.accentIdx)
+													})
+												},
+											)
+										})
+
+										// 3. Models Breakdown Plate
+										modelsCard(a, summaryMemo.Get, plateStyle, mutedText, numAttr, true)
+									})
+								},
+							)
 						})
-					},
-				)
-					})
-			},
-		)
 
-		// Subtle bottom divider when scrollable content continues below fold
-		ui.Box().Style(
-			s.Width(s.Fill),
-			s.Height(1),
-			s.Dynamic(func() s.Attr {
-				if !a.searchOpen.Get() && statsScroll.MaxY() > 4 && statsScroll.Y() < statsScroll.MaxY()-4 {
-					return s.Background(colHairline)
-				}
-				return s.Background(s.Transparent)
-			}),
+					// Soft macOS 26 scroll edges (gradient-only: zero backdrop readback, keeps framebufferOnly=1).
+					ui.Show(func() bool { return statsScroll.Y() > 4 }, func() {
+						ui.Box().Style(
+							s.Position(s.Absolute),
+							s.Top(0),
+							s.Left(0),
+							s.Right(0),
+							s.Height(14),
+						).Material(glass.ScrollEdge{Hard: false})
+					})
+					ui.Show(func() bool { return statsScroll.MaxY() > 4 && statsScroll.Y() < statsScroll.MaxY()-4 }, func() {
+						ui.Box().Style(
+							s.Position(s.Absolute),
+							s.Bottom(0),
+							s.Left(0),
+							s.Right(0),
+							s.Height(14),
+						).Material(glass.ScrollEdge{Hard: false, Bottom: true})
+					})
+				})
+			},
 		)
 
 		// Quiet Footer
@@ -960,15 +874,16 @@ func (a *app) renderView(standalone bool) {
 					stats.FormatNumber(int64(snap.ActiveDBCount)),
 					snap.ScanDuration.Milliseconds(),
 				)
-			}).Style(mutedText, s.Grow(1), s.MinWidth(0), s.SingleLine(true), numAttr, s.Padding(0, 0, 0, 5))
+			}).Style(mutedText, s.Grow(1), s.MinWidth(0), s.SingleLine(true), numAttr, s.Padding(0, 0, 0, 4))
 
 			ui.Button("退出").Label("退出应用").Style(
 				s.Background(s.Transparent),
 				s.BorderWidth(0),
 				s.TextColor(s.Palette.TextMuted),
 				s.FontSize(11.5),
-				s.Padding(2.5, 6),
-				s.Radius(6),
+				s.Padding(2.5, 7),
+				s.Radius(999),
+				s.Cursor(s.CursorPointer),
 				s.Hover(s.Background(colGhostHover), s.TextColor(s.Palette.Text)),
 			).OnClick(a.quit)
 		})
@@ -1075,45 +990,97 @@ func trendLegend(trendMode *ui.Signal[int], accentIdx *ui.Signal[int]) {
 	)
 }
 
-func modelsCard(a *app, cardStyle, mutedText, numAttr s.Attr, compact bool) {
+type modelRowIdentity struct {
+	Key    string
+	Source stats.SourceKey
+	Model  string
+}
+
+func modelRowIdentitiesEqual(x, y []modelRowIdentity) bool {
+	if len(x) != len(y) {
+		return false
+	}
+	for i := range x {
+		if x[i] != y[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func modelsCard(
+	a *app,
+	summaryGet func() stats.RangeSummary,
+	plateStyle, mutedText, numAttr s.Attr,
+	compact bool,
+) {
 	pad := s.Padding(11, 13)
 	gap := s.Gap(7)
 	listGap := float32(7)
 	if compact {
-		pad = s.Padding(8, 10, 9, 10)
-		gap = s.Gap(5)
+		pad = s.Padding(8.5, 10.5, 9.5, 10.5)
+		gap = s.Gap(5.5)
 		listGap = 6
 	}
 
-	ui.Column().Style(cardStyle, pad, gap).Children(func() {
+	expanded := ui.NewSignal(false)
+
+	modelsMapMemo := ui.NewMemoFunc(func() map[string]stats.ModelUsage {
+		ms := summaryGet().Models
+		out := make(map[string]stats.ModelUsage, len(ms))
+		for _, m := range ms {
+			out[string(m.Source)+":"+m.Model] = m
+		}
+		return out
+	}, nil)
+
+	visibleRowsMemo := ui.NewMemoFunc(func() []modelRowIdentity {
+		ms := summaryGet().Models
+		limit := len(ms)
+		if !expanded.Get() && limit > defaultVisibleModels {
+			limit = defaultVisibleModels
+		}
+		out := make([]modelRowIdentity, limit)
+		for i := 0; i < limit; i++ {
+			m := ms[i]
+			out[i] = modelRowIdentity{
+				Key:    string(m.Source) + ":" + m.Model,
+				Source: m.Source,
+				Model:  m.Model,
+			}
+		}
+		return out
+	}, modelRowIdentitiesEqual)
+
+	ui.Column().Style(plateStyle, pad, gap).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Text("模型用量").Style(s.FontSize(12), s.FontWeight(s.Semibold))
 			ui.Spacer()
 			ui.Text(func() string {
-				sum := a.currentSummary()
+				sum := summaryGet()
 				return fmt.Sprintf("%d 模型 · %s 次", len(sum.Models), stats.FormatNumber(int64(sum.Responses)))
 			}).Style(mutedText, numAttr)
 		})
 
 		ui.Show(
-			func() bool { return len(a.currentSummary().Models) == 0 },
+			func() bool { return len(summaryGet().Models) == 0 },
 			func() {
 				ui.Text("暂无数据").Style(mutedText)
 			},
 			func() {
-				modelsMemo := ui.NewMemoFunc(func() []stats.ModelUsage {
-					return a.currentSummary().Models
-				}, nil)
-
 				ui.Column().Style(s.Width(s.Fill), s.Gap(listGap)).Children(func() {
-					ui.For(modelsMemo, func(m stats.ModelUsage) string { return string(m.Source) + ":" + m.Model }, func(m stats.ModelUsage) {
-						barColor := sourceColor(m.Source)
+					ui.For(visibleRowsMemo, func(it modelRowIdentity) string { return it.Key }, func(it modelRowIdentity) {
+						barColor := sourceColor(it.Source)
+						rowKey := it.Key
 						ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-								ui.Box().Style(s.Width(5.5), s.Height(5.5), s.Radius(3), s.Background(barColor))
-								ui.Text(m.Model).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.SingleLine(true))
+								ui.Show(func() bool { return a.currentSourceKey() == stats.SourceAll }, func() {
+									ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(barColor))
+								})
+								ui.Text(it.Model).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.SingleLine(true))
 								ui.Text(func() string {
-									tot := a.currentSummary().Total
+									m := modelsMapMemo.Get()[rowKey]
+									tot := summaryGet().Total
 									share := 0.0
 									if tot > 0 {
 										share = float64(m.Total()) / float64(tot) * 100
@@ -1126,20 +1093,24 @@ func modelsCard(a *app, cardStyle, mutedText, numAttr s.Attr, compact bool) {
 									}
 									return fmt.Sprintf("%.1f%% · %s 次", share, stats.FormatNumber(int64(m.Responses)))
 								}).Style(mutedText, numAttr)
-								ui.Text(stats.CompactTokens(m.Total())).Style(s.FontSize(12), s.FontWeight(s.Semibold), numAttr)
+								ui.Text(func() string {
+									m := modelsMapMemo.Get()[rowKey]
+									return stats.CompactTokens(m.Total())
+								}).Style(s.FontSize(12), s.FontWeight(s.Semibold), numAttr)
 							})
 							ui.Box().Style(
 								s.Width(s.Fill),
-								s.Height(3),
-								s.Radius(2),
+								s.Height(2.5),
+								s.Radius(1.5),
 								s.Background(colBarTrack),
 							).Children(func() {
 								ui.Box().Style(
 									s.Height(s.Fill),
-									s.Radius(2),
+									s.Radius(1.5),
 									s.Background(barColor),
 									s.Width(func() s.Length {
-										tot := a.currentSummary().Total
+										m := modelsMapMemo.Get()[rowKey]
+										tot := summaryGet().Total
 										if tot <= 0 {
 											return s.Percent(0)
 										}
@@ -1151,6 +1122,33 @@ func modelsCard(a *app, cardStyle, mutedText, numAttr s.Attr, compact bool) {
 									}),
 								)
 							})
+						})
+					})
+
+					ui.Show(func() bool { return len(summaryGet().Models) > defaultVisibleModels }, func() {
+						ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(2, 0, 0, 0)).Children(func() {
+							ui.Button("").
+								Label("展开或收起全部模型").
+								Style(
+									s.Background(colPillTrack),
+									s.BorderWidth(0),
+									s.Radius(999),
+									s.Padding(3.5, 11),
+									s.TextColor(s.Palette.TextMuted),
+									s.Cursor(s.CursorPointer),
+									s.Hover(s.Background(colGhostHover), s.TextColor(s.Palette.Text)),
+								).
+								OnClick(func() {
+									expanded.Set(!expanded.Peek())
+								}).
+								Children(func() {
+									ui.Text(func() string {
+										if expanded.Get() {
+											return "收起模型列表"
+										}
+										return fmt.Sprintf("展开全部 %d 个模型", len(summaryGet().Models))
+									}).Style(s.FontSize(11), s.FontWeight(s.Medium), numAttr)
+								})
 						})
 					})
 				})
@@ -1213,13 +1211,13 @@ func estimateSourcePillWidth(label string, hasDot bool, comfy bool) float32 {
 			textW += 6.9
 		}
 	}
-	padW := float32(11.0)
+	padW := float32(12.0)
 	if comfy {
-		padW = 14.0
+		padW = 15.0
 	}
 	dotW := float32(0)
 	if hasDot {
-		dotW = 9.0
+		dotW = 8.5
 	}
 	return textW + padW + dotW
 }
@@ -1281,8 +1279,8 @@ func packCollapsedSourcePills(all []sourcePillItem, selectedIdx int, comfy bool)
 	fullBudget := float32(394)
 	toggleReserve := float32(36)
 	if comfy {
-		fullBudget = 668
-		toggleReserve = 40
+		fullBudget = 768
+		toggleReserve = 42
 	}
 
 	var totalW float32
@@ -1393,8 +1391,7 @@ func (a *app) sourcePillStrip(layoutMode *ui.Signal[int]) {
 
 	ui.Row().Style(
 		s.Background(colPillTrack),
-		s.Radius(8.5),
-		s.Padding(3),
+		s.Padding(2.5),
 		s.Align(s.Center),
 		s.MinWidth(0),
 		s.Shrink(1),
@@ -1405,9 +1402,9 @@ func (a *app) sourcePillStrip(layoutMode *ui.Signal[int]) {
 				fillAttr = s.Width(s.Fill)
 			}
 			if st.expanded {
-				return s.Of(fillAttr, s.Wrap(true), s.GapX(2), s.GapY(3))
+				return s.Of(fillAttr, s.Radius(12), s.Wrap(true), s.GapX(2), s.GapY(3))
 			}
-			return s.Of(fillAttr, s.Wrap(false), s.Gap(1.5))
+			return s.Of(fillAttr, s.Radius(999), s.Wrap(false), s.Gap(1.5))
 		}),
 	).Children(func() {
 		ui.For(itemsMemo, func(it sourcePillItem) string { return string(it.Key) }, func(it sourcePillItem) {
@@ -1415,12 +1412,12 @@ func (a *app) sourcePillStrip(layoutMode *ui.Signal[int]) {
 				Label(it.Label).
 				Style(
 					s.BorderWidth(0),
-					s.Radius(6.5),
+					s.Radius(999),
 					s.Cursor(s.CursorPointer),
 					s.Dynamic(func() s.Attr {
-						pad := s.Padding(3.5, 7)
+						pad := s.Padding(3, 7.5)
 						if layoutMode.Get() == 0 {
-							pad = s.Padding(3.5, 5.5)
+							pad = s.Padding(3, 6)
 						}
 						if a.sourceIdx.Get() == it.Idx {
 							return s.Of(pad, s.Background(colPillActive), s.TextColor(s.Palette.Text))
@@ -1437,7 +1434,7 @@ func (a *app) sourcePillStrip(layoutMode *ui.Signal[int]) {
 				Children(func() {
 					ui.Row().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(3.5)).Children(func() {
 						if it.Dot.IsSet() {
-							ui.Box().Style(s.Width(5.5), s.Height(5.5), s.Radius(3), s.Background(it.Dot))
+							ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(it.Dot))
 						}
 						ui.Text(it.Label).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.SingleLine(true))
 					})
@@ -1471,18 +1468,18 @@ func (a *app) sourcePillStrip(layoutMode *ui.Signal[int]) {
 				}).
 				Style(
 					s.BorderWidth(0),
-					s.Radius(6.5),
+					s.Radius(999),
 					s.Cursor(s.CursorPointer),
 					s.Dynamic(func() s.Attr {
-						pad := s.Padding(3.5, 6.5)
+						pad := s.Padding(3, 6.5)
 						if layoutMode.Get() == 1 {
-							pad = s.Padding(3.5, 7.5)
+							pad = s.Padding(3, 7.5)
 						}
 						if stateMemo.Get().expanded {
 							acc := getAccentPreset(a.accentIdx.Get()).Accent
 							return s.Of(
 								pad,
-								s.Background(acc.Alpha(0.14)),
+								s.Background(acc.Alpha(0.15)),
 								s.TextColor(acc),
 								s.Hover(s.Background(acc.Alpha(0.22))),
 							)
@@ -1521,9 +1518,9 @@ func pillGroup(selected *ui.Signal[int], opts []pillOption, compact bool) {
 
 	ui.Row().Style(
 		s.Background(colPillTrack),
-		s.Radius(8),
+		s.Radius(999),
 		s.Padding(2.5),
-		s.Gap(2),
+		s.Gap(1.5),
 		s.Align(s.Center),
 	).Children(func() {
 		for i, opt := range opts {
@@ -1533,7 +1530,7 @@ func pillGroup(selected *ui.Signal[int], opts []pillOption, compact bool) {
 				Label(option.Label).
 				Style(
 					s.BorderWidth(0),
-					s.Radius(6),
+					s.Radius(999),
 					s.Padding(padV, padH),
 					s.Cursor(s.CursorPointer),
 					s.Dynamic(func() s.Attr {
@@ -1551,7 +1548,7 @@ func pillGroup(selected *ui.Signal[int], opts []pillOption, compact bool) {
 				Children(func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 						if option.Dot.IsSet() {
-							ui.Box().Style(s.Width(5.5), s.Height(5.5), s.Radius(3), s.Background(option.Dot))
+							ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(option.Dot))
 						}
 						ui.Text(option.Label).Style(s.FontSize(fontSize), s.FontWeight(s.Medium), s.SingleLine(true))
 					})
@@ -1576,18 +1573,18 @@ func ghostIconButton[T ui.StringValue, S ui.SVGValue](
 			s.Width(28),
 			s.Height(28),
 			s.Padding(0),
-			s.Radius(7.5),
+			s.Radius(999),
 			s.BorderWidth(0),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.Cursor(s.CursorPointer),
 			s.Dynamic(func() s.Attr {
 				if activeFn != nil && activeFn() {
-					acc := colorAgy
+					acc := getAccentPreset(defaultAccentIdx).Accent
 					if accentFn != nil {
 						acc = accentFn()
 					}
-					return s.Of(s.Background(acc.Alpha(0.18)), s.TextColor(acc))
+					return s.Of(s.Background(acc.Alpha(0.16)), s.TextColor(acc))
 				}
 				return s.Of(
 					s.Background(s.Transparent),
@@ -1607,7 +1604,7 @@ func ghostIconButton[T ui.StringValue, S ui.SVGValue](
 
 func sourceBadge(name string, dot s.Color, valFn func() string) {
 	ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-		ui.Box().Style(s.Width(5.5), s.Height(5.5), s.Radius(3), s.Background(dot))
+		ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(dot))
 		ui.Text(name).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 		ui.Text(valFn).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.FontFeatures("tnum"))
 	})

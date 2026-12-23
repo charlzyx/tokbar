@@ -1,7 +1,6 @@
 package stats
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -47,53 +46,45 @@ type piSessionFile struct {
 	Stamp dbStamp
 }
 
-type piScanResult struct {
-	Events       []CachedEvent
-	Meta         []SessionMeta
-	DecodeErrors int
-	FileCount    int
-}
-
-func scanPiFamily(dirs []string, src SourceKey, cached map[string]cachedDBEntry) (piScanResult, bool, map[string]cachedDBEntry) {
-	var res piScanResult
+func scanPiFamily(dirs []string, src SourceKey, cached map[string]*fileSummary) (int, sourceScanOutput) {
+	var out sourceScanOutput
 	files := discoverPiSessions(dirs)
-	res.FileCount = len(files)
 	if len(files) == 0 {
-		return res, len(cached) > 0, map[string]cachedDBEntry{}
+		out.Deletes = collectDeletedPaths(src, cached, nil)
+		out.Dirty = len(out.Deletes) > 0
+		return 0, out
 	}
 
-	newCache := make(map[string]cachedDBEntry, len(files))
+	out.Summaries = make([]*fileSummary, 0, len(files))
+	seen := make(map[string]struct{}, len(files))
 	var jobs []piSessionFile
 	for _, sf := range files {
+		seen[sf.Path] = struct{}{}
 		if entry, ok := cached[sf.Path]; ok && entry.Stamp == sf.Stamp {
-			newCache[sf.Path] = entry
-			res.DecodeErrors += entry.DecodeErrors
-			res.Events = append(res.Events, entry.Events...)
-			res.Meta = append(res.Meta, entry.Meta...)
+			out.Summaries = append(out.Summaries, entry)
 			continue
 		}
 		jobs = append(jobs, sf)
 	}
 
-	dirty := len(jobs) > 0 || len(newCache) != len(cached)
+	out.Deletes = collectDeletedPaths(src, cached, seen)
+	out.Dirty = len(jobs) > 0 || len(out.Deletes) > 0
 	if len(jobs) > 0 {
-		type piRes struct {
-			sf    piSessionFile
-			entry cachedDBEntry
-		}
-		workers := min(runtime.NumCPU(), 8)
+		workers := min(runtime.NumCPU(), 8, len(jobs))
 		if workers < 1 {
 			workers = 1
 		}
 		jobCh := make(chan piSessionFile, len(jobs))
-		resCh := make(chan piRes, len(jobs))
+		resCh := make(chan cacheUpsert, len(jobs))
 		var wg sync.WaitGroup
 		for range workers {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				for sf := range jobCh {
+					acquireParseSlot()
 					evts, meta, err := parsePiSession(sf.Path, src)
+					releaseParseSlot()
 					errs := 0
 					if err != nil {
 						errs = 1
@@ -102,14 +93,17 @@ func scanPiFamily(dirs []string, src SourceKey, cached map[string]cachedDBEntry)
 					if meta.ConvKey != "" {
 						metas = []SessionMeta{meta}
 					}
-					resCh <- piRes{
-						sf: sf,
-						entry: cachedDBEntry{
-							Stamp:        sf.Stamp,
-							DecodeErrors: errs,
-							Events:       evts,
-							Meta:         metas,
-						},
+					fs, reqHashes := buildFileSummary(src, sf.Path, sf.Stamp, errs, evts, metas)
+					var rawEvs []CachedEvent
+					if len(reqHashes) > 0 {
+						rawEvs = evts
+					}
+					resCh <- cacheUpsert{
+						Source:    src,
+						Path:      sf.Path,
+						Summary:   fs,
+						ReqHashes: reqHashes,
+						RawEvents: rawEvs,
 					}
 				}
 			}()
@@ -121,55 +115,93 @@ func scanPiFamily(dirs []string, src SourceKey, cached map[string]cachedDBEntry)
 		wg.Wait()
 		close(resCh)
 
-		for pr := range resCh {
-			newCache[pr.sf.Path] = pr.entry
-			res.DecodeErrors += pr.entry.DecodeErrors
-			res.Events = append(res.Events, pr.entry.Events...)
-			res.Meta = append(res.Meta, pr.entry.Meta...)
+		out.Upserts = make([]cacheUpsert, 0, len(jobs))
+		for u := range resCh {
+			out.Summaries = append(out.Summaries, u.Summary)
+			out.Upserts = append(out.Upserts, u)
 		}
 	}
 
-	return res, dirty, newCache
+	return len(files), out
 }
+
+var (
+	piLeafDirCacheMu sync.Mutex
+	piLeafDirCache   = map[string]int64{} // leaf dir with 0 .jsonl and 0 subdirs -> mtimeNano
+)
 
 func discoverPiSessions(dirs []string) []piSessionFile {
 	var out []piSessionFile
 	seen := map[string]struct{}{}
+	var walkDir func(dir string)
+	walkDir = func(dir string) {
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			return
+		}
+		mtime := info.ModTime().UnixNano()
+		piLeafDirCacheMu.Lock()
+		cachedMtime, isEmptyLeaf := piLeafDirCache[dir]
+		piLeafDirCacheMu.Unlock()
+		if isEmptyLeaf && cachedMtime == mtime {
+			return
+		}
+
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		hasSubdir := false
+		hasJSONL := false
+		for _, d := range entries {
+			name := d.Name()
+			if d.IsDir() {
+				hasSubdir = true
+				walkDir(filepath.Join(dir, name))
+				continue
+			}
+			if !strings.HasSuffix(name, ".jsonl") {
+				continue
+			}
+			hasJSONL = true
+			full := filepath.Join(dir, name)
+			if _, ok := seen[full]; ok {
+				continue
+			}
+			seen[full] = struct{}{}
+			fInfo, err := d.Info()
+			if err != nil {
+				continue
+			}
+			out = append(out, piSessionFile{
+				Path: full,
+				Stamp: dbStamp{
+					DBMtimeNano: fInfo.ModTime().UnixNano(),
+					DBSize:      fInfo.Size(),
+				},
+			})
+		}
+
+		piLeafDirCacheMu.Lock()
+		if !hasSubdir && !hasJSONL {
+			piLeafDirCache[dir] = mtime
+		} else if isEmptyLeaf {
+			delete(piLeafDirCache, dir)
+		}
+		piLeafDirCacheMu.Unlock()
+	}
+
 	for _, root := range dirs {
 		if root == "" {
 			continue
 		}
-		if _, err := os.Stat(root); err != nil {
-			continue
-		}
-		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil
-			}
-			if !strings.HasSuffix(d.Name(), ".jsonl") {
-				return nil
-			}
-			if _, ok := seen[path]; ok {
-				return nil
-			}
-			seen[path] = struct{}{}
-			info, err := d.Info()
-			if err != nil {
-				return nil
-			}
-			out = append(out, piSessionFile{
-				Path: path,
-				Stamp: dbStamp{
-					DBMtimeNano: info.ModTime().UnixNano(),
-					DBSize:      info.Size(),
-				},
-			})
-			return nil
-		})
+		walkDir(root)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out
 }
+
+var _ = fs.ModePerm
 
 type piUsageJSON struct {
 	Input       int64 `json:"input"`
@@ -237,7 +269,8 @@ func parsePiSession(path string, src SourceKey) ([]CachedEvent, SessionMeta, err
 		fallbackTS = info.ModTime().Unix()
 	}
 
-	br := bufio.NewReaderSize(f, 256*1024)
+	br := getBufioReader256(f)
+	defer putBufioReader256(br)
 	isSubagent := strings.Contains(filepath.ToSlash(path), "/run-")
 
 	var (

@@ -1,910 +1,372 @@
-<!doctype html>
-<html lang="en">
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-lang="zh">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>TokBar — Native macOS Token Monitor &amp; ⌘K Session Search</title>
-  <meta name="description" content="Pure Go + MyGo native macOS menu bar &amp; desktop token monitor with VibrancyGlass Liquid Glass and SQLite FTS5 + BM25 session search for AI coding agents." />
-  <meta name="theme-color" content="#0b0c0f" media="(prefers-color-scheme: dark)" />
-  <meta name="theme-color" content="#fbfbfd" media="(prefers-color-scheme: light)" />
-  <link rel="icon" type="image/png" href="/icon.png" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>TokBar — 开源 macOS AI Coding Token 统计与 ⌘K 会话检索工具</title>
+  <meta name="description" content="开源纯 Go + MyGo 原生 macOS 菜单栏与独立窗口工具：汇总 15 款 AI Coding Agent Token 消耗，原生 Liquid Glass 液态玻璃与 SQLite FTS5 ⌘K 本地会话检索。">
+  <link rel="canonical" href="https://tokbar.litechao.com/">
+  <link rel="icon" type="image/png" href="./assets/favicon-64.png">
+  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png">
+  <link rel="alternate" type="text/plain" title="TokBar Documentation" href="./llms.txt">
+  <meta id="themeColor" name="theme-color" content="#f5f9ff">
 
-  <!-- OpenGraph -->
-  <meta property="og:type" content="website" />
-  <meta property="og:url" content="https://tokbar.pages.dev/" />
-  <meta property="og:title" content="TokBar — macOS Menu Bar Token Monitor &amp; ⌘K Search" />
-  <meta property="og:description" content="Pure Go, zero WebView. Track 15 AI coding agents (Claude Code, Codex, Cursor, Copilot, Zed, Gemini CLI, Cline, Roo &amp; more) and search past chats with ⌘K." />
-  <meta property="og:image" content="https://tokbar.pages.dev/og.png" />
-  <meta property="og:image:width" content="2400" />
-  <meta property="og:image:height" content="1260" />
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="TokBar">
+  <meta property="og:title" content="TokBar — AI Coding 用量，直接进菜单栏。">
+  <meta property="og:description" content="纯 Go 零 WebView 原生 macOS 液态玻璃菜单栏工具：追踪 15 款 AI Coding Agent 用量，内置 ⌘K 全文会话检索。">
+  <meta property="og:url" content="https://tokbar.litechao.com/">
+  <meta property="og:image" content="https://tokbar.litechao.com/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
 
-  <!-- Twitter / X -->
-  <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:url" content="https://tokbar.pages.dev/" />
-  <meta name="twitter:title" content="TokBar — macOS Menu Bar Token Monitor &amp; ⌘K Search" />
-  <meta name="twitter:description" content="Pure Go, zero WebView. Native Liquid Glass menu bar popover &amp; desktop window for AI coding agent tokens and full-text session search." />
-  <meta name="twitter:image" content="https://tokbar.pages.dev/og.png" />
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:url" content="https://tokbar.litechao.com/">
+  <meta name="twitter:title" content="TokBar — AI Coding Tokens, in Your Menu Bar">
+  <meta name="twitter:description" content="Pure Go, zero WebView. Native Liquid Glass menu bar monitor &amp; ⌘K FTS5 session search for 15 AI coding agents.">
+  <meta name="twitter:image" content="https://tokbar.litechao.com/og.png">
 
-  <style>
-    :root {
-      --bg: #fbfbfd;
-      --surface: #ffffff;
-      --stage: #f2f2f6;
-      --seg-track: rgba(0, 0, 0, 0.055);
-      --seg-active: #ffffff;
-      --line: rgba(17, 19, 24, 0.08);
-      --line-strong: rgba(17, 19, 24, 0.14);
-      --ink: #111318;
-      --ink-2: #5b606e;
-      --ink-3: #8c919e;
-      --btn-bg: #14161b;
-      --btn-fg: #ffffff;
-      --btn-hover: #282b34;
-      --accent: #e86f33;
-      --code-bg: #f4f4f7;
-      --code-fg: #181a20;
-      --nav-bg: rgba(251, 251, 253, 0.78);
-      --menubar-bg: rgba(255, 255, 255, 0.78);
-      --shadow-win: 0 28px 64px -18px rgba(12, 16, 28, 0.18), 0 4px 16px rgba(12, 16, 28, 0.06);
-      --shadow-seg: 0 1px 3px rgba(0, 0, 0, 0.09), 0 0.5px 1px rgba(0, 0, 0, 0.06);
-      color-scheme: light;
-    }
-
-    html[data-theme="dark"] {
-      --bg: #0b0c0f;
-      --surface: #12141a;
-      --stage: #15171e;
-      --seg-track: rgba(255, 255, 255, 0.07);
-      --seg-active: #262934;
-      --line: rgba(255, 255, 255, 0.085);
-      --line-strong: rgba(255, 255, 255, 0.16);
-      --ink: #f3f4f6;
-      --ink-2: #9ca3b0;
-      --ink-3: #6c7280;
-      --btn-bg: #f3f4f6;
-      --btn-fg: #0b0c0f;
-      --btn-hover: #ffffff;
-      --accent: #f07b42;
-      --code-bg: #181a22;
-      --code-fg: #e5e7eb;
-      --nav-bg: rgba(11, 12, 15, 0.76);
-      --menubar-bg: rgba(28, 30, 38, 0.76);
-      --shadow-win: 0 36px 80px -20px rgba(0, 0, 0, 0.75), 0 4px 20px rgba(0, 0, 0, 0.45);
-      --shadow-seg: 0 1px 3px rgba(0, 0, 0, 0.35);
-      color-scheme: dark;
-    }
-
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    html { scroll-behavior: smooth; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", sans-serif;
-      background:
-        radial-gradient(60% 420px at 50% -60px, rgba(232, 111, 51, 0.055), transparent 72%),
-        var(--bg);
-      color: var(--ink);
-      line-height: 1.55;
-      -webkit-font-smoothing: antialiased;
-      text-rendering: optimizeLegibility;
-    }
-
-    a { color: inherit; text-decoration: none; }
-    button { font: inherit; color: inherit; }
-
-    .wrap {
-      max-width: 980px;
-      margin: 0 auto;
-      padding: 0 24px;
-    }
-
-    /* Minimal Top Bar */
-    header {
-      position: sticky;
-      top: 0;
-      z-index: 50;
-      background: var(--nav-bg);
-      backdrop-filter: blur(20px) saturate(160%);
-      -webkit-backdrop-filter: blur(20px) saturate(160%);
-      border-bottom: 1px solid transparent;
-      transition: border-color .2s ease;
-    }
-    header.scrolled {
-      border-bottom-color: var(--line);
-    }
-    .nav {
-      height: 54px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-    }
-    .brand {
-      display: inline-flex;
-      align-items: center;
-      gap: 9px;
-      font-weight: 650;
-      font-size: 14.5px;
-      letter-spacing: -0.02em;
-    }
-    .brand img {
-      width: 22px;
-      height: 22px;
-      border-radius: 5.5px;
-      object-fit: cover;
-      box-shadow: 0 0 0 1px var(--line);
-    }
-    .nav-right {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .nav-link {
-      font-size: 13px;
-      color: var(--ink-2);
-      padding: 6px 10px;
-      border-radius: 8px;
-      transition: color .15s, background .15s;
-    }
-    .nav-link:hover {
-      color: var(--ink);
-      background: var(--seg-track);
-    }
-    .nav-ghost-btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      height: 30px;
-      padding: 0 9px;
-      border-radius: 8px;
-      border: 0;
-      background: transparent;
-      color: var(--ink-2);
-      font-size: 12.5px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: color .15s, background .15s;
-    }
-    .nav-ghost-btn:hover {
-      color: var(--ink);
-      background: var(--seg-track);
-    }
-    .nav-dl {
-      margin-left: 4px;
-      height: 30px;
-      padding: 0 12px;
-      border-radius: 999px;
-      background: var(--btn-bg);
-      color: var(--btn-fg);
-      font-size: 12.5px;
-      font-weight: 600;
-      display: inline-flex;
-      align-items: center;
-      transition: background .15s, transform .12s;
-    }
-    .nav-dl:hover {
-      background: var(--btn-hover);
-    }
-
-    /* Editorial Hero */
-    .hero {
-      padding: 64px 0 36px;
-      text-align: center;
-    }
-    .hero-icon {
-      width: 58px;
-      height: 58px;
-      border-radius: 14.5px;
-      margin: 0 auto 20px;
-      display: block;
-      box-shadow: 0 10px 28px -8px rgba(0, 0, 0, 0.25), 0 0 0 1px var(--line);
-    }
-    h1 {
-      font-size: clamp(32px, 5vw, 50px);
-      font-weight: 760;
-      letter-spacing: -0.038em;
-      line-height: 1.08;
-      max-width: 700px;
-      margin: 0 auto 14px;
-    }
-    .hero-lead {
-      font-size: clamp(15.5px, 1.9vw, 18px);
-      color: var(--ink-2);
-      max-width: 580px;
-      margin: 0 auto 28px;
-      font-weight: 420;
-    }
-    .cta-row {
-      display: inline-flex;
-      flex-wrap: wrap;
-      justify-content: center;
-      gap: 10px;
-      margin-bottom: 16px;
-    }
-    .btn-primary {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      height: 42px;
-      padding: 0 20px;
-      border-radius: 999px;
-      background: var(--btn-bg);
-      color: var(--btn-fg);
-      font-size: 14px;
-      font-weight: 600;
-      letter-spacing: -0.01em;
-      transition: background .15s, transform .12s;
-    }
-    .btn-primary:hover {
-      background: var(--btn-hover);
-      transform: translateY(-1px);
-    }
-    .btn-secondary {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      height: 42px;
-      padding: 0 18px;
-      border-radius: 999px;
-      background: transparent;
-      border: 1px solid var(--line-strong);
-      color: var(--ink);
-      font-size: 14px;
-      font-weight: 550;
-      transition: background .15s, border-color .15s;
-    }
-    .btn-secondary:hover {
-      background: var(--seg-track);
-    }
-    .hero-meta {
-      font-size: 12.5px;
-      color: var(--ink-3);
-      letter-spacing: 0.01em;
-      margin-bottom: 36px;
-    }
-
-    /* Stage */
-    .stage {
-      background: var(--stage);
-      border: 1px solid var(--line);
-      border-radius: 24px;
-      padding: clamp(18px, 3vw, 32px);
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-    }
-    .seg-control {
-      display: inline-flex;
-      flex-wrap: wrap;
-      justify-content: center;
-      gap: 2px;
-      padding: 3px;
-      border-radius: 10px;
-      background: var(--seg-track);
-      margin-bottom: 22px;
-    }
-    .seg-btn {
-      border: 0;
-      background: transparent;
-      color: var(--ink-2);
-      font-size: 12.5px;
-      font-weight: 550;
-      padding: 5.5px 13px;
-      border-radius: 7.5px;
-      cursor: pointer;
-      transition: color .15s, background .15s, box-shadow .15s;
-    }
-    .seg-btn.active {
-      background: var(--seg-active);
-      color: var(--ink);
-      box-shadow: var(--shadow-seg);
-    }
-    .seg-btn:not(.active):hover {
-      color: var(--ink);
-    }
-
-    /* Simulated macOS menu bar strip for popover views */
-    .menubar-sim {
-      display: none;
-      width: 100%;
-      max-width: 436px;
-      height: 28px;
-      margin-bottom: 8px;
-      padding: 0 10px;
-      border-radius: 9px;
-      background: var(--menubar-bg);
-      border: 1px solid var(--line);
-      align-items: center;
-      justify-content: flex-end;
-      gap: 10px;
-      font-size: 12px;
-      font-weight: 600;
-      font-variant-numeric: tabular-nums;
-      color: var(--ink);
-    }
-    .menubar-sim.visible {
-      display: flex;
-    }
-    .menubar-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 2px 8px;
-      border-radius: 5px;
-      background: var(--seg-track);
-    }
-    .menubar-bars {
-      display: inline-flex;
-      align-items: flex-end;
-      gap: 1.5px;
-      height: 10px;
-    }
-    .menubar-bars i {
-      display: block;
-      width: 2.5px;
-      border-radius: 0.5px;
-      background: currentColor;
-    }
-
-    .shot-frame {
-      position: relative;
-      border-radius: 16px;
-      overflow: hidden;
-      box-shadow: 0 0 0 1px var(--line), var(--shadow-win);
-      background: var(--surface);
-      transition: max-width .2s ease;
-    }
-    .shot-frame.wide { max-width: 824px; width: 100%; }
-    .shot-frame.compact { max-width: 436px; width: 100%; border-radius: 20px; }
-    .shot-frame img {
-      display: block;
-      width: 100%;
-      height: auto;
-    }
-    .traffic-lights {
-      position: absolute;
-      top: 14px;
-      left: 15px;
-      display: flex;
-      gap: 7.5px;
-      pointer-events: none;
-    }
-    .traffic-lights span {
-      width: 11px;
-      height: 11px;
-      border-radius: 999px;
-      box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.14);
-    }
-    .tl-r { background: #ff5f57; }
-    .tl-y { background: #febc2e; }
-    .tl-g { background: #28c840; }
-
-    .shot-caption {
-      margin-top: 16px;
-      font-size: 12.5px;
-      color: var(--ink-2);
-      text-align: center;
-    }
-
-    /* Whisper-Quiet Agents Strip */
-    .agents-row {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: center;
-      align-items: center;
-      gap: 10px 22px;
-      padding: 28px 0 10px;
-      font-size: 13px;
-      color: var(--ink-2);
-    }
-    .agent-item {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      font-weight: 500;
-    }
-    .agent-dot {
-      width: 6.5px;
-      height: 6.5px;
-      border-radius: 999px;
-    }
-
-    /* Architectural 1px Hairline 2x2 Grid */
-    .section {
-      padding: 56px 0 8px;
-    }
-    .section-title {
-      font-size: clamp(22px, 3vw, 28px);
-      font-weight: 720;
-      letter-spacing: -0.028em;
-      margin-bottom: 6px;
-      text-align: center;
-    }
-    .section-sub {
-      text-align: center;
-      font-size: 14.5px;
-      color: var(--ink-2);
-      margin-bottom: 28px;
-    }
-
-    .grid-box {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 1px;
-      background: var(--line);
-      border: 1px solid var(--line);
-      border-radius: 18px;
-      overflow: hidden;
-    }
-    .cell {
-      background: var(--surface);
-      padding: 26px 26px 28px;
-    }
-    .cell-icon {
-      width: 30px;
-      height: 30px;
-      border-radius: 8px;
-      background: var(--stage);
-      border: 1px solid var(--line);
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      color: var(--accent);
-      margin-bottom: 14px;
-    }
-    .cell h3 {
-      font-size: 16px;
-      font-weight: 660;
-      letter-spacing: -0.015em;
-      margin-bottom: 6px;
-    }
-    .cell p {
-      font-size: 13.5px;
-      color: var(--ink-2);
-      line-height: 1.6;
-    }
-
-    /* Clean Install Card */
-    .install-box {
-      background: var(--surface);
-      border: 1px solid var(--line);
-      border-radius: 18px;
-      padding: 26px;
-      display: grid;
-      grid-template-columns: 1.15fr 1fr;
-      gap: 24px;
-      align-items: center;
-    }
-    .steps {
-      list-style: none;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-      font-size: 13.5px;
-      color: var(--ink-2);
-    }
-    .steps li {
-      display: flex;
-      gap: 11px;
-      align-items: flex-start;
-    }
-    .steps strong {
-      color: var(--ink);
-      font-weight: 600;
-    }
-    .steps code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12.5px;
-      padding: 1px 5px;
-      border-radius: 5px;
-      background: var(--code-bg);
-      color: var(--ink);
-    }
-    .step-idx {
-      flex: 0 0 20px;
-      height: 20px;
-      border-radius: 999px;
-      border: 1px solid var(--line-strong);
-      color: var(--ink);
-      font-size: 11.5px;
-      font-weight: 650;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      margin-top: 2px;
-    }
-    .cmd-panel {
-      background: var(--code-bg);
-      border: 1px solid var(--line);
-      border-radius: 12px;
-      padding: 14px 16px;
-    }
-    .cmd-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 8px;
-      font-size: 11.5px;
-      color: var(--ink-3);
-    }
-    .cmd-code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 13px;
-      color: var(--code-fg);
-      word-break: break-all;
-    }
-    .copy-btn {
-      border: 1px solid var(--line);
-      background: var(--surface);
-      color: var(--ink);
-      font-size: 11.5px;
-      font-weight: 600;
-      padding: 3px 9px;
-      border-radius: 6px;
-      cursor: pointer;
-      transition: border-color .15s;
-    }
-    .copy-btn:hover {
-      border-color: var(--line-strong);
-    }
-
-    footer {
-      margin-top: 64px;
-      padding: 24px 0 36px;
-      border-top: 1px solid var(--line);
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      font-size: 12.5px;
-      color: var(--ink-3);
-    }
-    .foot-links {
-      display: flex;
-      gap: 16px;
-    }
-    .foot-links a:hover {
-      color: var(--ink);
-    }
-
-    @media (max-width: 740px) {
-      .nav-link.hide-sm { display: none; }
-      .grid-box { grid-template-columns: 1fr; }
-      .install-box { grid-template-columns: 1fr; }
-      footer { flex-direction: column; text-align: center; }
-    }
-  </style>
+  <script>
+    (() => {
+      const p = new URLSearchParams(location.search);
+      let theme = p.get("theme");
+      let lang = p.get("lang");
+      try {
+        theme ||= localStorage.getItem("tokbar-theme");
+        lang ||= localStorage.getItem("tokbar-lang");
+      } catch {}
+      if (!["light", "dark"].includes(theme)) {
+        theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      if (!["zh", "en"].includes(lang)) {
+        lang = (navigator.language || "zh").toLowerCase().startsWith("zh") ? "zh" : "en";
+      }
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.dataset.lang = lang;
+      document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    })();
+  </script>
+  <link rel="stylesheet" href="./style.css?v=1">
+  <script defer src="./app.js?v=1"></script>
 </head>
 <body>
-  <header id="hdr">
-    <div class="wrap nav">
-      <a href="#" class="brand">
-        <img src="/icon.png" alt="TokBar" />
+  <svg class="svg-defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="ico-apple" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M16.9 1c.15 1.5-.52 2.99-1.4 4.03-.95 1.08-2.37 1.94-3.81 1.83-.18-1.36.53-2.95 1.42-3.93C14 1.91 15.57 1.13 16.9 1Zm3.97 16.18c-.5 1.15-.75 1.67-1.43 2.67-.96 1.45-2.3 3.24-3.97 3.25-1.52.02-1.92-.96-3.98-.95-2.03.01-2.51.96-4.02.95-1.68-.02-2.94-1.62-3.91-3.08C.83 15.93.55 11.14 2.72 8.59a5.42 5.42 0 0 1 4.42-2.15c1.66 0 2.98 1 4.08 1 1.05 0 2.86-1.22 4.79-1.09 1.02.08 3.02.4 4.3 2.27-3.81 2.27-3.07 7.04.56 8.56Z"/></symbol>
+    <symbol id="ico-github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.69-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11.1 11.1 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.13 0 1.54-.01 2.78-.01 3.16 0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></symbol>
+    <symbol id="ico-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.9"/><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></symbol>
+    <symbol id="ico-moon" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M20.5 14.2A8.7 8.7 0 0 1 9.8 3.5a8.7 8.7 0 1 0 10.7 10.7Z"/></symbol>
+    <symbol id="ico-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><ellipse cx="12" cy="12" rx="3.8" ry="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path fill="none" stroke="currentColor" stroke-width="1.8" d="M3.2 12h17.6"/></symbol>
+    <symbol id="ico-download" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/></symbol>
+    <symbol id="ico-shield" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M12 3 5 6v6c0 4.6 3 8.1 7 9.5 4-1.4 7-4.9 7-9.5V6l-7-3Z"/><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="m9 12.2 2 2 4.2-4.2"/></symbol>
+    <symbol id="ico-chart" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M4 19V5m0 14h16M8 15v-4m4 4V7m4 8v-6"/></symbol>
+    <symbol id="ico-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.9"/><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="m20 20-3.8-3.8"/></symbol>
+    <symbol id="ico-spark" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3Z"/></symbol>
+    <symbol id="ico-window" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.9"/><path fill="none" stroke="currentColor" stroke-width="1.9" d="M3 9h18"/></symbol>
+    <symbol id="ico-bolt" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2Z"/></symbol>
+    <symbol id="ico-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+    <symbol id="ico-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3"/></symbol>
+  </svg>
+
+  <div class="sky-wash" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top">
+        <img class="brand-icon icon-light" src="./assets/app-icon-256.png" width="30" height="30" alt="TokBar">
+        <img class="brand-icon icon-dark" src="./assets/app-icon-dark-256.png" width="30" height="30" alt="TokBar">
         <span>TokBar</span>
+        <span class="brand-pill" data-version>v0.3.0</span>
       </a>
-      <div class="nav-right">
-        <a href="#preview" class="nav-link hide-sm" data-i18n="nav_preview">Preview</a>
-        <a href="#install" class="nav-link hide-sm" data-i18n="nav_install">Install</a>
-        <a href="https://github.com/charlzyx/tokbar" target="_blank" rel="noreferrer" class="nav-link">GitHub</a>
-        <button class="nav-ghost-btn" id="langBtn" type="button">中文</button>
-        <button class="nav-ghost-btn" id="themeBtn" type="button" aria-label="Toggle theme">◐</button>
-        <a class="nav-dl" href="https://github.com/charlzyx/tokbar/releases/download/v0.2.1/tokbar-0.2.1.dmg" data-i18n="nav_dl">Download</a>
+      <nav class="topnav" aria-label="Primary">
+        <a href="#features" data-zh="功能" data-en="Features">功能</a>
+        <a href="#preview" data-zh="预览" data-en="Preview">预览</a>
+        <a href="#download" data-zh="下载" data-en="Download">下载</a>
+      </nav>
+      <div class="controls">
+        <button id="langToggle" class="ctrl-btn" type="button" aria-label="Switch language">
+          <svg><use href="#ico-globe"/></svg>
+          <span id="langLabel">EN</span>
+        </button>
+        <button id="themeToggle" class="ctrl-btn icon-only" type="button" aria-label="Toggle theme">
+          <svg id="themeIcon"><use href="#ico-moon"/></svg>
+        </button>
+        <a class="ctrl-btn" href="https://github.com/charlzyx/tokbar" target="_blank" rel="noopener" aria-label="GitHub">
+          <svg><use href="#ico-github"/></svg>
+          <span>GitHub</span>
+        </a>
+        <a id="navDmgBtn" class="nav-cta" href="/download/dmg">
+          <svg><use href="#ico-download"/></svg>
+          <span data-zh="下载" data-en="Download">下载</span>
+        </a>
       </div>
     </div>
   </header>
 
-  <main class="wrap">
-    <section class="hero">
-      <img src="/icon.png" class="hero-icon" alt="TokBar app icon" />
-      <h1 data-i18n="hero_title">Your AI coding tokens, in the menu bar.</h1>
-      <p class="hero-lead" data-i18n="hero_lead">
-        A quiet native macOS menu bar &amp; desktop app written in pure Go. Track token usage across 15 coding agents and search past chats with ⌘K.
-      </p>
+  <main id="top" class="container">
+    <!-- Hero -->
+    <section class="hero" aria-labelledby="hero-title">
+      <div>
+        <div class="eyebrow">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span data-zh="开源 · 纯本地 · Apple 公证" data-en="Open Source · Local · Apple Notarized">开源 · 纯本地 · Apple 公证</span>
+        </div>
+        <h1 id="hero-title">
+          <span data-zh="AI Coding 用量，" data-en="AI coding tokens,">AI Coding 用量，</span><br>
+          <span class="accent" data-zh="直接进菜单栏。" data-en="in your menu bar.">直接进菜单栏。</span>
+        </h1>
+        <p class="hero-lead" data-zh="纯 Go + MyGo 原生渲染、零 WebView。汇总 15 款 Coding Agent Token 消耗、热力图与趋势曲线，并内置 ⌘K 本地会话全文检索。" data-en="Pure Go + MyGo native GPU rendering, zero WebView. Track token telemetry across 15 coding agents and search past chats locally with ⌘K.">
+          纯 Go + MyGo 原生渲染、零 WebView。汇总 15 款 Coding Agent Token 消耗、热力图与趋势曲线，并内置 ⌘K 本地会话全文检索。
+        </p>
 
-      <div class="cta-row">
-        <a class="btn-primary" href="https://github.com/charlzyx/tokbar/releases/download/v0.2.1/tokbar-0.2.1.dmg">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.96 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.05.62-2.71 1.4-.58.68-1.1 1.78-.96 2.84 1.04.08 2.07-.52 2.71-1.3Z"/></svg>
-          <span data-i18n="cta_dl">Download for macOS</span>
-        </a>
-        <a class="btn-secondary" href="https://github.com/charlzyx/tokbar" target="_blank" rel="noreferrer">
-          <span data-i18n="cta_gh">View Source</span>
-        </a>
-      </div>
-      <div class="hero-meta" data-i18n="hero_meta">
-        v0.2.1 · Universal (Apple Silicon &amp; Intel) · 15 MB · Pure Go, Zero WebView
-      </div>
-
-      <div id="preview" class="stage">
-        <div class="seg-control" role="tablist">
-          <button class="seg-btn active" type="button" data-tab="comfy" data-i18n="tab_comfy">Standalone Window</button>
-          <button class="seg-btn" type="button" data-tab="heat" data-i18n="tab_heat">Heatmap</button>
-          <button class="seg-btn" type="button" data-tab="trend" data-i18n="tab_trend">Curve</button>
-          <button class="seg-btn" type="button" data-tab="search" data-i18n="tab_search">⌘K Search</button>
+        <div class="cta-row">
+          <a id="heroDmgBtn" class="btn primary" href="/download/dmg">
+            <svg><use href="#ico-apple"/></svg>
+            <span data-zh="下载 macOS (.dmg)" data-en="Download macOS (.dmg)">下载 macOS (.dmg)</span>
+          </a>
+          <a class="btn secondary" href="https://github.com/charlzyx/tokbar" target="_blank" rel="noopener">
+            <svg><use href="#ico-github"/></svg>
+            <span>GitHub</span>
+          </a>
         </div>
 
-        <div class="menubar-sim" id="menubarSim" aria-hidden="true">
-          <span class="menubar-pill">
-            <span class="menubar-bars">
-              <i style="height:4.5px"></i><i style="height:9px"></i><i style="height:6.5px"></i>
+        <div class="install-strip hero-install" aria-label="Quick install">
+          <div class="install-modes" role="tablist">
+            <button class="install-mode active" type="button" role="tab" aria-selected="true" data-install-mode="brew">Homebrew</button>
+            <button class="install-mode" type="button" role="tab" aria-selected="false" data-install-mode="upgrade" data-zh="升级" data-en="Upgrade">升级</button>
+          </div>
+          <code id="installCmd" class="install-cmd">brew install --cask charlzyx/tap/tokbar</code>
+          <button id="copyInstallBtn" class="install-copy" type="button">
+            <svg><use href="#ico-copy"/></svg>
+            <span data-zh="复制" data-en="Copy">复制</span>
+          </button>
+        </div>
+
+        <div class="meta-strip">
+          <span class="verified-badge"><svg><use href="#ico-shield"/></svg><span data-zh="已公证" data-en="Notarized">已公证</span></span>
+          <span class="sep">·</span>
+          <span><span data-version>v0.3.0</span> · Universal (Apple Silicon &amp; Intel)</span>
+          <span class="sep">·</span>
+          <a href="#download" data-zh="校验与下载 ↓" data-en="SHA-256 &amp; DMG ↓">校验与下载 ↓</a>
+        </div>
+      </div>
+
+      <!-- Interactive MenuBar Popover Preview -->
+      <div class="hero-stage" aria-label="Interactive TokBar menu bar preview">
+        <div class="menubar-strip">
+          <div class="menubar-left">
+            <span></span>
+            <span>TokBar</span>
+          </div>
+          <div class="menubar-right">
+            <span class="menubar-active mono">
+              <span class="menubar-bars" aria-hidden="true">
+                <i style="height:5px"></i><i style="height:10px"></i><i style="height:7px"></i>
+              </span>
+              <span>12.2B</span>
             </span>
-            <span>12.2B</span>
-          </span>
+            <span>Wi-Fi</span>
+            <span>10:24</span>
+          </div>
         </div>
 
+        <div class="popover-window">
+          <div class="popover-head">
+            <div class="popover-title">
+              <img class="icon-light" src="./assets/app-icon-256.png" alt="">
+              <img class="icon-dark" src="./assets/app-icon-dark-256.png" alt="">
+              <span>TokBar</span>
+            </div>
+            <div class="popover-tabs" role="tablist">
+              <button class="pop-tab active" role="tab" aria-selected="true" data-pop-tab="heat" data-zh="热力图" data-en="Heatmap">热力图</button>
+              <button class="pop-tab" role="tab" aria-selected="false" data-pop-tab="trend" data-zh="曲线" data-en="Curve">曲线</button>
+              <button class="pop-tab" role="tab" aria-selected="false" data-pop-tab="search" data-zh="⌘K 搜索" data-en="⌘K">⌘K 搜索</button>
+            </div>
+          </div>
+
+          <div class="popover-shot-wrap">
+            <img id="heroShotImg" src="./screenshots/compact-heat.png" alt="TokBar menu bar popover preview">
+          </div>
+
+          <div class="popover-foot">
+            <span id="heroShotHint" data-zh="原生液态玻璃菜单栏卡片 · 点击切换视图" data-en="Native Liquid Glass popover · Click tabs to switch">原生液态玻璃菜单栏卡片 · 点击切换视图</span>
+            <span class="mono">⌘K</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 15 Supported Agents Strip -->
+    <div class="agents-strip" aria-label="Supported AI coding agents">
+      <span class="agent-pill"><i style="background:#2563eb"></i>Antigravity</span>
+      <span class="agent-pill"><i style="background:#10b981"></i>Codex</span>
+      <span class="agent-pill"><i style="background:#f59e0b"></i>Claude Code</span>
+      <span class="agent-pill"><i style="background:#6366f1"></i>Cursor</span>
+      <span class="agent-pill"><i style="background:#14b8a6"></i>Copilot</span>
+      <span class="agent-pill"><i style="background:#0ea5e9"></i>Zed</span>
+      <span class="agent-pill"><i style="background:#3b82f6"></i>Gemini CLI</span>
+      <span class="agent-pill"><i style="background:#d946ef"></i>Cline</span>
+      <span class="agent-pill"><i style="background:#f43f5e"></i>Roo Code</span>
+      <span class="agent-pill"><i style="background:#8b5cf6"></i>OMP</span>
+      <span class="agent-pill"><i style="background:#ec4899"></i>Pi</span>
+      <span class="agent-pill"><i style="background:#06b6d4"></i>OpenCode</span>
+      <span class="agent-pill"><i style="background:#7c3aed"></i>Qwen Code</span>
+      <span class="agent-pill"><i style="background:#eab308"></i>Droid</span>
+      <span class="agent-pill"><i style="background:#fb7185"></i>Amp</span>
+    </div>
+
+    <!-- 01 / Features -->
+    <section id="features" class="section" aria-labelledby="sec-feat-title">
+      <div class="sec-kicker">
+        <span>01</span>
+        <span class="sec-rule" aria-hidden="true"></span>
+        <span>FEATURES</span>
+      </div>
+      <div class="sec-head">
+        <h2 id="sec-feat-title" data-zh="够轻，且够全。" data-en="Native, quiet &amp; complete.">够轻，且够全。</h2>
+        <p data-zh="由 MyGo 原生 GPU 渲染，菜单栏常驻没有浏览器进程包袱。" data-en="Rendered natively on Metal with MyGo — zero browser engine running in your menu bar.">由 MyGo 原生 GPU 渲染，菜单栏常驻没有浏览器进程包袱。</p>
+      </div>
+
+      <div class="bento-grid">
+        <article class="card">
+          <div class="card-icon"><svg><use href="#ico-chart"/></svg></div>
+          <h3 data-zh="15 款客户端汇总" data-en="15 Coding Agents">15 款客户端汇总</h3>
+          <p data-zh="自动解析 Codex（含 .zst 归档）、Claude Code、Cursor、Copilot、Zed 等 15 款工具，无数据客户端自动隐藏。" data-en="Aggregates local sessions across 15 tools including Codex .zst archives, Claude Code, Cursor, Copilot &amp; Zed. Unused clients stay hidden.">自动解析 Codex（含 .zst 归档）、Claude Code、Cursor、Copilot、Zed 等 15 款工具，无数据客户端自动隐藏。</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg><use href="#ico-search"/></svg></div>
+          <h3 data-zh="⌘K FTS5 全文检索" data-en="⌘K FTS5 Search">⌘K FTS5 全文检索</h3>
+          <p data-zh="本地 SQLite FTS5 v3 + BM25 索引，中英文自动分词，回车一键复制 CLI 恢复命令或直达工作目录。" data-en="Local SQLite FTS5 v3 + BM25 index with CJK/English tokenization. Hit Enter to copy the CLI resume command or open the repo.">本地 SQLite FTS5 v3 + BM25 索引，中英文自动分词，回车一键复制 CLI 恢复命令或直达工作目录。</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg><use href="#ico-spark"/></svg></div>
+          <h3 data-zh="原生液态玻璃" data-en="True Liquid Glass">原生液态玻璃</h3>
+          <p data-zh="支持 macOS 26/27 原生 NSGlassEffectView 液态玻璃材质与浅色/深色自动跟随，旧版系统平滑降级。" data-en="Real macOS 26/27 NSGlassEffectView vibrancy with automatic Light/Dark polarity sync and seamless fallback on older macOS.">支持 macOS 26/27 原生 NSGlassEffectView 液态玻璃材质与浅色/深色自动跟随，旧版系统平滑降级。</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg><use href="#ico-window"/></svg></div>
+          <h3 data-zh="双窗口形态" data-en="Popover &amp; Window">双窗口形态</h3>
+          <p data-zh="菜单栏紧凑卡片随点随看，或一键展开独立可缩放窗口，带原生红绿灯与可选 Dock 图标。" data-en="Peek from the compact menu bar card or detach into a resizable standalone desktop window with native traffic lights.">菜单栏紧凑卡片随点随看，或一键展开独立可缩放窗口，带原生红绿灯与可选 Dock 图标。</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg><use href="#ico-bolt"/></svg></div>
+          <h3 data-zh="极致轻量低耗" data-en="Ultra-Light Footprint">极致轻量低耗</h3>
+          <p data-zh="纯 Go 单二进制、增量汇总缓存与空闲自适应轮询，后台常驻内存与 CPU 开销极低。" data-en="Pure Go universal binary with incremental rollup caching and idle-aware polling for minimal background RAM and CPU.">纯 Go 单二进制、增量汇总缓存与空闲自适应轮询，后台常驻内存与 CPU 开销极低。</p>
+        </article>
+
+        <article class="card">
+          <div class="card-icon"><svg><use href="#ico-lock"/></svg></div>
+          <h3 data-zh="100% 纯本地离线" data-en="100% Local &amp; Private">100% 纯本地离线</h3>
+          <p data-zh="零云端同步、零埋点上传，全部会话扫描与检索完全在你的 Mac 本机离线完成。" data-en="Zero servers, zero telemetry. All session scanning, aggregation, and FTS5 indexing stay strictly on your Mac.">零云端同步、零埋点上传，全部会话扫描与检索完全在你的 Mac 本机离线完成。</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- 02 / Preview -->
+    <section id="preview" class="section" aria-labelledby="sec-preview-title">
+      <div class="sec-kicker">
+        <span>02</span>
+        <span class="sec-rule" aria-hidden="true"></span>
+        <span>PREVIEW</span>
+      </div>
+      <div class="sec-head">
+        <h2 id="sec-preview-title" data-zh="每一帧，都是原生渲染。" data-en="Every view, natively rendered.">每一帧，都是原生渲染。</h2>
+        <div class="seg-control" role="tablist" aria-label="Interface views">
+          <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-preview-tab="comfy" data-zh="独立窗口" data-en="Desktop Window">独立窗口</button>
+          <button class="seg-btn" type="button" role="tab" aria-selected="false" data-preview-tab="heat" data-zh="热力图" data-en="Heatmap">热力图</button>
+          <button class="seg-btn" type="button" role="tab" aria-selected="false" data-preview-tab="trend" data-zh="趋势曲线" data-en="Curve">趋势曲线</button>
+          <button class="seg-btn" type="button" role="tab" aria-selected="false" data-preview-tab="search" data-zh="⌘K 搜索" data-en="⌘K Search">⌘K 搜索</button>
+        </div>
+      </div>
+
+      <div class="preview-stage">
         <div class="shot-frame wide" id="shotFrame">
-          <div class="traffic-lights" id="trafficLights">
-            <span class="tl-r"></span><span class="tl-y"></span><span class="tl-g"></span>
-          </div>
-          <img id="shotImg" src="/screenshots/comfy-dashboard.png" alt="TokBar interface" />
+          <img id="shotImg" src="./screenshots/comfy-dashboard.png" alt="TokBar interface screenshot">
         </div>
-        <div class="shot-caption" id="shotCaption">Standalone desktop window with native macOS traffic lights, Liquid Glass &amp; whole-body smooth scroll.</div>
-      </div>
-
-      <div class="agents-row">
-        <span class="agent-item"><span class="agent-dot" style="background:#e86f33"></span>Antigravity</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#10b981"></span>Codex</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#f59e0b"></span>Claude Code</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#6366f1"></span>Cursor</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#14b8a6"></span>Copilot</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#0ea5e9"></span>Zed</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#3b82f6"></span>Gemini CLI</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#d946ef"></span>Cline</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#f43f5e"></span>Roo Code</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#8b5cf6"></span>OMP</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#ec4899"></span>Pi</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#06b6d4"></span>OpenCode</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#7c3aed"></span>Qwen Code</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#eab308"></span>Droid</span>
-        <span class="agent-item"><span class="agent-dot" style="background:#fb7185"></span>Amp</span>
+        <p class="shot-caption" id="shotCaption" data-zh="独立舒适窗口：原生 macOS 红绿灯、Liquid Glass 材质与全模型用量排行。" data-en="Standalone desktop window with native traffic lights, Liquid Glass vibrancy &amp; model breakdown.">独立舒适窗口：原生 macOS 红绿灯、Liquid Glass 材质与全模型用量排行。</p>
       </div>
     </section>
 
-    <section class="section">
-      <h2 class="section-title" data-i18n="feat_title">Built native, kept light</h2>
-      <p class="section-sub" data-i18n="feat_sub">Rendered on GPU with MyGo — no browser engine running in your menu bar.</p>
+    <!-- 03 / Download -->
+    <section id="download" class="section" aria-labelledby="sec-dl-title">
+      <div class="sec-kicker">
+        <span>03</span>
+        <span class="sec-rule" aria-hidden="true"></span>
+        <span>DOWNLOAD</span>
+      </div>
+      <div class="sec-head">
+        <h2 id="sec-dl-title" data-zh="下载" data-en="Download">下载</h2>
+        <p data-zh="开源免费，Universal 通用安装包已通过 Apple Developer ID 签名与官方公证，双击拖入即可运行。" data-en="Open source &amp; free. Universal DMG is Apple Developer ID signed and notarized — drag to Applications and open directly.">开源免费，Universal 通用安装包已通过 Apple Developer ID 签名与官方公证，双击拖入即可运行。</p>
+      </div>
 
-      <div class="grid-box">
-        <div class="cell">
-          <div class="cell-icon">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M7 14l4-4 4 3 5-6"/></svg>
+      <div class="dl-grid">
+        <article class="dl-card featured">
+          <div class="dl-head">
+            <h3>macOS (.dmg)</h3>
+            <span id="dmgSize" class="dl-size">~15 MB</span>
           </div>
-          <h3 data-i18n="f1_t">Multi-agent token telemetry</h3>
-          <p data-i18n="f1_d">Aggregates local sessions across 15 AI coding tools including Codex .zst archives, Cursor, Copilot, Zed &amp; Gemini CLI. Unused clients stay hidden automatically.</p>
-        </div>
+          <p class="dl-desc" data-zh="macOS Universal（Apple Silicon &amp; Intel），已公证，无需手动清除隔离属性。" data-en="macOS Universal (Apple Silicon &amp; Intel), Apple notarized — zero Gatekeeper warnings.">macOS Universal（Apple Silicon &amp; Intel），已公证，无需手动清除隔离属性。</p>
+          <div id="dmgShaBox" class="sha-box" hidden></div>
+          <div class="dl-actions">
+            <a id="cardDmgBtn" class="btn primary" href="/download/dmg">
+              <svg><use href="#ico-download"/></svg>
+              <span data-zh="下载 DMG" data-en="Download DMG">下载 DMG</span>
+            </a>
+          </div>
+        </article>
 
-        <div class="cell">
-          <div class="cell-icon">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <article class="dl-card">
+          <div class="dl-head">
+            <h3>Homebrew Cask</h3>
+            <span class="dl-size">CLI</span>
           </div>
-          <h3 data-i18n="f2_t">⌘K FTS5 session search</h3>
-          <p data-i18n="f2_d">Local SQLite FTS5 + BM25 index with CJK/English tokenization. User prompts and assistant replies rank first — hit Enter to copy the CLI resume command.</p>
-        </div>
+          <p class="dl-desc" data-zh="一条命令安装与升级，与 LiteBar / OtpBar 共享官方 Tap。" data-en="One-command install &amp; upgrade via the official Bar Series tap.">一条命令安装与升级，与 LiteBar / OtpBar 共享官方 Tap。</p>
+          <div class="sha-box">brew install --cask charlzyx/tap/tokbar</div>
+          <div class="dl-actions">
+            <button id="cardBrewCopyBtn" class="btn secondary" type="button">
+              <svg><use href="#ico-copy"/></svg>
+              <span data-zh="复制命令" data-en="Copy command">复制命令</span>
+            </button>
+          </div>
+        </article>
 
-        <div class="cell">
-          <div class="cell-icon">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/></svg>
+        <article class="dl-card">
+          <div class="dl-head">
+            <h3>GitHub Releases</h3>
+            <span class="dl-size" data-version>v0.3.0</span>
           </div>
-          <h3 data-i18n="f3_t">Menu bar popover &amp; desktop window</h3>
-          <p data-i18n="f3_d">Peek from the menu bar at 436×612, or detach into a resizable 824×736 window with native traffic lights, VibrancyGlass blur, and scrollbar-free scroll.</p>
-        </div>
-
-        <div class="cell">
-          <div class="cell-icon">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+          <p class="dl-desc" data-zh="完整源码、历史版本与更新日志均托管于 GitHub。" data-en="Full Go source code, release notes, and version archive on GitHub.">完整源码、历史版本与更新日志均托管于 GitHub。</p>
+          <div class="dl-actions">
+            <a class="btn secondary" href="https://github.com/charlzyx/tokbar/releases" target="_blank" rel="noopener">
+              <svg><use href="#ico-github"/></svg>
+              <span data-zh="查看 Releases" data-en="View Releases">查看 Releases</span>
+            </a>
           </div>
-          <h3 data-i18n="f4_t">100% local &amp; instant</h3>
-          <p data-i18n="f4_d">Incremental mtime scans and on-disk caching run purely on your Mac. Thousands of sessions refresh in milliseconds without uploading anything.</p>
-        </div>
+        </article>
       </div>
     </section>
-
-    <section id="install" class="section">
-      <h2 class="section-title" data-i18n="inst_title">Install on macOS</h2>
-      <p class="section-sub" data-i18n="inst_sub">Ad-hoc signed local build without Apple notarization — clear quarantine once after copying.</p>
-
-      <div class="install-box">
-        <ol class="steps">
-          <li>
-            <span class="step-idx">1</span>
-            <span data-i18n="inst_1">Download <strong>tokbar-0.2.1.dmg</strong> and drag <strong>TokBar.app</strong> into <code>/Applications</code>.</span>
-          </li>
-          <li>
-            <span class="step-idx">2</span>
-            <span data-i18n="inst_2">If Gatekeeper warns the app is damaged or unidentified, run <code>xattr -cr</code> in Terminal once.</span>
-          </li>
-          <li>
-            <span class="step-idx">3</span>
-            <span data-i18n="inst_3">Launch <strong>TokBar</strong> — it lives in your menu bar and optionally shows in the Dock.</span>
-          </li>
-        </ol>
-
-        <div class="cmd-panel">
-          <div class="cmd-bar">
-            <span data-i18n="cmd_label">Homebrew</span>
-            <button class="copy-btn" id="copyBtn" type="button" data-i18n="copy">Copy</button>
-          </div>
-          <div class="cmd-code" id="xattrCmd">brew install --cask charlzyx/tap/tokbar</div>
-        </div>
-      </div>
-    </section>
-
-    <footer>
-      <span>TokBar · macOS Universal</span>
-      <div class="foot-links">
-        <a href="https://github.com/charlzyx/tokbar" target="_blank" rel="noreferrer">GitHub</a>
-        <a href="https://github.com/charlzyx/tokbar/releases" target="_blank" rel="noreferrer">Releases</a>
-        <a href="https://mygo.run" target="_blank" rel="noreferrer">Built with MyGo</a>
-      </div>
-    </footer>
   </main>
 
-  <script>
-    const i18n = {
-      en: {
-        nav_preview: "Preview",
-        nav_install: "Install",
-        nav_dl: "Download",
-        hero_title: "Your AI coding tokens, in the menu bar.",
-        hero_lead: "A quiet native macOS menu bar & desktop app written in pure Go. Track token usage across 15 coding agents and search past chats with ⌘K.",
-        cta_dl: "Download for macOS",
-        cta_gh: "View Source",
-        hero_meta: "v0.2.1 · Universal (Apple Silicon & Intel) · 15 MB · Pure Go, Zero WebView",
-        tab_comfy: "Standalone Window",
-        tab_heat: "Heatmap",
-        tab_trend: "Curve",
-        tab_search: "⌘K Search",
-        feat_title: "Built native, kept light",
-        feat_sub: "Rendered on GPU with MyGo — no browser engine running in your menu bar.",
-        f1_t: "Multi-agent token telemetry",
-        f1_d: "Aggregates local sessions across 15 AI coding tools including Codex .zst archives, Cursor, Copilot, Zed & Gemini CLI. Unused clients stay hidden automatically.",
-        f2_t: "⌘K FTS5 session search",
-        f2_d: "Local SQLite FTS5 + BM25 index with CJK/English tokenization. User prompts and assistant replies rank first — hit Enter to copy the CLI resume command.",
-        f3_t: "Menu bar popover & desktop window",
-        f3_d: "Peek from the menu bar at 436×612, or detach into a resizable 824×736 window with native traffic lights, VibrancyGlass blur, and scrollbar-free scroll.",
-        f4_t: "100% local & instant",
-        f4_d: "Incremental mtime scans and on-disk caching run purely on your Mac. Thousands of sessions refresh in milliseconds without uploading anything.",
-        inst_title: "Install on macOS",
-        inst_sub: "Install via Homebrew Cask (auto-clears Gatekeeper quarantine), or download the universal DMG.",
-        inst_1: "<strong>Homebrew (Recommended):</strong> run <code>brew install --cask charlzyx/tap/tokbar</code> in Terminal.",
-        inst_2: "<strong>Manual DMG:</strong> download <strong>tokbar-0.2.1.dmg</strong>, drag into <code>/Applications</code>, then run <code>xattr -cr /Applications/TokBar.app</code> once.",
-        inst_3: "Launch <strong>TokBar</strong> — it lives in your menu bar and optionally shows in the Dock.",
-        cmd_label: "Homebrew",
-        copy: "Copy",
-        copied: "Copied"
-      },
-      zh: {
-        nav_preview: "预览",
-        nav_install: "安装",
-        nav_dl: "下载",
-        hero_title: "把所有 AI Coding 用量与对话，收进 macOS 菜单栏。",
-        hero_lead: "纯 Go 原生渲染、零 WebView。汇总 15 款 Coding Agent Token 消耗、热力图与趋势曲线，并内置 ⌘K 全文会话检索。",
-        cta_dl: "下载 macOS 版",
-        cta_gh: "查看源码",
-        hero_meta: "v0.2.1 · Universal 通用包 (Apple Silicon / Intel) · 15 MB · 零 WebView",
-        tab_comfy: "独立舒适窗口",
-        tab_heat: "菜单栏热力图",
-        tab_trend: "趋势曲线",
-        tab_search: "⌘K 搜索",
-        feat_title: "原生质感，轻到无感",
-        feat_sub: "由 MyGo 原生 GPU 直接绘制，菜单栏常驻没有浏览器进程包袱。",
-        f1_t: "15 款 Coding Agent 汇总",
-        f1_d: "本地解析 Antigravity、Codex（含 .zst 归档解包）、Claude Code、Cursor、Copilot、Zed、Gemini CLI、Cline、Roo Code、OMP、Pi、OpenCode、Qwen、Droid、Amp，无数据客户端自动隐藏。",
-        f2_t: "⌘K FTS5 全文检索",
-        f2_d: "基于本地 SQLite FTS5 + BM25，支持中英文自动分词与提问/回答加权；按需预览正文，回车一键复制 CLI 恢复命令。",
-        f3_t: "菜单栏卡片 + 独立窗口",
-        f3_d: "平时点开 436×612 轻巧扫一眼；切到 824×736 独立窗口自带原生红绿灯、自由缩放、顶栏拖动与隐藏滚动条整体顺滑滚动。",
-        f4_t: "100% 本地扫描与缓存",
-        f4_d: "增量 mtime 扫描与本地 SQLite 索引完全离线运行，数千会话毫秒刷新，数据不离开本机。",
-        inst_title: "macOS 安装说明",
-        inst_sub: "推荐使用 Homebrew Cask 一键安装（自动清除隔离属性），或手动下载通用版 DMG。",
-        inst_1: "<strong>Homebrew（推荐）：</strong>在终端执行 <code>brew install --cask charlzyx/tap/tokbar</code> 即可直接打开。",
-        inst_2: "<strong>手动 DMG：</strong>下载 <strong>tokbar-0.2.1.dmg</strong> 拖入 <code>/Applications</code>，首次打开前执行一次 <code>xattr -cr /Applications/TokBar.app</code>。",
-        inst_3: "启动 <strong>TokBar</strong>：常驻顶部菜单栏，右键图标可切换显示样式、独立窗口或 Dock 图标。",
-        cmd_label: "Homebrew",
-        copy: "复制",
-        copied: "已复制"
-      }
-    };
-
-    const tabs = {
-      comfy: {
-        src: "/screenshots/comfy-dashboard.png",
-        cls: "wide",
-        tl: true,
-        bar: false,
-        en: "Standalone desktop window with native traffic lights, Liquid Glass & scrollbar-free scroll.",
-        zh: "带原生红绿灯的独立舒适窗口：支持自由缩放、顶栏拖动与隐藏滚动条整体顺滑浏览。"
-      },
-      heat: {
-        src: "/screenshots/compact-heat.png",
-        cls: "compact",
-        tl: false,
-        bar: true,
-        en: "Menu bar popover (Light) with 22-week calendar/hourly heatmap and client switcher.",
-        zh: "菜单栏紧凑卡片（浅色）：22 周活跃热力图、悬停详情与客户端快速切换。"
-      },
-      trend: {
-        src: "/screenshots/compact-trend.png",
-        cls: "compact",
-        tl: false,
-        bar: true,
-        en: "Menu bar popover (Dark) switched to smooth cubic curve trend and model breakdown.",
-        zh: "菜单栏紧凑卡片（深色）：平滑曲线趋势图，底端模型自然露头提示可继续下滑。"
-      },
-      search: {
-        src: "/screenshots/compact-search.png",
-        cls: "compact",
-        tl: false,
-        bar: true,
-        en: "⌘K SQLite FTS5 + BM25 session search with instant CLI resume command copy.",
-        zh: "⌘K 全文会话检索：BM25 智能排序、对话预览与一键复制终端恢复命令。"
-      }
-    };
-
-    let lang = (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
-    let tab = "comfy";
-    const sysDark = window.matchMedia("(prefers-color-scheme: dark)");
-    let theme = localStorage.getItem("tokbar_theme") || (sysDark.matches ? "dark" : "light");
-
-    function renderTheme() {
-      document.documentElement.setAttribute("data-theme", theme);
-      document.getElementById("themeBtn").textContent = theme === "dark" ? "☀" : "☾";
-    }
-
-    function renderLang() {
-      const d = i18n[lang];
-      document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
-      document.getElementById("langBtn").textContent = lang === "zh" ? "EN" : "中文";
-      document.querySelectorAll("[data-i18n]").forEach((el) => {
-        const k = el.getAttribute("data-i18n");
-        if (d[k]) el.innerHTML = d[k];
-      });
-      renderTab(tab);
-    }
-
-    function renderTab(name) {
-      tab = name;
-      const item = tabs[name];
-      document.querySelectorAll(".seg-btn").forEach((b) => {
-        b.classList.toggle("active", b.getAttribute("data-tab") === name);
-      });
-      document.getElementById("menubarSim").classList.toggle("visible", item.bar);
-      document.getElementById("shotFrame").className = "shot-frame " + item.cls;
-      document.getElementById("trafficLights").style.display = item.tl ? "flex" : "none";
-      document.getElementById("shotImg").src = item.src;
-      document.getElementById("shotCaption").textContent = lang === "zh" ? item.zh : item.en;
-    }
-
-    window.addEventListener("scroll", () => {
-      document.getElementById("hdr").classList.toggle("scrolled", window.scrollY > 8);
-    }, { passive: true });
-
-    document.getElementById("themeBtn").addEventListener("click", () => {
-      theme = theme === "dark" ? "light" : "dark";
-      localStorage.setItem("tokbar_theme", theme);
-      renderTheme();
-    });
-
-    document.getElementById("langBtn").addEventListener("click", () => {
-      lang = lang === "en" ? "zh" : "en";
-      renderLang();
-    });
-
-    document.querySelectorAll(".seg-btn").forEach((b) => {
-      b.addEventListener("click", () => renderTab(b.getAttribute("data-tab")));
-    });
-
-    document.getElementById("copyBtn").addEventListener("click", async () => {
-      const cmd = document.getElementById("xattrCmd").textContent.trim();
-      try {
-        await navigator.clipboard.writeText(cmd);
-        const btn = document.getElementById("copyBtn");
-        btn.textContent = i18n[lang].copied;
-        setTimeout(() => { btn.textContent = i18n[lang].copy; }, 1600);
-      } catch (_) {}
-    });
-
-    renderTheme();
-    renderLang();
-  </script>
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img class="icon-light" src="./assets/app-icon-256.png" alt="">
+        <img class="icon-dark" src="./assets/app-icon-dark-256.png" alt="">
+        <span>TokBar</span>
+      </div>
+      <div class="footer-links">
+        <span class="footer-series-label" data-zh="Bar 系列" data-en="Bar Series">Bar 系列</span>
+        <a href="https://litebar.litechao.com/" target="_blank" rel="noopener">LiteBar</a>
+        <a href="https://otpbar.litechao.com/" target="_blank" rel="noopener">OtpBar</a>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <a href="https://github.com/charlzyx/tokbar" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/charlzyx/tokbar/releases" target="_blank" rel="noopener" data-zh="发布记录" data-en="Releases">发布记录</a>
+        <a href="/llms.txt">llms.txt</a>
+      </div>
+    </div>
+  </footer>
 </body>
 </html>

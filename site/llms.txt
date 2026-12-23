@@ -1,0 +1,33 @@
+# TokBar — Native macOS Menu Bar AI Coding Token Monitor & ⌘K Session Search
+
+Website: https://tokbar.litechao.com
+GitHub: https://github.com/charlzyx/tokbar
+Homebrew (macOS): brew install --cask charlzyx/tap/tokbar
+macOS DMG (Universal · Apple Developer ID Signed & Notarized): https://tokbar.litechao.com/download/dmg
+Update Manifest: https://tokbar.litechao.com/api/update.json
+
+## Bar Series (LiteChao macOS Utilities)
+
+- LiteBar (Menu Bar Organizer, Clipboard, Notes, Snip & Screen Recorder): https://litebar.litechao.com
+- OtpBar (Pure-Local Email OTP, 2FA TOTP & AI-Safe Credentials CLI): https://otpbar.litechao.com
+- TokBar (AI Coding Token Telemetry & ⌘K Session Search): https://tokbar.litechao.com
+
+## Overview
+
+TokBar is an open-source, pure-Go + MyGo native macOS menu bar & desktop application (zero WebView / zero Electron) featuring macOS 26/27 Liquid Glass vibrancy (`NSGlassEffectView`):
+1. Multi-agent token telemetry across 15 local AI coding tools:
+   Antigravity, Codex (including `.zst` archives), Claude Code, Cursor, GitHub Copilot, Zed, Gemini CLI, Cline, Roo Code (incl. Kilo Code), OMP, Pi, OpenCode, Qwen Code, Factory Droid, and Amp.
+2. `⌘K` local full-text session search powered by SQLite FTS5 v3 + BM25 with CJK/English tokenization, preview pane, one-click CLI resume command copy, and workspace directory reveal.
+3. Dual window modes: compact menu bar popover + detachable resizable standalone desktop window with optional Dock icon.
+4. 100% local & private: incremental rollup cache and idle-aware background scanning; zero cloud uploads or telemetry.
+
+## CLI Diagnostics
+
+```bash
+# Print token summary & index status in terminal
+go run . --print-stats
+
+# Install or upgrade via Homebrew Cask
+brew install --cask charlzyx/tap/tokbar
+brew upgrade --cask tokbar
+```

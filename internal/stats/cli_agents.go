@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -43,10 +44,14 @@ func discoverFilesByExt(dirs []string, matchFn func(path string, name string) bo
 				return nil
 			}
 			seen[p] = struct{}{}
-			if st, ok := statDB(p); ok && st.DBSize > 0 {
+			info, err := d.Info()
+			if err == nil && info.Size() > 0 {
 				out = append(out, piSessionFile{
-					Path:  p,
-					Stamp: st,
+					Path: p,
+					Stamp: dbStamp{
+						DBMtimeNano: info.ModTime().UnixNano(),
+						DBSize:      info.Size(),
+					},
 				})
 			}
 			return nil
@@ -55,29 +60,27 @@ func discoverFilesByExt(dirs []string, matchFn func(path string, name string) bo
 	return out
 }
 
-func scanGemini(dirs []string, cached map[string]cachedDBEntry) ([]CachedEvent, []SessionMeta, int, bool, map[string]cachedDBEntry) {
+func scanGemini(dirs []string, cached map[string]*fileSummary) sourceScanOutput {
 	return scanGeminiFamily(SourceGemini, dirs, cached)
 }
 
-func scanGeminiFamily(src SourceKey, dirs []string, cached map[string]cachedDBEntry) ([]CachedEvent, []SessionMeta, int, bool, map[string]cachedDBEntry) {
+func scanGeminiFamily(src SourceKey, dirs []string, cached map[string]*fileSummary) sourceScanOutput {
+	var out sourceScanOutput
 	files := discoverFilesByExt(dirs, func(p, name string) bool {
 		return strings.HasPrefix(name, "session-") && strings.HasSuffix(name, ".json")
 	})
 	if len(files) == 0 {
-		return nil, nil, 0, len(cached) > 0, map[string]cachedDBEntry{}
+		out.Deletes = collectDeletedPaths(src, cached, nil)
+		out.Dirty = len(out.Deletes) > 0
+		return out
 	}
-	var allEvents []CachedEvent
-	var allMeta []SessionMeta
-	decodeErrs := 0
-	newCache := make(map[string]cachedDBEntry, len(files))
-	dirty := false
 
+	out.Summaries = make([]*fileSummary, 0, len(files))
+	seen := make(map[string]struct{}, len(files))
 	for _, sf := range files {
+		seen[sf.Path] = struct{}{}
 		if entry, ok := cached[sf.Path]; ok && entry.Stamp == sf.Stamp {
-			newCache[sf.Path] = entry
-			allEvents = append(allEvents, entry.Events...)
-			allMeta = append(allMeta, entry.Meta...)
-			decodeErrs += entry.DecodeErrors
+			out.Summaries = append(out.Summaries, entry)
 			continue
 		}
 		evts, meta, err := parseGeminiSessionFile(src, sf.Path)
@@ -89,17 +92,26 @@ func scanGeminiFamily(src SourceKey, dirs []string, cached map[string]cachedDBEn
 		if meta.ConvKey != "" {
 			metas = []SessionMeta{meta}
 		}
-		entry := cachedDBEntry{Stamp: sf.Stamp, DecodeErrors: errs, Events: evts, Meta: metas}
-		newCache[sf.Path] = entry
-		allEvents = append(allEvents, evts...)
-		allMeta = append(allMeta, metas...)
-		decodeErrs += errs
-		dirty = true
+		fs, reqHashes := buildFileSummary(src, sf.Path, sf.Stamp, errs, evts, metas)
+		var rawEvs []CachedEvent
+		if len(reqHashes) > 0 {
+			rawEvs = evts
+		}
+		out.Summaries = append(out.Summaries, fs)
+		out.Upserts = append(out.Upserts, cacheUpsert{
+			Source:    src,
+			Path:      sf.Path,
+			Summary:   fs,
+			ReqHashes: reqHashes,
+			RawEvents: rawEvs,
+		})
+		out.Dirty = true
 	}
-	if len(newCache) != len(cached) {
-		dirty = true
+	out.Deletes = collectDeletedPaths(src, cached, seen)
+	if len(out.Deletes) > 0 {
+		out.Dirty = true
 	}
-	return allEvents, allMeta, decodeErrs, dirty, newCache
+	return out
 }
 
 type geminiSessionDoc struct {
@@ -232,8 +244,11 @@ func extractGeminiBodies(path string) (string, string) {
 }
 
 func loadGeminiPreview(path string, maxTurns int) ([]PreviewTurn, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readFileCapped(path, maxPreviewFileBytes)
 	if err != nil {
+		if errors.Is(err, errPreviewFileTooLarge) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	var doc geminiSessionDoc
@@ -295,25 +310,23 @@ func DefaultRooDirs() []string {
 	return vscodeGlobalStorageRoots("rooveterinaryinc.roo-cline", "kilocode.kilo-code")
 }
 
-func scanClineFamily(src SourceKey, taskRoots []string, cached map[string]cachedDBEntry) ([]CachedEvent, []SessionMeta, int, bool, map[string]cachedDBEntry) {
+func scanClineFamily(src SourceKey, taskRoots []string, cached map[string]*fileSummary) sourceScanOutput {
+	var out sourceScanOutput
 	files := discoverFilesByExt(taskRoots, func(p, name string) bool {
 		return name == "ui_messages.json"
 	})
 	if len(files) == 0 {
-		return nil, nil, 0, len(cached) > 0, map[string]cachedDBEntry{}
+		out.Deletes = collectDeletedPaths(src, cached, nil)
+		out.Dirty = len(out.Deletes) > 0
+		return out
 	}
-	var allEvents []CachedEvent
-	var allMeta []SessionMeta
-	decodeErrs := 0
-	newCache := make(map[string]cachedDBEntry, len(files))
-	dirty := false
 
+	out.Summaries = make([]*fileSummary, 0, len(files))
+	seen := make(map[string]struct{}, len(files))
 	for _, sf := range files {
+		seen[sf.Path] = struct{}{}
 		if entry, ok := cached[sf.Path]; ok && entry.Stamp == sf.Stamp {
-			newCache[sf.Path] = entry
-			allEvents = append(allEvents, entry.Events...)
-			allMeta = append(allMeta, entry.Meta...)
-			decodeErrs += entry.DecodeErrors
+			out.Summaries = append(out.Summaries, entry)
 			continue
 		}
 		evts, meta, err := parseClineTask(src, sf.Path)
@@ -325,17 +338,26 @@ func scanClineFamily(src SourceKey, taskRoots []string, cached map[string]cached
 		if meta.ConvKey != "" {
 			metas = []SessionMeta{meta}
 		}
-		entry := cachedDBEntry{Stamp: sf.Stamp, DecodeErrors: errs, Events: evts, Meta: metas}
-		newCache[sf.Path] = entry
-		allEvents = append(allEvents, evts...)
-		allMeta = append(allMeta, metas...)
-		decodeErrs += errs
-		dirty = true
+		fs, reqHashes := buildFileSummary(src, sf.Path, sf.Stamp, errs, evts, metas)
+		var rawEvs []CachedEvent
+		if len(reqHashes) > 0 {
+			rawEvs = evts
+		}
+		out.Summaries = append(out.Summaries, fs)
+		out.Upserts = append(out.Upserts, cacheUpsert{
+			Source:    src,
+			Path:      sf.Path,
+			Summary:   fs,
+			ReqHashes: reqHashes,
+			RawEvents: rawEvs,
+		})
+		out.Dirty = true
 	}
-	if len(newCache) != len(cached) {
-		dirty = true
+	out.Deletes = collectDeletedPaths(src, cached, seen)
+	if len(out.Deletes) > 0 {
+		out.Dirty = true
 	}
-	return allEvents, allMeta, decodeErrs, dirty, newCache
+	return out
 }
 
 type clineUIMessage struct {
@@ -431,7 +453,7 @@ func extractClineBodies(uiPath string) (string, string) {
 func loadClinePreview(uiPath string, maxTurns int) ([]PreviewTurn, error) {
 	// Prefer api_conversation_history.json when present alongside ui_messages.json.
 	histPath := filepath.Join(filepath.Dir(uiPath), "api_conversation_history.json")
-	if raw, err := os.ReadFile(histPath); err == nil {
+	if raw, err := readFileCapped(histPath, maxPreviewFileBytes); err == nil {
 		var hist []struct {
 			Role    string          `json:"role"`
 			Content json.RawMessage `json:"content"`
@@ -456,8 +478,11 @@ func loadClinePreview(uiPath string, maxTurns int) ([]PreviewTurn, error) {
 		}
 	}
 
-	raw, err := os.ReadFile(uiPath)
+	raw, err := readFileCapped(uiPath, maxPreviewFileBytes)
 	if err != nil {
+		if errors.Is(err, errPreviewFileTooLarge) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	var msgs []clineUIMessage
@@ -499,25 +524,23 @@ func DefaultQwenDirs() []string {
 	return out
 }
 
-func scanQwen(dirs []string, cached map[string]cachedDBEntry) ([]CachedEvent, []SessionMeta, int, bool, map[string]cachedDBEntry) {
+func scanQwen(dirs []string, cached map[string]*fileSummary) sourceScanOutput {
+	var out sourceScanOutput
 	files := discoverFilesByExt(dirs, func(p, name string) bool {
 		return strings.HasSuffix(name, ".jsonl") || (strings.HasPrefix(name, "session-") && strings.HasSuffix(name, ".json"))
 	})
 	if len(files) == 0 {
-		return nil, nil, 0, len(cached) > 0, map[string]cachedDBEntry{}
+		out.Deletes = collectDeletedPaths(SourceQwen, cached, nil)
+		out.Dirty = len(out.Deletes) > 0
+		return out
 	}
-	var allEvents []CachedEvent
-	var allMeta []SessionMeta
-	decodeErrs := 0
-	newCache := make(map[string]cachedDBEntry, len(files))
-	dirty := false
 
+	out.Summaries = make([]*fileSummary, 0, len(files))
+	seen := make(map[string]struct{}, len(files))
 	for _, sf := range files {
+		seen[sf.Path] = struct{}{}
 		if entry, ok := cached[sf.Path]; ok && entry.Stamp == sf.Stamp {
-			newCache[sf.Path] = entry
-			allEvents = append(allEvents, entry.Events...)
-			allMeta = append(allMeta, entry.Meta...)
-			decodeErrs += entry.DecodeErrors
+			out.Summaries = append(out.Summaries, entry)
 			continue
 		}
 		var evts []CachedEvent
@@ -536,17 +559,26 @@ func scanQwen(dirs []string, cached map[string]cachedDBEntry) ([]CachedEvent, []
 		if meta.ConvKey != "" {
 			metas = []SessionMeta{meta}
 		}
-		entry := cachedDBEntry{Stamp: sf.Stamp, DecodeErrors: errs, Events: evts, Meta: metas}
-		newCache[sf.Path] = entry
-		allEvents = append(allEvents, evts...)
-		allMeta = append(allMeta, metas...)
-		decodeErrs += errs
-		dirty = true
+		fs, reqHashes := buildFileSummary(SourceQwen, sf.Path, sf.Stamp, errs, evts, metas)
+		var rawEvs []CachedEvent
+		if len(reqHashes) > 0 {
+			rawEvs = evts
+		}
+		out.Summaries = append(out.Summaries, fs)
+		out.Upserts = append(out.Upserts, cacheUpsert{
+			Source:    SourceQwen,
+			Path:      sf.Path,
+			Summary:   fs,
+			ReqHashes: reqHashes,
+			RawEvents: rawEvs,
+		})
+		out.Dirty = true
 	}
-	if len(newCache) != len(cached) {
-		dirty = true
+	out.Deletes = collectDeletedPaths(SourceQwen, cached, seen)
+	if len(out.Deletes) > 0 {
+		out.Dirty = true
 	}
-	return allEvents, allMeta, decodeErrs, dirty, newCache
+	return out
 }
 
 // ============================= FACTORY DROID =============================
@@ -564,25 +596,23 @@ func DefaultDroidDirs() []string {
 	return nil
 }
 
-func scanDroid(dirs []string, cached map[string]cachedDBEntry) ([]CachedEvent, []SessionMeta, int, bool, map[string]cachedDBEntry) {
+func scanDroid(dirs []string, cached map[string]*fileSummary) sourceScanOutput {
+	var out sourceScanOutput
 	files := discoverFilesByExt(dirs, func(p, name string) bool {
 		return strings.HasSuffix(name, ".jsonl")
 	})
 	if len(files) == 0 {
-		return nil, nil, 0, len(cached) > 0, map[string]cachedDBEntry{}
+		out.Deletes = collectDeletedPaths(SourceDroid, cached, nil)
+		out.Dirty = len(out.Deletes) > 0
+		return out
 	}
-	var allEvents []CachedEvent
-	var allMeta []SessionMeta
-	decodeErrs := 0
-	newCache := make(map[string]cachedDBEntry, len(files))
-	dirty := false
 
+	out.Summaries = make([]*fileSummary, 0, len(files))
+	seen := make(map[string]struct{}, len(files))
 	for _, sf := range files {
+		seen[sf.Path] = struct{}{}
 		if entry, ok := cached[sf.Path]; ok && entry.Stamp == sf.Stamp {
-			newCache[sf.Path] = entry
-			allEvents = append(allEvents, entry.Events...)
-			allMeta = append(allMeta, entry.Meta...)
-			decodeErrs += entry.DecodeErrors
+			out.Summaries = append(out.Summaries, entry)
 			continue
 		}
 		evts, meta, err := parseGenericAgentJSONL(SourceDroid, sf.Path)
@@ -594,17 +624,26 @@ func scanDroid(dirs []string, cached map[string]cachedDBEntry) ([]CachedEvent, [
 		if meta.ConvKey != "" {
 			metas = []SessionMeta{meta}
 		}
-		entry := cachedDBEntry{Stamp: sf.Stamp, DecodeErrors: errs, Events: evts, Meta: metas}
-		newCache[sf.Path] = entry
-		allEvents = append(allEvents, evts...)
-		allMeta = append(allMeta, metas...)
-		decodeErrs += errs
-		dirty = true
+		fs, reqHashes := buildFileSummary(SourceDroid, sf.Path, sf.Stamp, errs, evts, metas)
+		var rawEvs []CachedEvent
+		if len(reqHashes) > 0 {
+			rawEvs = evts
+		}
+		out.Summaries = append(out.Summaries, fs)
+		out.Upserts = append(out.Upserts, cacheUpsert{
+			Source:    SourceDroid,
+			Path:      sf.Path,
+			Summary:   fs,
+			ReqHashes: reqHashes,
+			RawEvents: rawEvs,
+		})
+		out.Dirty = true
 	}
-	if len(newCache) != len(cached) {
-		dirty = true
+	out.Deletes = collectDeletedPaths(SourceDroid, cached, seen)
+	if len(out.Deletes) > 0 {
+		out.Dirty = true
 	}
-	return allEvents, allMeta, decodeErrs, dirty, newCache
+	return out
 }
 
 type genericUsage struct {
@@ -635,6 +674,11 @@ func parseGenericAgentJSONL(src SourceKey, path string) ([]CachedEvent, SessionM
 		return nil, SessionMeta{}, err
 	}
 	defer f.Close()
+
+	var fallbackTS int64
+	if info, err := f.Stat(); err == nil {
+		fallbackTS = info.ModTime().Unix()
+	}
 
 	sid := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 	title := ""
@@ -739,9 +783,7 @@ func parseGenericAgentJSONL(src SourceKey, path string) ([]CachedEvent, SessionM
 			ts = normalizeEpochSec(int64(tv))
 		}
 		if ts == 0 {
-			if info, err := os.Stat(path); err == nil {
-				ts = info.ModTime().Unix()
-			}
+			ts = fallbackTS
 		}
 		if model == "" {
 			model = string(src)
@@ -874,25 +916,23 @@ func DefaultAmpDirs() []string {
 	return out
 }
 
-func scanAmp(dirs []string, cached map[string]cachedDBEntry) ([]CachedEvent, []SessionMeta, int, bool, map[string]cachedDBEntry) {
+func scanAmp(dirs []string, cached map[string]*fileSummary) sourceScanOutput {
+	var out sourceScanOutput
 	files := discoverFilesByExt(dirs, func(p, name string) bool {
 		return strings.HasSuffix(name, ".json")
 	})
 	if len(files) == 0 {
-		return nil, nil, 0, len(cached) > 0, map[string]cachedDBEntry{}
+		out.Deletes = collectDeletedPaths(SourceAmp, cached, nil)
+		out.Dirty = len(out.Deletes) > 0
+		return out
 	}
-	var allEvents []CachedEvent
-	var allMeta []SessionMeta
-	decodeErrs := 0
-	newCache := make(map[string]cachedDBEntry, len(files))
-	dirty := false
 
+	out.Summaries = make([]*fileSummary, 0, len(files))
+	seen := make(map[string]struct{}, len(files))
 	for _, sf := range files {
+		seen[sf.Path] = struct{}{}
 		if entry, ok := cached[sf.Path]; ok && entry.Stamp == sf.Stamp {
-			newCache[sf.Path] = entry
-			allEvents = append(allEvents, entry.Events...)
-			allMeta = append(allMeta, entry.Meta...)
-			decodeErrs += entry.DecodeErrors
+			out.Summaries = append(out.Summaries, entry)
 			continue
 		}
 		evts, meta, err := parseAmpThread(sf.Path)
@@ -904,17 +944,26 @@ func scanAmp(dirs []string, cached map[string]cachedDBEntry) ([]CachedEvent, []S
 		if meta.ConvKey != "" {
 			metas = []SessionMeta{meta}
 		}
-		entry := cachedDBEntry{Stamp: sf.Stamp, DecodeErrors: errs, Events: evts, Meta: metas}
-		newCache[sf.Path] = entry
-		allEvents = append(allEvents, evts...)
-		allMeta = append(allMeta, metas...)
-		decodeErrs += errs
-		dirty = true
+		fs, reqHashes := buildFileSummary(SourceAmp, sf.Path, sf.Stamp, errs, evts, metas)
+		var rawEvs []CachedEvent
+		if len(reqHashes) > 0 {
+			rawEvs = evts
+		}
+		out.Summaries = append(out.Summaries, fs)
+		out.Upserts = append(out.Upserts, cacheUpsert{
+			Source:    SourceAmp,
+			Path:      sf.Path,
+			Summary:   fs,
+			ReqHashes: reqHashes,
+			RawEvents: rawEvs,
+		})
+		out.Dirty = true
 	}
-	if len(newCache) != len(cached) {
-		dirty = true
+	out.Deletes = collectDeletedPaths(SourceAmp, cached, seen)
+	if len(out.Deletes) > 0 {
+		out.Dirty = true
 	}
-	return allEvents, allMeta, decodeErrs, dirty, newCache
+	return out
 }
 
 type ampThreadDoc struct {
@@ -1044,8 +1093,11 @@ func extractAmpBodies(path string) (string, string) {
 }
 
 func loadAmpPreview(path string, maxTurns int) ([]PreviewTurn, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readFileCapped(path, maxPreviewFileBytes)
 	if err != nil {
+		if errors.Is(err, errPreviewFileTooLarge) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	var doc ampThreadDoc

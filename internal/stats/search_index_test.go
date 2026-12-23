@@ -186,3 +186,116 @@ func TestSearchIndexBM25UserAgentPriorityAndBodyExtraction(t *testing.T) {
 		t.Fatalf("expected persisted 5/5 bodies, got %d/%d err=%v", ib, td, err)
 	}
 }
+
+func TestSearchIndexV3ContentlessV2MigrationAndAgyNoStall(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Create a mock legacy search_index_v2.sqlite containing a pre-extracted body.
+	v2Path := filepath.Join(tmp, "search_index_v2.sqlite")
+	v2DB, err := sql.Open("sqlite", v2Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = v2DB.Exec(`
+		CREATE TABLE sessions_doc (doc_id INTEGER PRIMARY KEY, conv_key TEXT UNIQUE, source TEXT, body_stamp TEXT, body_indexed INTEGER);
+		CREATE TABLE sessions_body (doc_id INTEGER PRIMARY KEY, user_raw TEXT, agent_raw TEXT);
+		INSERT INTO sessions_doc VALUES (1, 'omp:v2-sess', 'omp', '123456789:4096', 1);
+		INSERT INTO sessions_body VALUES (1, 'migrated user prompt from v2', 'migrated assistant reply from v2');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = v2DB.Close()
+
+	// 2. Open search_index_v3.sqlite in the same directory.
+	v3Path := filepath.Join(tmp, "search_index_v3.sqlite")
+	idx, err := OpenSearchIndex(v3Path)
+	if err != nil {
+		t.Fatalf("OpenSearchIndex v3: %v", err)
+	}
+	defer idx.Close()
+
+	// Verify contentless FTS5 (sessions_fts_content table must NOT exist!) and covering index plan.
+	var contentTblCnt int
+	_ = idx.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'sessions_fts_content'`).Scan(&contentTblCnt)
+	if contentTblCnt != 0 {
+		t.Fatalf("expected contentless FTS5 without sessions_fts_content table, found %d", contentTblCnt)
+	}
+	var planDetail string
+	var p1, p2, p3 int
+	if err := idx.db.QueryRow(`EXPLAIN QUERY PLAN SELECT doc_id, conv_key, meta_sig, body_stamp, body_indexed FROM sessions_doc`).Scan(&p1, &p2, &p3, &planDetail); err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN failed: %v", err)
+	}
+	if !strings.Contains(planDetail, "idx_sessions_doc_sync") {
+		t.Fatalf("expected covering index idx_sessions_doc_sync in query plan, got: %s", planDetail)
+	}
+
+	// 3. Build a Snapshot with:
+	//    - omp:v2-sess carrying SourceMtimeNano/SourceSize (SourcePath intentionally nonexistent to prove zero os.Stat + v2 migration!)
+	//    - old Agy session (>10m old) absent from conversations_fts (must NOT stall at body_indexed=0!)
+	oldTS := time.Now().Add(-2 * time.Hour).Unix()
+	snap := &Snapshot{
+		dataVersion: 42,
+		Sessions: []SessionInfo{
+			{
+				ConvKey:         "omp:v2-sess",
+				Source:          SourceOMP,
+				SessionID:       "v2-sess",
+				Title:           "V2 migrated session",
+				SourcePath:      filepath.Join(tmp, "does-not-exist.jsonl"),
+				SourceMtimeNano: 123456789,
+				SourceSize:      4096,
+				TotalTokens:     1000,
+				LastTS:          oldTS,
+			},
+			{
+				ConvKey:     "agy:/tmp/old-agy.db",
+				Source:      SourceAgy,
+				SessionID:   "old-agy",
+				Title:       "Old Agy without FTS chunk",
+				Preview:     "agy preview fallback text",
+				SourcePath:  "/tmp/old-agy.db",
+				TotalTokens: 500,
+				LastTS:      oldTS,
+			},
+		},
+	}
+
+	// Verify sessionBodyStamp uses SourceMtimeNano/SourceSize without hitting disk.
+	if got := sessionBodyStamp(snap.Sessions[0]); got != "123456789:4096" {
+		t.Fatalf("sessionBodyStamp = %q, want 123456789:4096", got)
+	}
+	if ms := computeMetaSig(snap.Sessions[0]); len(ms) > 16 {
+		t.Fatalf("expected compact hashed meta_sig (<=16 hex chars), got %q", ms)
+	}
+
+	ib, td, err := idx.SyncSnapshot(snap, nil)
+	if err != nil || td != 2 || ib != 1 {
+		t.Fatalf("SyncSnapshot ib=%d td=%d err=%v (want 1/2: Agy resolved immediately, OMP pending v2 migration)", ib, td, err)
+	}
+
+	// IndexBodyBatch should migrate omp:v2-sess body from v2 and delete search_index_v2.sqlite!
+	proc, rem, err := idx.IndexBodyBatch(10)
+	if err != nil || proc != 1 || rem != 0 {
+		t.Fatalf("IndexBodyBatch proc=%d rem=%d err=%v (want 1/0)", proc, rem, err)
+	}
+	if _, err := os.Stat(v2Path); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy search_index_v2.sqlite to be removed after migration")
+	}
+
+	// Search must find the migrated v2 body AND the Agy preview fallback.
+	res, err := idx.Search(SourceOMP, "migrated user prompt", SortRelevance, 10)
+	if err != nil || res.TotalMatched != 1 || res.Hits[0].Session.SessionID != "v2-sess" {
+		t.Fatalf("migrated v2 search failed: %+v err=%v", res, err)
+	}
+	resAgy, err := idx.Search(SourceAgy, "fallback text", SortRelevance, 10)
+	if err != nil || resAgy.TotalMatched != 1 || resAgy.Hits[0].Session.SessionID != "old-agy" {
+		t.Fatalf("old Agy fallback search failed: %+v err=%v", resAgy, err)
+	}
+
+	// Repeat SyncSnapshot with same dataVersion -> instant fast path, still 2/2.
+	ib2, td2, err := idx.SyncSnapshot(snap, nil)
+	if err != nil || ib2 != 2 || td2 != 2 {
+		t.Fatalf("second SyncSnapshot ib=%d td=%d err=%v", ib2, td2, err)
+	}
+}
