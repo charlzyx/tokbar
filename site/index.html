@@ -47,7 +47,7 @@
     })();
   </script>
   <link rel="stylesheet" href="./style.css?v=3">
-  <script defer src="./app.js?v=4"></script>
+  <script defer src="./app.js?v=5"></script>
 </head>
 <body>
   <svg class="svg-defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -107,14 +107,14 @@
           <span data-zh="Token 烧了多少，" data-en="AI coding tokens,">Token 烧了多少，</span><br>
           <span class="accent" data-zh="抬头便知" data-en="at a glance">抬头便知</span>
         </h1>
-        <p class="hero-lead" data-zh="纯 Go 原生渲染、零 WebView。15 款 Coding Agent 用量、热力图与趋势一览无余，按 ⌘K 搜遍本地旧会话。" data-en="Pure Go + MyGo native GPU rendering, zero WebView. Track 15 coding agents and search past local chats with ⌘K.">
-          纯 Go 原生渲染、零 WebView。15 款 Coding Agent 用量、热力图与趋势一览无余，按 ⌘K 搜遍本地旧会话。
+        <p class="hero-lead" data-zh="如今写代码，动辄开三五个 AI 助手，月底账单却像一笔糊涂账。纯 Go 原生渲染、不套浏览器壳子，15 款 Coding Agent 的用量与热力图一目了然，按 ⌘K 还能翻出往日旧会话。" data-en="Pure Go + MyGo native GPU rendering, zero WebView. Track 15 coding agents and search past local chats with ⌘K.">
+          如今写代码，动辄开三五个 AI 助手，月底账单却像一笔糊涂账。纯 Go 原生渲染、不套浏览器壳子，15 款 Coding Agent 的用量与热力图一目了然，按 ⌘K 还能翻出往日旧会话。
         </p>
 
         <div class="cta-row">
           <a id="heroDmgBtn" class="btn primary" href="/download/dmg">
             <svg><use href="#ico-apple"/></svg>
-            <span data-zh="下载 macOS (.dmg)" data-en="Download macOS (.dmg)">下载 macOS (.dmg)</span>
+            <span data-zh="下载 macOS 版" data-en="Download for Mac">下载 macOS 版</span>
           </a>
           <a class="btn secondary" href="https://github.com/charlzyx/tokbar" target="_blank" rel="noopener">
             <svg><use href="#ico-github"/></svg>
@@ -137,7 +137,7 @@
         <div class="meta-strip">
           <span class="verified-badge"><svg><use href="#ico-shield"/></svg><span data-zh="已公证" data-en="Notarized">已公证</span></span>
           <span class="sep">·</span>
-          <span><span data-version>v0.3.1</span> · Universal (Apple Silicon &amp; Intel)</span>
+          <span><span data-version>v0.3.1</span> · Apple Silicon · Intel 通用</span>
           <span class="sep">·</span>
           <a href="#download" data-zh="校验与下载 ↓" data-en="SHA-256 &amp; DMG ↓">校验与下载 ↓</a>
         </div>
@@ -171,7 +171,7 @@
         <div class="hero-shot-shell">
           <img id="heroShotImg" src="./screenshots/compact-heat.png?v=2" alt="TokBar menu bar popover preview">
         </div>
-        <p id="heroShotHint" class="hero-shot-caption" data-zh="原生液态玻璃菜单栏卡片 · 点击上方标签切换视图" data-en="Native Liquid Glass popover · Click tabs above to switch">原生液态玻璃菜单栏卡片 · 点击上方标签切换视图</p>
+        <p id="heroShotHint" class="hero-shot-caption" data-zh="原生液态玻璃菜单栏卡片，点上方标签随时切换视图" data-en="Native Liquid Glass popover · Click tabs above to switch">原生液态玻璃菜单栏卡片，点上方标签随时切换视图</p>
       </div>
     </section>
 
@@ -202,45 +202,45 @@
         <span>FEATURES</span>
       </div>
       <div class="sec-head">
-        <h2 id="sec-feat-title" data-zh="够轻，也够全" data-en="Native, quiet &amp; complete">够轻，也够全</h2>
-        <p data-zh="由 MyGo 原生 GPU 渲染，菜单栏常驻没有浏览器进程包袱。" data-en="Rendered natively on Metal with MyGo — zero browser engine running in your menu bar.">由 MyGo 原生 GPU 渲染，菜单栏常驻没有浏览器进程包袱。</p>
+        <h2 id="sec-feat-title" data-zh="账要算清，软件却不必重" data-en="Native, quiet &amp; complete">账要算清，软件却不必重</h2>
+        <p data-zh="由 MyGo 直接驱动原生 GPU 渲染，菜单栏常驻，不拖着半个浏览器进程瞎跑。" data-en="Rendered natively on Metal with MyGo — zero browser engine running in your menu bar.">由 MyGo 直接驱动原生 GPU 渲染，菜单栏常驻，不拖着半个浏览器进程瞎跑。</p>
       </div>
 
       <div class="bento-grid">
         <article class="card">
           <div class="card-icon"><svg><use href="#ico-chart"/></svg></div>
           <h3 data-zh="15 款客户端汇总" data-en="15 Coding Agents">15 款客户端汇总</h3>
-          <p data-zh="自动解析 Codex（含 .zst 归档）、Claude Code、Cursor、Copilot、Zed 等 15 款工具，无数据客户端自动隐藏。" data-en="Aggregates local sessions across 15 tools including Codex .zst archives, Claude Code, Cursor, Copilot &amp; Zed. Unused clients stay hidden.">自动解析 Codex（含 .zst 归档）、Claude Code、Cursor、Copilot、Zed 等 15 款工具，无数据客户端自动隐藏。</p>
+          <p data-zh="Codex 连同 .zst 归档、Claude Code、Cursor、Copilot、Zed 等 15 款工具一并算账，没装过的自动隐去，不占地方。" data-en="Aggregates local sessions across 15 tools including Codex .zst archives, Claude Code, Cursor, Copilot &amp; Zed. Unused clients stay hidden.">Codex 连同 .zst 归档、Claude Code、Cursor、Copilot、Zed 等 15 款工具一并算账，没装过的自动隐去，不占地方。</p>
         </article>
 
         <article class="card">
           <div class="card-icon"><svg><use href="#ico-search"/></svg></div>
-          <h3 data-zh="⌘K FTS5 全文检索" data-en="⌘K FTS5 Search">⌘K FTS5 全文检索</h3>
-          <p data-zh="本地 SQLite FTS5 v3 + BM25 索引，中英文自动分词，回车一键复制 CLI 恢复命令或直达工作目录。" data-en="Local SQLite FTS5 v3 + BM25 index with CJK/English tokenization. Hit Enter to copy the CLI resume command or open the repo.">本地 SQLite FTS5 v3 + BM25 索引，中英文自动分词，回车一键复制 CLI 恢复命令或直达工作目录。</p>
+          <h3 data-zh="⌘K 全文检索" data-en="⌘K FTS5 Search">⌘K 全文检索</h3>
+          <p data-zh="本地 SQLite FTS5 与 BM25 索引，中英文都能拆词搜到。找见旧对话，按回车便抄走 CLI 恢复命令或直达项目目录。" data-en="Local SQLite FTS5 v3 + BM25 index with CJK/English tokenization. Hit Enter to copy the CLI resume command or open the repo.">本地 SQLite FTS5 与 BM25 索引，中英文都能拆词搜到。找见旧对话，按回车便抄走 CLI 恢复命令或直达项目目录。</p>
         </article>
 
         <article class="card">
           <div class="card-icon"><svg><use href="#ico-spark"/></svg></div>
           <h3 data-zh="原生液态玻璃" data-en="True Liquid Glass">原生液态玻璃</h3>
-          <p data-zh="支持 macOS 26/27 原生 NSGlassEffectView 液态玻璃材质与浅色/深色自动跟随，旧版系统平滑降级。" data-en="Real macOS 26/27 NSGlassEffectView vibrancy with automatic Light/Dark polarity sync and seamless fallback on older macOS.">支持 macOS 26/27 原生 NSGlassEffectView 液态玻璃材质与浅色/深色自动跟随，旧版系统平滑降级。</p>
+          <p data-zh="用 macOS 原生 NSGlassEffectView 液态玻璃材质，浅色深色跟着系统走，旧系统也照常顺眼。" data-en="Real macOS 26/27 NSGlassEffectView vibrancy with automatic Light/Dark polarity sync and seamless fallback on older macOS.">用 macOS 原生 NSGlassEffectView 液态玻璃材质，浅色深色跟着系统走，旧系统也照常顺眼。</p>
         </article>
 
         <article class="card">
           <div class="card-icon"><svg><use href="#ico-window"/></svg></div>
           <h3 data-zh="双窗口形态" data-en="Popover &amp; Window">双窗口形态</h3>
-          <p data-zh="菜单栏紧凑卡片随点随看，或一键展开独立可缩放窗口，带原生红绿灯与可选 Dock 图标。" data-en="Peek from the compact menu bar card or detach into a resizable standalone desktop window with native traffic lights.">菜单栏紧凑卡片随点随看，或一键展开独立可缩放窗口，带原生红绿灯与可选 Dock 图标。</p>
+          <p data-zh="平时点一下菜单栏看个大概，要细查时再展开成独立窗口，原生红绿灯与 Dock 图标任你开关。" data-en="Peek from the compact menu bar card or detach into a resizable standalone desktop window with native traffic lights.">平时点一下菜单栏看个大概，要细查时再展开成独立窗口，原生红绿灯与 Dock 图标任你开关。</p>
         </article>
 
         <article class="card">
           <div class="card-icon"><svg><use href="#ico-bolt"/></svg></div>
-          <h3 data-zh="极致轻量低耗" data-en="Ultra-Light Footprint">极致轻量低耗</h3>
-          <p data-zh="纯 Go 单二进制、增量汇总缓存与空闲自适应轮询，后台常驻内存与 CPU 开销极低。" data-en="Pure Go universal binary with incremental rollup caching and idle-aware polling for minimal background RAM and CPU.">纯 Go 单二进制、增量汇总缓存与空闲自适应轮询，后台常驻内存与 CPU 开销极低。</p>
+          <h3 data-zh="轻巧省资源" data-en="Ultra-Light Footprint">轻巧省资源</h3>
+          <p data-zh="纯 Go 单个二进制，带增量汇总缓存与空闲降频轮询，后台挂一整天也几乎不吃内存。" data-en="Pure Go universal binary with incremental rollup caching and idle-aware polling for minimal background RAM and CPU.">纯 Go 单个二进制，带增量汇总缓存与空闲降频轮询，后台挂一整天也几乎不吃内存。</p>
         </article>
 
         <article class="card">
           <div class="card-icon"><svg><use href="#ico-lock"/></svg></div>
-          <h3 data-zh="100% 纯本地离线" data-en="100% Local &amp; Private">100% 纯本地离线</h3>
-          <p data-zh="零云端同步、零埋点上传，全部会话扫描与检索完全在你的 Mac 本机离线完成。" data-en="Zero servers, zero telemetry. All session scanning, aggregation, and FTS5 indexing stay strictly on your Mac.">零云端同步、零埋点上传，全部会话扫描与检索完全在你的 Mac 本机离线完成。</p>
+          <h3 data-zh="纯本地离线" data-en="100% Local &amp; Private">纯本地离线</h3>
+          <p data-zh="没有云端账号，也不偷偷埋点上报，所有会话扫描与检索都在你自己的 Mac 上完成。" data-en="Zero servers, zero telemetry. All session scanning, aggregation, and FTS5 indexing stay strictly on your Mac.">没有云端账号，也不偷偷埋点上报，所有会话扫描与检索都在你自己的 Mac 上完成。</p>
         </article>
       </div>
     </section>
@@ -253,7 +253,7 @@
         <span>PREVIEW</span>
       </div>
       <div class="sec-head">
-        <h2 id="sec-preview-title" data-zh="每一帧都是原生渲染" data-en="Every view, natively rendered">每一帧都是原生渲染</h2>
+        <h2 id="sec-preview-title" data-zh="每一帧都是原生画出来的" data-en="Every view, natively rendered">每一帧都是原生画出来的</h2>
         <div class="seg-control" role="tablist" aria-label="Interface views">
           <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-preview-tab="comfy" data-zh="独立窗口" data-en="Desktop Window">独立窗口</button>
           <button class="seg-btn" type="button" role="tab" aria-selected="false" data-preview-tab="heat" data-zh="热力图" data-en="Heatmap">热力图</button>
@@ -266,7 +266,7 @@
         <div class="shot-frame wide" id="shotFrame">
           <img id="shotImg" src="./screenshots/comfy-dashboard.png?v=3" alt="TokBar interface screenshot">
         </div>
-        <p class="shot-caption" id="shotCaption" data-zh="独立舒适窗口：原生 macOS 红绿灯、Liquid Glass 材质与全模型用量排行。" data-en="Standalone desktop window with native traffic lights, Liquid Glass vibrancy &amp; model breakdown.">独立舒适窗口：原生 macOS 红绿灯、Liquid Glass 材质与全模型用量排行。</p>
+        <p class="shot-caption" id="shotCaption" data-zh="独立舒适窗口，带原生 macOS 红绿灯、液态玻璃材质与各模型用量排行，一目了然。" data-en="Standalone desktop window with native traffic lights, Liquid Glass vibrancy &amp; model breakdown.">独立舒适窗口，带原生 macOS 红绿灯、液态玻璃材质与各模型用量排行，一目了然。</p>
       </div>
     </section>
 
@@ -279,16 +279,16 @@
       </div>
       <div class="sec-head">
         <h2 id="sec-dl-title" data-zh="下载" data-en="Download">下载</h2>
-        <p data-zh="开源免费，Universal 通用安装包已通过 Apple Developer ID 签名与官方公证，双击拖入即可运行。" data-en="Open source &amp; free. Universal DMG is Apple Developer ID signed and notarized — drag to Applications and open directly.">开源免费，Universal 通用安装包已通过 Apple Developer ID 签名与官方公证，双击拖入即可运行。</p>
+        <p data-zh="开源免费，通用安装包已过 Apple Developer ID 签名与官方公证，拖进应用程序便能开。" data-en="Open source &amp; free. Universal DMG is Apple Developer ID signed and notarized — drag to Applications and open directly.">开源免费，通用安装包已过 Apple Developer ID 签名与官方公证，拖进应用程序便能开。</p>
       </div>
 
       <div class="dl-grid">
         <article class="dl-card featured">
           <div class="dl-head">
-            <h3>macOS (.dmg)</h3>
+            <h3>macOS DMG</h3>
             <span id="dmgSize" class="dl-size">~15 MB</span>
           </div>
-          <p class="dl-desc" data-zh="macOS Universal（Apple Silicon &amp; Intel），已公证，无需手动清除隔离属性。" data-en="macOS Universal (Apple Silicon &amp; Intel), Apple notarized — zero Gatekeeper warnings.">macOS Universal（Apple Silicon &amp; Intel），已公证，无需手动清除隔离属性。</p>
+          <p class="dl-desc" data-zh="Apple 芯片与 Intel 通用，已过苹果公证，不必再敲命令绕过拦截。" data-en="macOS Universal for Apple Silicon &amp; Intel, Apple notarized with zero Gatekeeper warnings.">Apple 芯片与 Intel 通用，已过苹果公证，不必再敲命令绕过拦截。</p>
           <div id="dmgShaBox" class="sha-box" hidden></div>
           <div class="dl-actions">
             <a id="cardDmgBtn" class="btn primary" href="/download/dmg">
@@ -303,7 +303,7 @@
             <h3>Homebrew Cask</h3>
             <span class="dl-size">CLI</span>
           </div>
-          <p class="dl-desc" data-zh="一条命令安装与升级，与 LiteBar / OtpBar 共享官方 Tap。" data-en="One-command install &amp; upgrade via the official Bar Series tap.">一条命令安装与升级，与 LiteBar / OtpBar 共享官方 Tap。</p>
+          <p class="dl-desc" data-zh="一条命令装好与升级，与 LiteBar、OtpBar 共用同一个 Tap。" data-en="One-command install &amp; upgrade via the official Bar Series tap.">一条命令装好与升级，与 LiteBar、OtpBar 共用同一个 Tap。</p>
           <div class="sha-box">brew install --cask charlzyx/tap/tokbar</div>
           <div class="dl-actions">
             <button id="cardBrewCopyBtn" class="btn secondary" type="button">
@@ -318,7 +318,7 @@
             <h3>GitHub Releases</h3>
             <span class="dl-size" data-version>v0.3.1</span>
           </div>
-          <p class="dl-desc" data-zh="完整源码、历史版本与更新日志均托管于 GitHub。" data-en="Full Go source code, release notes, and version archive on GitHub.">完整源码、历史版本与更新日志均托管于 GitHub。</p>
+          <p class="dl-desc" data-zh="全部 Go 源码、历代版本与更新记事都摊在 GitHub 上。" data-en="Full Go source code, release notes, and version archive on GitHub.">全部 Go 源码、历代版本与更新记事都摊在 GitHub 上。</p>
           <div class="dl-actions">
             <a class="btn secondary" href="https://github.com/charlzyx/tokbar/releases" target="_blank" rel="noopener">
               <svg><use href="#ico-github"/></svg>
