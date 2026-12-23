@@ -9,12 +9,12 @@
   <link rel="icon" type="image/png" href="./assets/favicon-64.png">
   <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png">
   <link rel="alternate" type="text/plain" title="TokBar Documentation" href="./llms.txt">
-  <meta id="themeColor" name="theme-color" content="#f5f9ff">
+  <meta id="themeColor" name="theme-color" content="#e7f3ff">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="TokBar">
-  <meta property="og:title" content="TokBar — AI Coding 用量，直接进菜单栏。">
-  <meta property="og:description" content="纯 Go 零 WebView 原生 macOS 液态玻璃菜单栏工具：追踪 15 款 AI Coding Agent 用量，内置 ⌘K 全文会话检索。">
+  <meta property="og:title" content="TokBar — Token 烧了多少，抬头便知">
+  <meta property="og:description" content="纯 Go 零 WebView 原生 macOS 液态玻璃菜单栏工具：汇总 15 款 AI Coding Agent 用量，按 ⌘K 搜遍本地旧会话。">
   <meta property="og:url" content="https://tokbar.litechao.com/">
   <meta property="og:image" content="https://tokbar.litechao.com/og.png">
   <meta property="og:image:width" content="1200">
@@ -46,8 +46,8 @@
       document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
     })();
   </script>
-  <link rel="stylesheet" href="./style.css?v=2">
-  <script defer src="./app.js?v=3"></script>
+  <link rel="stylesheet" href="./style.css?v=3">
+  <script defer src="./app.js?v=4"></script>
 </head>
 <body>
   <svg class="svg-defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -72,31 +72,24 @@
   <header class="topbar">
     <div class="container topbar-inner">
       <a class="brand" href="#top">
-        <img class="brand-icon icon-light" src="./assets/app-icon-256.png" width="30" height="30" alt="TokBar">
-        <img class="brand-icon icon-dark" src="./assets/app-icon-dark-256.png" width="30" height="30" alt="TokBar">
-        <span>TokBar</span>
-        <span class="brand-pill" data-version>v0.3.1</span>
+        <img class="brand-icon icon-light" src="./assets/app-icon-256.png" width="32" height="32" alt="TokBar">
+        <img class="brand-icon icon-dark" src="./assets/app-icon-dark-256.png" width="32" height="32" alt="TokBar">
+        <b>TokBar</b>
       </a>
-      <nav class="topnav" aria-label="Primary">
-        <a href="#features" data-zh="功能" data-en="Features">功能</a>
-        <a href="#preview" data-zh="预览" data-en="Preview">预览</a>
-        <a href="#download" data-zh="下载" data-en="Download">下载</a>
-      </nav>
       <div class="controls">
+        <button id="themeToggle" class="ctrl-btn icon-only" type="button" aria-label="切换外观">
+          <svg id="themeIcon"><use href="#ico-moon"/></svg>
+        </button>
         <button id="langToggle" class="ctrl-btn" type="button" aria-label="Switch language">
           <svg><use href="#ico-globe"/></svg>
           <span id="langLabel">EN</span>
         </button>
-        <button id="themeToggle" class="ctrl-btn icon-only" type="button" aria-label="Toggle theme">
-          <svg id="themeIcon"><use href="#ico-moon"/></svg>
-        </button>
-        <a class="ctrl-btn" href="https://github.com/charlzyx/tokbar" target="_blank" rel="noopener" aria-label="GitHub">
+        <a class="ctrl-btn icon-only" href="https://github.com/charlzyx/tokbar" target="_blank" rel="noopener" aria-label="GitHub" title="GitHub">
           <svg><use href="#ico-github"/></svg>
-          <span>GitHub</span>
         </a>
         <a id="navDmgBtn" class="nav-cta" href="/download/dmg">
+          <span data-zh="免费下载" data-en="Download">免费下载</span>
           <svg><use href="#ico-download"/></svg>
-          <span data-zh="下载" data-en="Download">下载</span>
         </a>
       </div>
     </div>
@@ -111,11 +104,11 @@
           <span data-zh="开源 · 纯本地 · Apple 公证" data-en="Open Source · Local · Apple Notarized">开源 · 纯本地 · Apple 公证</span>
         </div>
         <h1 id="hero-title">
-          <span data-zh="AI Coding 用量，" data-en="AI coding tokens,">AI Coding 用量，</span><br>
-          <span class="accent" data-zh="直接进菜单栏。" data-en="in your menu bar.">直接进菜单栏。</span>
+          <span data-zh="Token 烧了多少，" data-en="AI coding tokens,">Token 烧了多少，</span><br>
+          <span class="accent" data-zh="抬头便知" data-en="at a glance">抬头便知</span>
         </h1>
-        <p class="hero-lead" data-zh="纯 Go + MyGo 原生渲染、零 WebView。汇总 15 款 Coding Agent Token 消耗、热力图与趋势曲线，并内置 ⌘K 本地会话全文检索。" data-en="Pure Go + MyGo native GPU rendering, zero WebView. Track token telemetry across 15 coding agents and search past chats locally with ⌘K.">
-          纯 Go + MyGo 原生渲染、零 WebView。汇总 15 款 Coding Agent Token 消耗、热力图与趋势曲线，并内置 ⌘K 本地会话全文检索。
+        <p class="hero-lead" data-zh="纯 Go 原生渲染、零 WebView。15 款 Coding Agent 用量、热力图与趋势一览无余，按 ⌘K 搜遍本地旧会话。" data-en="Pure Go + MyGo native GPU rendering, zero WebView. Track 15 coding agents and search past local chats with ⌘K.">
+          纯 Go 原生渲染、零 WebView。15 款 Coding Agent 用量、热力图与趋势一览无余，按 ⌘K 搜遍本地旧会话。
         </p>
 
         <div class="cta-row">
@@ -209,7 +202,7 @@
         <span>FEATURES</span>
       </div>
       <div class="sec-head">
-        <h2 id="sec-feat-title" data-zh="够轻，且够全。" data-en="Native, quiet &amp; complete.">够轻，且够全。</h2>
+        <h2 id="sec-feat-title" data-zh="够轻，也够全" data-en="Native, quiet &amp; complete">够轻，也够全</h2>
         <p data-zh="由 MyGo 原生 GPU 渲染，菜单栏常驻没有浏览器进程包袱。" data-en="Rendered natively on Metal with MyGo — zero browser engine running in your menu bar.">由 MyGo 原生 GPU 渲染，菜单栏常驻没有浏览器进程包袱。</p>
       </div>
 
@@ -260,7 +253,7 @@
         <span>PREVIEW</span>
       </div>
       <div class="sec-head">
-        <h2 id="sec-preview-title" data-zh="每一帧，都是原生渲染。" data-en="Every view, natively rendered.">每一帧，都是原生渲染。</h2>
+        <h2 id="sec-preview-title" data-zh="每一帧都是原生渲染" data-en="Every view, natively rendered">每一帧都是原生渲染</h2>
         <div class="seg-control" role="tablist" aria-label="Interface views">
           <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-preview-tab="comfy" data-zh="独立窗口" data-en="Desktop Window">独立窗口</button>
           <button class="seg-btn" type="button" role="tab" aria-selected="false" data-preview-tab="heat" data-zh="热力图" data-en="Heatmap">热力图</button>

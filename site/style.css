@@ -86,40 +86,36 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
 :focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; border-radius: 6px; }
 [hidden] { display: none !important; }
 
-/* Luminous sky wash matching LiteBar & OtpBar */
+/* Luminous glacial sky wash matching LiteBar & OtpBar */
 .sky-wash {
-  position: fixed;
+  position: absolute;
   inset: 0 0 auto 0;
-  height: 620px;
+  height: 700px;
   z-index: -1;
   pointer-events: none;
   background:
-    radial-gradient(64% 72% at 14% 0%, rgba(20, 122, 246, 0.14) 0%, rgba(20, 122, 246, 0) 70%),
-    radial-gradient(50% 60% at 86% 6%, rgba(56, 189, 248, 0.12) 0%, rgba(56, 189, 248, 0) 72%),
-    linear-gradient(180deg, rgba(235, 245, 255, 0.78) 0%, rgba(255, 255, 255, 0) 100%);
+    radial-gradient(72% 58% at 16% 6%, rgba(20, 122, 246, 0.16) 0%, rgba(20, 122, 246, 0) 70%),
+    radial-gradient(62% 54% at 86% 12%, rgba(56, 189, 248, 0.16) 0%, rgba(56, 189, 248, 0) 72%),
+    linear-gradient(180deg, #e7f3ff 0%, #f4f9ff 58%, rgba(255, 255, 255, 0) 100%);
 }
 [data-theme="dark"] .sky-wash {
   background:
-    radial-gradient(64% 72% at 14% 0%, rgba(20, 122, 246, 0.24) 0%, rgba(20, 122, 246, 0) 70%),
-    radial-gradient(50% 60% at 86% 6%, rgba(56, 189, 248, 0.14) 0%, rgba(56, 189, 248, 0) 72%),
-    linear-gradient(180deg, rgba(16, 36, 70, 0.62) 0%, rgba(13, 17, 24, 0) 100%);
+    radial-gradient(70% 56% at 16% 6%, rgba(30, 130, 255, 0.26) 0%, rgba(30, 130, 255, 0) 70%),
+    radial-gradient(58% 52% at 86% 12%, rgba(56, 189, 248, 0.16) 0%, rgba(56, 189, 248, 0) 72%),
+    linear-gradient(180deg, #0b1629 0%, #0d1422 58%, rgba(13, 17, 24, 0) 100%);
 }
 
 .container { width: var(--measure); margin-inline: auto; }
 .mono { font-family: var(--font-mono); }
 
-/* Header */
+/* Header — minimal borderless bar matching LiteBar */
 .topbar {
-  position: sticky;
-  top: 0;
+  position: relative;
   z-index: 40;
-  backdrop-filter: saturate(180%) blur(18px);
-  -webkit-backdrop-filter: saturate(180%) blur(18px);
-  background: color-mix(in srgb, var(--bg) 78%, transparent);
-  border-bottom: 1px solid var(--line);
+  background: transparent;
 }
 .topbar-inner {
-  height: 66px;
+  height: 78px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -128,14 +124,16 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  font-weight: 700;
-  font-size: 1.15rem;
-  letter-spacing: -0.03em;
+  gap: 9px;
+  font-weight: 680;
+  font-size: 1.38rem;
+  letter-spacing: -0.045em;
+  line-height: 1;
+  white-space: nowrap;
 }
 .brand-icon {
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   border-radius: 7.5px;
   display: block;
 }
@@ -143,70 +141,53 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
 [data-theme="dark"] .icon-light { display: none; }
 [data-theme="dark"] .icon-dark { display: block; }
 
-.brand-pill {
-  font-size: 0.72rem;
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--blue-soft);
-  color: var(--blue);
-  letter-spacing: 0.01em;
-}
-.topnav {
-  display: flex;
-  align-items: center;
-  gap: 24px;
-  font-size: 0.9rem;
-  color: var(--ink-soft);
-  font-weight: 500;
-}
-.topnav a { transition: color 0.16s; }
-.topnav a:hover { color: var(--ink); }
-
 .controls {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 0.65rem;
 }
 .ctrl-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  height: 36px;
-  padding: 0 11px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--ink-soft);
-  font-size: 0.82rem;
-  font-weight: 600;
-  transition: border-color 0.16s, color 0.16s, background 0.16s;
+  gap: 5px;
+  min-width: 36px;
+  min-height: 40px;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 0.86rem;
+  font-weight: 540;
+  transition: color 0.18s;
 }
 .ctrl-btn.icon-only { width: 36px; padding: 0; }
-.ctrl-btn svg { width: 16px; height: 16px; }
-.ctrl-btn:hover { color: var(--blue); border-color: var(--line-strong); }
+.ctrl-btn svg { width: 19px; height: 19px; }
+.ctrl-btn:hover { color: var(--blue); }
 
 .nav-cta {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  height: 36px;
-  padding: 0 15px;
+  justify-content: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 0 18px;
   border-radius: 999px;
-  background: linear-gradient(180deg, #147af6 0%, #0064e1 100%);
-  color: #fff;
-  font-size: 0.84rem;
-  font-weight: 600;
-  box-shadow: var(--shadow-btn);
-  transition: transform 0.16s, filter 0.16s;
+  background: var(--ink);
+  color: var(--bg);
+  font-size: 0.875rem;
+  font-weight: 590;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: transform 0.2s, box-shadow 0.2s;
 }
-.nav-cta svg { width: 15px; height: 15px; }
-.nav-cta:hover { transform: translateY(-1px); filter: brightness(1.06); }
+.nav-cta svg { width: 16px; height: 16px; }
+.nav-cta:hover { transform: translateY(-2px); box-shadow: 0 6px 18px rgba(18, 54, 90, 0.18); }
 
 /* Hero */
 .hero {
-  padding: clamp(3.4rem, 6.5vw, 5.4rem) 0 clamp(2.4rem, 4.5vw, 3.6rem);
+  padding: clamp(2.2rem, 4.8vw, 4.0rem) 0 clamp(2.4rem, 4.5vw, 3.6rem);
   display: grid;
   grid-template-columns: minmax(0, 1.06fr) minmax(0, 0.94fr);
   gap: clamp(2rem, 4.5vw, 4rem);
@@ -738,10 +719,11 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
   .hero { grid-template-columns: 1fr; }
   .bento-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dl-grid { grid-template-columns: 1fr; }
-  .topnav { display: none; }
 }
 @media (max-width: 640px) {
+  .topbar-inner { height: 68px; }
+  .brand { font-size: 1.19rem; gap: 7px; }
+  .controls { gap: 0.35rem; }
+  .nav-cta { min-height: 34px; padding: 0 13px; font-size: 0.82rem; }
   .bento-grid { grid-template-columns: 1fr; }
-  .nav-cta span { display: none; }
-  .brand-pill { display: none; }
 }

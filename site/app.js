@@ -38,7 +38,7 @@
   function applyTheme(theme) {
     html.dataset.theme = theme;
     const tc = document.getElementById("themeColor");
-    if (tc) tc.content = theme === "dark" ? "#0d1118" : "#f5f9ff";
+    if (tc) tc.content = theme === "dark" ? "#0b1629" : "#e7f3ff";
     if (themeIcon) {
       themeIcon.innerHTML = `<use href="#ico-${theme === "dark" ? "sun" : "moon"}"/>`;
     }
