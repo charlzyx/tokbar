@@ -23,6 +23,10 @@
   --shadow-card: 0 1px 2px rgba(10, 36, 80, 0.04), 0 12px 32px rgba(10, 36, 80, 0.05);
   --shadow-popover: 0 28px 70px -16px rgba(12, 38, 84, 0.24), 0 4px 14px rgba(12, 38, 84, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.9);
   --shadow-btn: 0 6px 18px rgba(0, 113, 227, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.32);
+  --stage-bg: linear-gradient(165deg, #f5f9ff 0%, #eaf2fc 100%);
+  --stage-border: rgba(12, 36, 74, 0.08);
+  --shot-border: rgba(12, 36, 74, 0.10);
+  --shot-shadow: 0 24px 52px -16px rgba(12, 38, 84, 0.20), 0 4px 14px rgba(12, 38, 84, 0.07);
   --radius-xl: 26px;
   --radius-lg: 20px;
   --radius-md: 14px;
@@ -56,6 +60,10 @@
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.36), 0 16px 38px rgba(0, 0, 0, 0.28);
   --shadow-popover: 0 32px 80px -14px rgba(0, 0, 0, 0.72), 0 4px 14px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.10);
   --shadow-btn: 0 8px 22px rgba(6, 102, 223, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  --stage-bg: linear-gradient(165deg, #172030 0%, #111825 100%);
+  --stage-border: rgba(171, 202, 255, 0.14);
+  --shot-border: rgba(255, 255, 255, 0.16);
+  --shot-shadow: 0 28px 60px -14px rgba(0, 0, 0, 0.62), 0 4px 16px rgba(0, 0, 0, 0.34);
 }
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -371,21 +379,32 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
 .install-copy:hover { background: var(--blue-soft-strong); }
 .install-copy svg { width: 13px; height: 13px; }
 
-/* Interactive macOS MenuBar Popover Stage */
+/* Interactive macOS MenuBar Popover Stage (Apple Glacier Studio) */
 .hero-stage {
   position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
+  padding: clamp(14px, 2vw, 22px);
+  border-radius: var(--radius-xl);
+  background: var(--stage-bg);
+  border: 1px solid var(--stage-border);
+}
+.hero-stage-bar {
+  width: 100%;
+  max-width: 416px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
 }
 .menubar-strip {
   width: 100%;
-  max-width: 436px;
   height: 30px;
-  padding: 0 14px;
-  margin-bottom: 10px;
+  padding: 0 12px;
   border-radius: 10px;
-  background: var(--glass);
+  background: var(--glass-strong);
   border: 1px solid var(--glass-border);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
@@ -394,7 +413,7 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
   justify-content: space-between;
   font-size: 0.74rem;
   color: var(--ink-soft);
-  box-shadow: 0 4px 16px rgba(10, 36, 80, 0.06);
+  box-shadow: 0 2px 10px rgba(10, 36, 80, 0.05);
 }
 .menubar-left { display: flex; align-items: center; gap: 10px; font-weight: 600; color: var(--ink); }
 .menubar-right { display: flex; align-items: center; gap: 10px; font-variant-numeric: tabular-nums; }
@@ -421,44 +440,19 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
   background: currentColor;
 }
 
-.popover-window {
-  width: 100%;
-  max-width: 436px;
-  border-radius: 22px;
-  background: var(--glass-strong);
-  border: 1px solid var(--glass-border);
-  backdrop-filter: saturate(180%) blur(28px);
-  -webkit-backdrop-filter: saturate(180%) blur(28px);
-  box-shadow: var(--shadow-popover);
-  overflow: hidden;
-}
-.popover-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12px 14px 10px;
-  border-bottom: 1px solid var(--line);
-}
-.popover-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-weight: 700;
-  font-size: 0.92rem;
-}
-.popover-title img { width: 22px; height: 22px; border-radius: 5.5px; }
 .popover-tabs {
   display: inline-flex;
-  background: var(--surface-soft);
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  border: 1px solid var(--line);
   padding: 3px;
-  border-radius: 10px;
+  border-radius: 11px;
   gap: 2px;
 }
 .pop-tab {
-  font-size: 0.74rem;
+  font-size: 0.75rem;
   font-weight: 600;
-  padding: 4px 9px;
-  border-radius: 7.5px;
+  padding: 4px 11px;
+  border-radius: 8px;
   color: var(--ink-soft);
   transition: background 0.16s, color 0.16s, box-shadow 0.16s;
 }
@@ -467,26 +461,23 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
   color: var(--ink);
   box-shadow: 0 1px 3px rgba(10, 36, 80, 0.10);
 }
-.popover-shot-wrap {
-  padding: 10px;
-  background: color-mix(in srgb, var(--surface-tint) 55%, transparent);
+.hero-shot-shell {
+  width: 100%;
+  max-width: 416px;
 }
-.popover-shot-wrap img {
+.hero-shot-shell img {
   display: block;
   width: 100%;
   height: auto;
-  border-radius: 14px;
-  border: 1px solid var(--line);
+  border-radius: 20px;
+  border: 1px solid var(--shot-border);
+  box-shadow: var(--shot-shadow);
 }
-.popover-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 9px 14px;
-  border-top: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface-tint) 65%, transparent);
-  font-size: 0.74rem;
+.hero-shot-caption {
+  margin-top: 12px;
+  font-size: 0.76rem;
   color: var(--ink-muted);
+  text-align: center;
 }
 
 /* 15 Supported Agents Strip */
@@ -618,29 +609,30 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
 .seg-btn:not(.active):hover { color: var(--ink); }
 
 .preview-stage {
-  background: var(--surface-tint);
-  border: 1px solid var(--line);
+  background: var(--stage-bg);
+  border: 1px solid var(--stage-border);
   border-radius: var(--radius-xl);
-  padding: clamp(20px, 3.2vw, 36px);
+  padding: clamp(22px, 3.4vw, 40px);
   display: flex;
   flex-direction: column;
   align-items: center;
 }
 .shot-frame {
   position: relative;
-  border-radius: 18px;
-  overflow: hidden;
-  box-shadow: var(--shadow-popover);
-  border: 1px solid var(--glass-border);
-  background: var(--surface);
   transition: max-width 0.2s ease;
 }
 .shot-frame.wide { max-width: 824px; width: 100%; }
-.shot-frame.compact { max-width: 436px; width: 100%; border-radius: 22px; }
+.shot-frame.compact { max-width: 436px; width: 100%; }
 .shot-frame img {
   display: block;
   width: 100%;
   height: auto;
+  border-radius: 18px;
+  border: 1px solid var(--shot-border);
+  box-shadow: var(--shot-shadow);
+}
+.shot-frame.compact img {
+  border-radius: 22px;
 }
 
 .shot-caption {

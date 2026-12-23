@@ -92,3 +92,7 @@ TOKBAR_NOTARY_PROFILE=tokbar-notary bash scripts/release_macos.sh 0.3.0
 - **[LiteBar](https://litebar.litechao.com)** — 轻量原生 macOS 菜单栏整理、剪贴板、速记、截屏贴图与录屏工具
 - **[OtpBar](https://otpbar.litechao.com)** — 开源纯本地 macOS 邮箱验证码、2FA TOTP 与 AI 安全凭据菜单栏与 CLI
 - **[TokBar](https://tokbar.litechao.com)** — 开源纯本地 AI Coding Agent Token 统计与 `⌘K` 会话检索工具
+
+## License
+
+This project is licensed under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, see [mitnoclaude.org](https://mitnoclaude.org)).

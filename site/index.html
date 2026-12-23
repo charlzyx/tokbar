@@ -46,8 +46,8 @@
       document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
     })();
   </script>
-  <link rel="stylesheet" href="./style.css?v=1">
-  <script defer src="./app.js?v=1"></script>
+  <link rel="stylesheet" href="./style.css?v=2">
+  <script defer src="./app.js?v=2"></script>
 </head>
 <body>
   <svg class="svg-defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -152,46 +152,33 @@
 
       <!-- Interactive MenuBar Popover Preview -->
       <div class="hero-stage" aria-label="Interactive TokBar menu bar preview">
-        <div class="menubar-strip">
-          <div class="menubar-left">
-            <span></span>
-            <span>TokBar</span>
-          </div>
-          <div class="menubar-right">
-            <span class="menubar-active mono">
-              <span class="menubar-bars" aria-hidden="true">
-                <i style="height:5px"></i><i style="height:10px"></i><i style="height:7px"></i>
-              </span>
-              <span>12.2B</span>
-            </span>
-            <span>Wi-Fi</span>
-            <span>10:24</span>
-          </div>
-        </div>
-
-        <div class="popover-window">
-          <div class="popover-head">
-            <div class="popover-title">
-              <img class="icon-light" src="./assets/app-icon-256.png" alt="">
-              <img class="icon-dark" src="./assets/app-icon-dark-256.png" alt="">
+        <div class="hero-stage-bar">
+          <div class="menubar-strip">
+            <div class="menubar-left">
+              <span></span>
               <span>TokBar</span>
             </div>
-            <div class="popover-tabs" role="tablist">
-              <button class="pop-tab active" role="tab" aria-selected="true" data-pop-tab="heat" data-zh="热力图" data-en="Heatmap">热力图</button>
-              <button class="pop-tab" role="tab" aria-selected="false" data-pop-tab="trend" data-zh="曲线" data-en="Curve">曲线</button>
-              <button class="pop-tab" role="tab" aria-selected="false" data-pop-tab="search" data-zh="⌘K 搜索" data-en="⌘K">⌘K 搜索</button>
+            <div class="menubar-right">
+              <span class="menubar-active mono">
+                <span class="menubar-bars" aria-hidden="true">
+                  <i style="height:5px"></i><i style="height:10px"></i><i style="height:7px"></i>
+                </span>
+                <span>9.5B</span>
+              </span>
+              <span>10:24</span>
             </div>
           </div>
-
-          <div class="popover-shot-wrap">
-            <img id="heroShotImg" src="./screenshots/compact-heat.png" alt="TokBar menu bar popover preview">
-          </div>
-
-          <div class="popover-foot">
-            <span id="heroShotHint" data-zh="原生液态玻璃菜单栏卡片 · 点击切换视图" data-en="Native Liquid Glass popover · Click tabs to switch">原生液态玻璃菜单栏卡片 · 点击切换视图</span>
-            <span class="mono">⌘K</span>
+          <div class="popover-tabs" role="tablist" aria-label="Popover views">
+            <button class="pop-tab active" role="tab" aria-selected="true" data-pop-tab="heat" data-zh="热力图" data-en="Heatmap">热力图</button>
+            <button class="pop-tab" role="tab" aria-selected="false" data-pop-tab="trend" data-zh="曲线" data-en="Curve">曲线</button>
+            <button class="pop-tab" role="tab" aria-selected="false" data-pop-tab="search" data-zh="⌘K 搜索" data-en="⌘K">⌘K 搜索</button>
           </div>
         </div>
+
+        <div class="hero-shot-shell">
+          <img id="heroShotImg" src="./screenshots/compact-heat.png?v=2" alt="TokBar menu bar popover preview">
+        </div>
+        <p id="heroShotHint" class="hero-shot-caption" data-zh="原生液态玻璃菜单栏卡片 · 点击上方标签切换视图" data-en="Native Liquid Glass popover · Click tabs above to switch">原生液态玻璃菜单栏卡片 · 点击上方标签切换视图</p>
       </div>
     </section>
 
@@ -284,7 +271,7 @@
 
       <div class="preview-stage">
         <div class="shot-frame wide" id="shotFrame">
-          <img id="shotImg" src="./screenshots/comfy-dashboard.png" alt="TokBar interface screenshot">
+          <img id="shotImg" src="./screenshots/comfy-dashboard.png?v=2" alt="TokBar interface screenshot">
         </div>
         <p class="shot-caption" id="shotCaption" data-zh="独立舒适窗口：原生 macOS 红绿灯、Liquid Glass 材质与全模型用量排行。" data-en="Standalone desktop window with native traffic lights, Liquid Glass vibrancy &amp; model breakdown.">独立舒适窗口：原生 macOS 红绿灯、Liquid Glass 材质与全模型用量排行。</p>
       </div>
@@ -364,6 +351,7 @@
         <span class="footer-sep" aria-hidden="true">·</span>
         <a href="https://github.com/charlzyx/tokbar" target="_blank" rel="noopener">GitHub</a>
         <a href="https://github.com/charlzyx/tokbar/releases" target="_blank" rel="noopener" data-zh="发布记录" data-en="Releases">发布记录</a>
+        <a href="https://github.com/charlzyx/tokbar/blob/main/LICENSE" target="_blank" rel="noopener">MITNC-1.0</a>
         <a href="/llms.txt">llms.txt</a>
       </div>
     </div>

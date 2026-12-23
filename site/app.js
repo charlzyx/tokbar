@@ -7,25 +7,25 @@
 
   const previewViews = {
     comfy: {
-      src: "./screenshots/comfy-dashboard.png",
+      src: "./screenshots/comfy-dashboard.png?v=2",
       wide: true,
       zh: "独立舒适窗口：原生 macOS 红绿灯、Liquid Glass 材质与全模型用量排行。",
       en: "Standalone desktop window with native traffic lights, Liquid Glass vibrancy & model breakdown.",
     },
     heat: {
-      src: "./screenshots/compact-heat.png",
+      src: "./screenshots/compact-heat.png?v=2",
       wide: false,
       zh: "菜单栏紧凑卡片 · 活跃热力图（支持日历 / 星期 × 时段与悬浮详情）。",
       en: "Compact menu bar card — Activity Heatmap (calendar / weekday × hour with hover details).",
     },
     trend: {
-      src: "./screenshots/compact-trend.png",
+      src: "./screenshots/compact-trend.png?v=2",
       wide: false,
       zh: "菜单栏紧凑卡片 · 每日趋势（入/出/缓堆叠柱状图与平滑曲线切换）。",
       en: "Compact menu bar card — Daily Trend (stacked bars & smooth area curve).",
     },
     search: {
-      src: "./screenshots/compact-search.png",
+      src: "./screenshots/compact-search.png?v=2",
       wide: false,
       zh: "⌘K 会话全文检索 · 本地 SQLite FTS5 + BM25，一键复制 CLI 恢复命令。",
       en: "⌘K Full-Text Search — Local SQLite FTS5 + BM25 with one-click CLI resume copy.",
