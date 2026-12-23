@@ -668,16 +668,24 @@ func TestWindowDragTitleBarAndWholeScroll(t *testing.T) {
 	ttComfy.SetTitleBar(ui.TitleBar{Height: 38, Left: 76, Bottom: 28})
 	ttComfy.Frame()
 
+	iconRect, ok := ttComfy.Find("TokBar 图标")
+	if !ok {
+		t.Fatalf("expected TokBar 图标 in Comfortable view")
+	}
+	if iconRect.X < 76+14 {
+		t.Fatalf("expected TokBar icon (X=%.1f) to leave >=14pt breathing room after traffic lights Left=76", iconRect.X)
+	}
 	brandRect, ok := ttComfy.Find("TokBar")
 	if !ok {
 		t.Fatalf("expected TokBar brand in Comfortable view")
 	}
-	if brandRect.X < 76 {
-		t.Fatalf("expected TokBar (X=%.1f) to clear traffic lights Left=76", brandRect.X)
+	if brandRect.X < iconRect.X+iconRect.W {
+		t.Fatalf("expected TokBar text (X=%.1f) to follow icon right edge (%.1f)", brandRect.X, iconRect.X+iconRect.W)
 	}
-	comfyDragPt := ui.Point{X: 360, Y: 20}
-	if !ttComfy.DragRegionAt(comfyDragPt) {
-		t.Fatalf("expected header drag region at %+v in Comfortable window", comfyDragPt)
+	for _, comfyDragPt := range []ui.Point{{X: 360, Y: 6}, {X: 360, Y: 20}} {
+		if !ttComfy.DragRegionAt(comfyDragPt) {
+			t.Fatalf("expected header drag region at %+v in Comfortable window", comfyDragPt)
+		}
 	}
 	if !ttComfy.SurfaceScrollsAt(scrollPt, -60) {
 		t.Fatalf("expected whole-body vertical scroll at %+v in Comfortable window", scrollPt)

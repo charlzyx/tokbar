@@ -10,8 +10,17 @@ SKIP_DMG=0
 PUBLISH_GH=0
 UPDATE_BREW=0
 
-for arg in "$@"; do
+while [[ $# -gt 0 ]]; do
+  arg="$1"
+  shift
   case "$arg" in
+    --version)
+      VERSION="${1:-}"
+      shift || true
+      ;;
+    --version=*)
+      VERSION="${arg#--version=}"
+      ;;
     --skip-build) SKIP_BUILD=1 ;;
     --skip-notarize) SKIP_NOTARIZE=1 ;;
     --allow-adhoc) ALLOW_ADHOC=1 ;;
@@ -20,7 +29,7 @@ for arg in "$@"; do
     --homebrew) UPDATE_BREW=1 ;;
     -h|--help)
       cat << 'EOF'
-Usage: bash scripts/release_macos.sh [version] [options]
+Usage: bash scripts/release_macos.sh [version | --version <ver>] [options]
 
 Options:
   --skip-build       Reuse existing build/darwin-universal/TokBar.app
@@ -198,7 +207,20 @@ if [[ "$SKIP_NOTARIZE" -eq 0 && "$ALLOW_ADHOC" -eq 0 ]]; then
 
   /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$TMP_ZIP"
   echo "[notary] Submitting $APP_BUNDLE (${NOTARY_AUTH_DESC})..."
-  xcrun notarytool submit "$TMP_ZIP" "${NOTARY_AUTH_ARGS[@]}" --wait
+  NOTARY_OK=0
+  for attempt in 1 2 3; do
+    echo "[notary] Submit attempt ${attempt}/3..."
+    if xcrun notarytool submit "$TMP_ZIP" "${NOTARY_AUTH_ARGS[@]}" --wait; then
+      NOTARY_OK=1
+      break
+    fi
+    echo "[notary] Attempt ${attempt} failed; retrying in 5s..." >&2
+    sleep 5
+  done
+  if [[ "$NOTARY_OK" -ne 1 ]]; then
+    echo "Error: Apple notarization failed for $APP_BUNDLE after 3 attempts." >&2
+    exit 1
+  fi
 
   xcrun stapler staple "$APP_BUNDLE"
   xcrun stapler validate "$APP_BUNDLE"

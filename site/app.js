@@ -7,7 +7,7 @@
 
   const previewViews = {
     comfy: {
-      src: "./screenshots/comfy-dashboard.png?v=2",
+      src: "./screenshots/comfy-dashboard.png?v=3",
       wide: true,
       zh: "独立舒适窗口：原生 macOS 红绿灯、Liquid Glass 材质与全模型用量排行。",
       en: "Standalone desktop window with native traffic lights, Liquid Glass vibrancy & model breakdown.",

@@ -84,7 +84,7 @@ go run . --print-stats
 go tool mygo build -platform darwin/universal
 
 # 使用本机 Keychain Developer ID 签名、公证并打包 DMG（通过 Keychain profile 或运行时环境变量鉴权）
-TOKBAR_NOTARY_PROFILE=tokbar-notary bash scripts/release_macos.sh 0.3.0
+TOKBAR_NOTARY_PROFILE=tokbar-notary bash scripts/release_macos.sh 0.3.1
 ```
 
 ## Bar 系列

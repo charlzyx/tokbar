@@ -415,9 +415,22 @@ if [[ "${TOKBAR_SKIP_NOTARIZE:-0}" != "1" ]]; then
   resolve_notary_auth
 
   echo "[dmg] Submitting $OUT_DMG to Apple Notary Service (${NOTARY_AUTH_DESC})..."
-  xcrun notarytool submit "$OUT_DMG" \
-    "${NOTARY_AUTH_ARGS[@]}" \
-    --wait
+  NOTARY_OK=0
+  for attempt in 1 2 3; do
+    echo "[dmg] Notary submit attempt ${attempt}/3..."
+    if xcrun notarytool submit "$OUT_DMG" \
+      "${NOTARY_AUTH_ARGS[@]}" \
+      --wait; then
+      NOTARY_OK=1
+      break
+    fi
+    echo "[dmg] Notary attempt ${attempt} failed; retrying in 5s..." >&2
+    sleep 5
+  done
+  if [[ "$NOTARY_OK" -ne 1 ]]; then
+    echo "Error: Apple notarization failed for $OUT_DMG after 3 attempts." >&2
+    exit 1
+  fi
 
   echo "[dmg] Stapling notarization ticket to $OUT_DMG..."
   xcrun stapler staple "$OUT_DMG"

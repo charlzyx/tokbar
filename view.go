@@ -365,10 +365,10 @@ func (a *app) renderView(standalone bool) {
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Dynamic(func() s.Attr {
-			pad := s.Padding(11, 13)
+			pad := s.Padding(0, 13, 11, 13)
 			gap := s.Gap(8)
 			if isComfy() {
-				pad = s.Padding(12, 15)
+				pad = s.Padding(0, 15, 12, 15)
 				gap = s.Gap(9)
 			}
 			radius := s.Radius(22)
@@ -477,16 +477,20 @@ func (a *app) renderView(standalone bool) {
 				s.Align(s.Center),
 				s.Gap(6),
 				s.Dynamic(func() s.Attr {
-					bar := titleBar.Get()
-					if bar.Left <= 0 {
-						return s.Padding(0, 0, 0, 1)
-					}
+					topPad := float32(11)
 					padH := float32(13)
 					if isComfy() {
+						topPad = 12
 						padH = 15
 					}
-					leftInset := max(float32(0), bar.Left-padH+4)
-					return s.Padding(0, 0, 0, leftInset)
+					bar := titleBar.Get()
+					if bar.Left <= 0 {
+						return s.Padding(topPad, 0, 0, 1)
+					}
+					// Leave a symmetric 16pt optical gap after the green zoom button
+					// (matching TrafficLightPosition.X = 16pt before the close button).
+					leftInset := max(float32(0), bar.Left-padH+16)
+					return s.Padding(topPad, 0, 0, leftInset)
 				}),
 			).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {

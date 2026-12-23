@@ -1,16 +1,16 @@
 {
-  "version": "0.3.0",
-  "tag": "v0.3.0",
-  "publishedAt": "2026-12-23T08:40:17Z",
+  "version": "0.3.1",
+  "tag": "v0.3.1",
+  "publishedAt": "2026-12-23T09:22:50Z",
   "notarized": true,
   "minimumSystemVersion": "13.0",
   "arch": "universal",
-  "notes": "TokBar v0.3.0 — Native macOS Liquid Glass redesign, Bar-series Tahoe icons, major memory/scan/FTS5 v3 performance optimization, and Apple Developer ID signing & notarization.",
-  "downloadURL": "https://tokbar.litechao.com/releases/tokbar-0.3.0.dmg",
-  "sha256": "c5915e416668a8f7c3f1f372ba5786b3359c002ebb64b18b04f956b6b7e23f85",
-  "sizeBytes": 16159416,
-  "dmgDownloadURL": "https://tokbar.litechao.com/releases/tokbar-0.3.0.dmg",
-  "githubDmgURL": "https://github.com/charlzyx/tokbar/releases/download/v0.3.0/tokbar-0.3.0.dmg",
-  "dmgSha256": "c5915e416668a8f7c3f1f372ba5786b3359c002ebb64b18b04f956b6b7e23f85",
-  "dmgSizeBytes": 16159416
+  "notes": "TokBar v0.3.1 — Symmetric 16pt Comfy traffic-light-to-icon spacing, flush top-edge window drag region, bright Glacier Liquid Glass website showcase, and MIT + NO CLAUDE License (MITNC-1.0).",
+  "downloadURL": "https://tokbar.litechao.com/releases/tokbar-0.3.1.dmg",
+  "sha256": "8c1364620c6551447832daa86786d2a074fddfcebc4b3ad8b560834a2d84d4df",
+  "sizeBytes": 15523953,
+  "dmgDownloadURL": "https://tokbar.litechao.com/releases/tokbar-0.3.1.dmg",
+  "githubDmgURL": "https://github.com/charlzyx/tokbar/releases/download/v0.3.1/tokbar-0.3.1.dmg",
+  "dmgSha256": "8c1364620c6551447832daa86786d2a074fddfcebc4b3ad8b560834a2d84d4df",
+  "dmgSizeBytes": 15523953
 }
