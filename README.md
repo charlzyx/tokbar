@@ -7,7 +7,7 @@
     ·
     <a href="https://github.com/charlzyx/tokbar/releases"><strong>下载 DMG</strong></a>
     ·
-    <a href="https://litebar.litechao.com">LiteBar</a>
+    <a href="https://popleap.app">PopLeap</a>
     ·
     <a href="https://otpbar.litechao.com">OtpBar</a>
   </p>
@@ -89,7 +89,7 @@ TOKBAR_NOTARY_PROFILE=tokbar-notary bash scripts/release_macos.sh 0.3.1
 
 ## Bar 系列
 
-- **[LiteBar](https://litebar.litechao.com)** — 轻量原生 macOS 菜单栏整理、剪贴板、速记、截屏贴图与录屏工具
+- **[PopLeap](https://popleap.app)** — 纯 Swift 原生 macOS 效率套件（原 LiteBar）：菜单栏收纳、智能截屏与 60fps 录屏、剪贴板、文件暂存架、快速笔记与平滑滚动
 - **[OtpBar](https://otpbar.litechao.com)** — 开源纯本地 macOS 邮箱验证码、2FA TOTP 与 AI 安全凭据菜单栏与 CLI
 - **[TokBar](https://tokbar.litechao.com)** — 开源纯本地 AI Coding Agent Token 统计与 `⌘K` 会话检索工具
 

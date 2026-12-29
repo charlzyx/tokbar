@@ -8,7 +8,7 @@ Update Manifest: https://tokbar.litechao.com/api/update.json
 
 ## Bar Series (LiteChao macOS Utilities)
 
-- LiteBar (Menu Bar Organizer, Clipboard, Notes, Snip & Screen Recorder): https://litebar.litechao.com
+- PopLeap (Menu Bar Organizer, Capture, 60fps Recording, Clipboard, File Shelf & Quick Notes): https://popleap.app
 - OtpBar (Pure-Local Email OTP, 2FA TOTP & AI-Safe Credentials CLI): https://otpbar.litechao.com
 - TokBar (AI Coding Token Telemetry & ⌘K Session Search): https://tokbar.litechao.com
 
