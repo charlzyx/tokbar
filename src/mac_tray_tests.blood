@@ -1,0 +1,187 @@
+/// Unit tests for user preferences persistence and safe macOS tray FFI entrypoints.
+namespace tokbar
+
+test "prefs_file_path handles empty normal and trailing slash" {
+    assert prefs_file_path("") == ""
+    assert prefs_file_path("/Users/alice") == "/Users/alice/Library/Caches/TokBar/prefs.json"
+    assert prefs_file_path("/Users/alice/") == "/Users/alice/Library/Caches/TokBar/prefs.json"
+}
+
+test "parse_user_prefs reads complete payload" {
+    let raw = """
+    {
+      "theme_mode": 2,
+      "accent_idx": 4,
+      "tray_mode": 1,
+      "dock_visible": true
+    }
+    """
+    let p = parse_user_prefs(raw)
+    assert p.theme_mode == 2
+    assert p.accent_idx == 4
+    assert p.tray_mode == 1
+    assert p.dock_visible == true
+}
+
+test "parse_user_prefs preserves defaults when optional fields omitted" {
+    // Backward compatibility with Go TokBar prefs.json where dock_visible and tray_mode may be absent
+    let legacy = "{\"theme_mode\": 1, \"accent_idx\": 0}"
+    let p1 = parse_user_prefs(legacy)
+    assert p1.theme_mode == 1
+    assert p1.accent_idx == 0
+    assert p1.tray_mode == 0
+    assert p1.dock_visible == false
+
+    // Empty object keeps default accent_idx == 1 (Sapphire Blue)
+    let p2 = parse_user_prefs("{}")
+    assert p2 == default_user_prefs()
+    assert p2.accent_idx == 1
+
+    // Explicit null values keep defaults
+    let nulls = "{\"theme_mode\": null, \"accent_idx\": null, \"tray_mode\": null, \"dock_visible\": null}"
+    let p3 = parse_user_prefs(nulls)
+    assert p3 == default_user_prefs()
+
+    // Unknown extra fields from future versions are tolerated
+    let extra = "{\"theme_mode\": 2, \"future_setting\": \"enabled\"}"
+    let p4 = parse_user_prefs(extra)
+    assert p4.theme_mode == 2
+    assert p4.accent_idx == 1
+    assert p4.tray_mode == 0
+    assert p4.dock_visible == false
+}
+
+test "parse_user_prefs clamps out of range values" {
+    let low = "{\"theme_mode\": -10, \"accent_idx\": -3, \"tray_mode\": -1, \"dock_visible\": false}"
+    let p_low = parse_user_prefs(low)
+    assert p_low.theme_mode == 0
+    assert p_low.accent_idx == 0
+    assert p_low.tray_mode == 0
+    assert p_low.dock_visible == false
+
+    let high = "{\"theme_mode\": 99, \"accent_idx\": 42, \"tray_mode\": 7, \"dock_visible\": true}"
+    let p_high = parse_user_prefs(high)
+    assert p_high.theme_mode == 2
+    assert p_high.accent_idx == 5
+    assert p_high.tray_mode == 2
+    assert p_high.dock_visible == true
+}
+
+test "parse_user_prefs falls back to defaults on malformed json" {
+    let d = default_user_prefs()
+    assert parse_user_prefs("") == d
+    assert parse_user_prefs("   \n\t  ") == d
+    assert parse_user_prefs("not json at all") == d
+    assert parse_user_prefs("{\"theme_mode\": 1") == d
+    assert parse_user_prefs("[1, 2, 3]") == d
+    assert parse_user_prefs("42") == d
+    assert parse_user_prefs("null") == d
+    assert parse_user_prefs("{\"theme_mode\": \"dark\"}") == d
+    assert parse_user_prefs("{\"dock_visible\": 1}") == d
+    assert parse_user_prefs("{\"theme_mode\": 1, \"accent_idx\": 2, \"tray_mode\": 1, \"dock_visible\": true} trailing") == d
+}
+
+test "prefs load and save roundtrip in MemFs" {
+    provide { std.sys.MemFs } {
+        let home = "/mock/home"
+        assert load_user_prefs(home) == default_user_prefs()
+        assert load_user_prefs("") == default_user_prefs()
+
+        let want = UserPrefs {
+            theme_mode: 1
+            accent_idx: 3
+            tray_mode: 2
+            dock_visible: true
+        }
+        save_user_prefs(home, want)
+        assert load_user_prefs(home) == want
+
+        // Out-of-range values passed to save_user_prefs are clamped before persisting
+        let wild = UserPrefs {
+            theme_mode: 12
+            accent_idx: -4
+            tray_mode: 9
+            dock_visible: false
+        }
+        save_user_prefs(home, wild)
+        let loaded = load_user_prefs(home)
+        assert loaded.theme_mode == 2
+        assert loaded.accent_idx == 0
+        assert loaded.tray_mode == 2
+        assert loaded.dock_visible == false
+
+        // Saving with empty home is a safe no-op
+        save_user_prefs("", want)
+    }
+}
+
+test "prefs atomic save and corrupted file recovery on real filesystem" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tokbar-prefs-")?
+        let home = tmp.path()
+
+        let first = UserPrefs {
+            theme_mode: 2
+            accent_idx: 5
+            tray_mode: 1
+            dock_visible: true
+        }
+        save_user_prefs(home, first)
+        let got_first = load_user_prefs(home)
+
+        let second = UserPrefs {
+            theme_mode: 0
+            accent_idx: 2
+            tray_mode: 0
+            dock_visible: false
+        }
+        save_user_prefs(home, second)
+        let got_second = load_user_prefs(home)
+
+        // Corrupt the file and verify graceful fallback to defaults
+        let bad_bytes = std.bytes.of_str("{corrupted")
+        let write_ok = match try std.sys.Fs.write_atomic(prefs_file_path(home), bad_bytes.view_of()) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        let recovered = load_user_prefs(home)
+
+        std.r#test.TempDir.close(move tmp)?
+
+        assert got_first == first
+        assert got_second == second
+        assert write_ok
+        assert recovered == default_user_prefs()
+    }
+}
+
+@target(os: "macos")
+test "safe tray FFI calls work without active status item" {
+    provide { std.Unsafe, TokBarTray } {
+        // system_is_dark returns a clean bool without crashing
+        let dark = system_is_dark()
+        assert dark || !dark
+
+        // poll_cmd on uninitialized tray returns None
+        assert tray_poll_cmd() == .None
+
+        // sync_menu on uninitialized tray is safe
+        tray_sync_menu(default_user_prefs())
+
+        // anchor on uninitialized tray returns None
+        assert tray_anchor(436.0, 612.0) is .None
+
+        // bundle_resource_path locates repo resources/tray-icon.png
+        let found = bundle_resource_path("tray-icon.png")
+        assert !found.is_empty()
+        assert found.ends_with("tray-icon.png")
+
+        // bundle_resource_path returns empty string for missing asset
+        let missing = bundle_resource_path("nonexistent-tokbar-asset-999.png")
+        assert missing.is_empty()
+
+        // open_path_in_finder rejects empty and nonexistent paths safely
+        assert !open_path_in_finder("")
+        assert !open_path_in_finder("/nonexistent/tokbar/test/path/that/does/not/exist")
+    }
+}
