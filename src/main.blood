@@ -1,5 +1,935 @@
+/// TokBar (Blood v0.4.0) application entrypoint: CLI modes (--print-stats, --search, --screenshot)
+/// and native macOS Liquid Glass multi-window + menu bar tray event loop.
 namespace tokbar
 
-pub fn main() -> u8 {
+priv const VISIBLE_POLL_SEC: i64 = 120
+priv const HIDDEN_POLL_SEC: i64 = 360
+
+priv fn now_epoch_sec() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000
+}
+
+priv fn resolve_home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? ""
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    match try std.sys.Stdio.write_out(line) {
+        .Ok(_) => ()
+        .Err(err) => std.sys.Stdio.eprintln("stdout write error: ${err.kind}")
+    }
+}
+
+/// Applies OpenType tabular numerals (`tnum`) to system UI font slots so counters never jitter.
+priv fn configure_window_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    let _ = sh.font_features(ui.FACE_REGULAR, "tnum")
+    let _ = sh.font_features(ui.FACE_MEDIUM, "tnum")
+    let _ = sh.font_features(ui.FACE_SEMIBOLD, "tnum")
+    let _ = sh.font_features(ui.FACE_BOLD, "tnum")
+}
+
+/// Resolves a resource path inside the `.app` bundle or falls back to local `resources/<name>`.
+priv fn resolve_resource(name: str) -> str needs { TokBarTray, std.sys.Fs } {
+    let bundled = bundle_resource_path(name)
+    if !bundled.is_empty() && (std.sys.Fs.exists(bundled) catch { std.sys.IoError { .. } => false }) {
+        return bundled
+    }
+    let local = "resources/$name"
+    if std.sys.Fs.exists(local) catch { std.sys.IoError { .. } => false } {
+        return local
+    }
+    ""
+}
+
+// =========================================================================
+// CLI Mode 1: --print-stats
+// =========================================================================
+
+priv fn run_print_stats(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let opts = default_scan_options(home, now_epoch_sec())
+    let snap = scan_with_options(opts)
+    let all = snap.range_for(.All, .All)
+    let today = snap.range_for(.All, .Today)
+
+    write_line("Scan Duration : ${format_duration_ms(snap.scan_duration_ms)}")
+    write_line("Date Range    : ${snap.first_date} -> ${snap.last_date} (${all.active_days} active days)")
+    write_line("All Sources   : ${format_number(all.total)} (${format_tokens(all.total)}) | Today: ${format_tokens(today.total)} | Sessions: ${format_number(all.sessions)} (Indexed: ${snap.sessions.len()}) | Cache Hit: ${format_percent(all.cache_hit_rate)}")
+
+    let db_path = default_search_index_path(home)
+    match try open_search_index(db_path) {
+        .Ok(idx) => {
+            let sync_res = try idx.sync_snapshot(snap, opts.agy_dirs.view_of())
+            match sync_res {
+                .Ok(st) => write_line("FTS5 Index    : ${st.0}/${st.1} full bodies synced")
+                .Err(_) => write_line("FTS5 Index    : sync error")
+            }
+            SearchIndex.close(move idx)
+        }
+        .Err(_) => write_line("FTS5 Index    : open error")
+    }
+
+    for sk in concrete_source_keys() {
+        let rs = snap.range_for(sk, .All)
+        if rs.total <= 0 && rs.sessions <= 0 { continue }
+        write_line("  ${sk.label()}: ${format_number(rs.total)} (${format_tokens(rs.total)}) | ${rs.sessions} sessions | ${format_number(rs.responses)} gens | Hit: ${format_percent(rs.cache_hit_rate)}")
+    }
+
+    write_line("Top Models    :")
+    let limit = std.num.min<u64>(all.models.len(), 10u64)
+    for i in 0u64..limit {
+        let m = all.models[i]
+        let mt = m.total()
+        let share = if all.total > 0 { mt.to_f64() / all.total.to_f64() * 100.0 } else { 0.0 }
+        write_line("  - [${m.source.label()}] ${m.model}: ${format_tokens(mt)} (${format_percent(share)})")
+    }
     0u8
+}
+
+// =========================================================================
+// CLI Mode 2: --search <query>
+// =========================================================================
+
+priv fn run_cli_search(home: str, query: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let opts = default_scan_options(home, now_epoch_sec())
+    let snap = scan_with_options(opts)
+    let res = SearchResult {}
+    let used_fts = false
+
+    let db_path = default_search_index_path(home)
+    match try open_search_index(db_path) {
+        .Ok(idx) => {
+            match try idx.sync_snapshot(snap, opts.agy_dirs.view_of()) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+            match try idx.search(query, .All, .Relevance, 10u64, 0u64) {
+                .Ok(r) => {
+                    if r.total_docs > 0 {
+                        res = r
+                        used_fts = true
+                    }
+                }
+                .Err(_) => ()
+            }
+            SearchIndex.close(move idx)
+        }
+        .Err(_) => ()
+    }
+
+    if !used_fts {
+        res = fallback_search_result(snap, .All, query, .Relevance, 10u64)
+    }
+
+    write_line("Search Query  : \"$query\" (${res.total_matched} / ${res.total_docs} matches)")
+    let n = std.num.min<u64>(res.hits.len(), 10u64)
+    for i in 0u64..n {
+        let h = res.hits[i]
+        let s = h.session
+        let rank = i + 1u64
+        let snip = if !h.match_snippet.is_empty() {
+            " | [${h.match_field}] ${collapse_whitespace(h.match_snippet)}"
+        } else { "" }
+        write_line("  $rank. [${s.source.label()}] ${s.display_title(home)} (${format_tokens(s.total_tokens)})$snip")
+    }
+    0u8
+}
+
+// =========================================================================
+// CLI Mode 3: --screenshot <dir> [--live-data]
+// =========================================================================
+
+priv fn capture_one_screenshot(
+    state: AppState,
+    comfy: bool,
+    out_path: str,
+) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let w = if comfy { COMFY_W } else { COMPACT_W }
+    let h = if comfy { COMFY_H } else { COMPACT_H }
+    let dark = state.resolved_dark()
+    let sh = if dark {
+        ui.Window.open(w, h, "TokBar", .Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    } else {
+        ui.Window.open(w, h, "TokBar", .Light, ui.SurfaceMode.Headless { scale: .Retina2x })
+    }
+    if !sh.is_open() {
+        write_line("error: failed to open headless Metal window for $out_path")
+        return false
+    }
+    defer sh.close()
+    configure_window_fonts(mut sh)
+
+    let scene = ui.Scene.open<AppMsg>(512u64, w, h)
+    // Two passes ensure all host text measurements settle cleanly before capture.
+    let kind1 = if comfy {
+        scene.step_host_with(state, mut sh, draw_comfy_view)
+    } else {
+        scene.step_host_with(state, mut sh, draw_compact_view)
+    }
+    let _ = sh.present_offscreen(mut scene, kind1, false)
+    scene.invalidate()
+    let kind2 = if comfy {
+        scene.step_host_with(state, mut sh, draw_comfy_view)
+    } else {
+        scene.step_host_with(state, mut sh, draw_compact_view)
+    }
+    let _ = sh.present_offscreen(mut scene, kind2, false)
+
+    let lint_cfg = if dark { ui.LayoutLintConfig { theme: .Dark } } else { ui.LayoutLintConfig { theme: .Light } }
+    let findings = ui.lint_layout_frame(scene, sh.core.fb, lint_cfg)
+    let ok = sh.screenshot(out_path)
+    write_line("screenshot: $out_path (ok=$ok, findings=${findings.len()})")
+    if !findings.is_empty() {
+        let show_n = std.num.min<u64>(findings.len(), 8u64)
+        for i in 0u64..show_n {
+            let f = findings[i]
+            write_line("  lint[${f.rule.slug()}]: ${f.detail} (node=${f.node}, measured=${f.measured}, limit=${f.limit})")
+        }
+    }
+    ok
+}
+
+priv fn run_screenshots(dir: str, live_data: bool, home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
+    match try std.sys.Fs.make_dir_all(dir) {
+        .Ok(_) => ()
+        .Err(_) => {
+            std.sys.Stdio.eprintln("error: failed to create screenshot directory: $dir")
+            return 1u8
+        }
+    }
+    let now_sec = now_epoch_sec()
+    let snap = if live_data {
+        scan_with_options(default_scan_options(home, now_sec))
+    } else {
+        build_demo_snapshot()
+    }
+    let eff_home = if live_data { home } else { "/Users/dev" }
+    let eff_now = if live_data { now_sec } else { snap.generated_at_sec }
+    let all_ok = true
+
+    // 1. Compact Dark (Stats Heatmap)
+    let s1 = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, eff_home, eff_now)
+    s1.comfy_mode = false
+    all_ok = capture_one_screenshot(s1, false, "$dir/compact_dark.png") && all_ok
+
+    // 2. Compact Light (Stats Heatmap)
+    let s2 = AppState.new(snap, UserPrefs { theme_mode: 2, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Light, .Opaque, eff_home, eff_now)
+    s2.comfy_mode = false
+    all_ok = capture_one_screenshot(s2, false, "$dir/compact_light.png") && all_ok
+
+    // 3. Compact Dark (Trend Curve Mode)
+    let s2b = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, eff_home, eff_now)
+    s2b.comfy_mode = false
+    s2b.compact_chart_tab = 1
+    s2b.trend_mode = 1
+    s2b.selected_range = .Days30
+    all_ok = capture_one_screenshot(s2b, false, "$dir/compact_trend_dark.png") && all_ok
+
+    // 4. Comfy Dark (2-Column Stats: Heatmap + Curve Trend)
+    let s3 = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, eff_home, eff_now)
+    s3.comfy_mode = true
+    s3.trend_mode = 1
+    all_ok = capture_one_screenshot(s3, true, "$dir/comfy_dark.png") && all_ok
+
+    // 5. Comfy Light (2-Column Stats: Heatmap + Stacked Bars)
+    let s4 = AppState.new(snap, UserPrefs { theme_mode: 2, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Light, .Opaque, eff_home, eff_now)
+    s4.comfy_mode = true
+    s4.trend_mode = 0
+    all_ok = capture_one_screenshot(s4, true, "$dir/comfy_light.png") && all_ok
+
+    // 6. Compact Dark Search ("感觉蛮卡的" + preview drawer open)
+    let s5 = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, eff_home, eff_now)
+    s5.comfy_mode = false
+    s5.search_open = true
+    s5.search_field.set("感觉蛮卡的")
+    s5.search_result = fallback_search_result(snap, .All, "感觉蛮卡的", .Relevance, SEARCH_HIT_LIMIT)
+    if s5.search_result.hits.len() > 0u64 {
+        let top_sess = s5.search_result.hits[0u64].session.clone()
+        s5.selected_sess_key = top_sess.conv_key.clone()
+        s5.preview_conv_key = top_sess.conv_key.clone()
+        s5.preview_open = true
+        s5.preview_turns = build_demo_preview(top_sess)
+    }
+    all_ok = capture_one_screenshot(s5, false, "$dir/compact_search_dark.png") && all_ok
+
+    // 7. Comfy Dark Search Master-Detail ("感觉蛮卡的")
+    let s6 = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, eff_home, eff_now)
+    s6.comfy_mode = true
+    s6.search_open = true
+    s6.search_field.set("感觉蛮卡的")
+    s6.search_result = fallback_search_result(snap, .All, "感觉蛮卡的", .Relevance, SEARCH_HIT_LIMIT)
+    if s6.search_result.hits.len() > 0u64 {
+        let top_sess = s6.search_result.hits[0u64].session.clone()
+        s6.selected_sess_key = top_sess.conv_key.clone()
+        s6.preview_conv_key = top_sess.conv_key.clone()
+        s6.preview_turns = build_demo_preview(top_sess)
+    }
+    all_ok = capture_one_screenshot(s6, true, "$dir/comfy_search_dark.png") && all_ok
+
+    if all_ok { 0u8 } else { 1u8 }
+}
+
+// =========================================================================
+// Background Worker Protocol (Scan + Codex Backfill + FTS5 Search + Preview)
+// =========================================================================
+
+@derive(Copy, Eq)
+priv enum ScanReq {
+    RunScan
+    Shutdown
+}
+
+priv enum SearchReq {
+    SyncSnap { snap: Snapshot }
+    Query { seq: u64, query: str, source: SourceKey, sort_mode: SearchSortMode, snap: Snapshot }
+    LoadPreview { conv_key: str, session: SessionInfo }
+    Shutdown
+}
+
+priv enum BgRes {
+    ScanDone { snap: Snapshot }
+    BackfillStatus { text: str }
+    IndexStatus { text: str }
+    SearchDone { seq: u64, result: SearchResult }
+    PreviewDone { conv_key: str, turns: Vec<PreviewTurn> }
+}
+
+priv fn update_tray_text(snap: Snapshot, tray_mode: i64) needs { TokBarTray } {
+    let today = snap.range_for(.All, .Today)
+    let all = snap.range_for(.All, .All)
+    let title = match tray_mode {
+        1 => " ${format_tokens(all.total)}"
+        2 => ""
+        _ => " ${format_tokens(today.total)}"
+    }
+    tray_set_title(title)
+    tray_set_tooltip("TokBar — 今日 ${format_tokens(today.total)} · 总计 ${format_tokens(all.total)} (命中率 ${format_percent(all.cache_hit_rate)})")
+}
+
+priv fn apply_window_theme(mut sh: ui.Window, dark: bool, corner_radius: f32) needs { ui.WindowHost } {
+    if !sh.is_open() { return }
+    let _ = if dark { sh.set_theme(.Dark) } else { sh.set_theme(.Light) }
+    let _ = sh.set_glass(liquid_glass_knobs(dark, corner_radius))
+}
+
+priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, TokBarTray } {
+    let prefs = load_user_prefs(home)
+    let sys_dark = system_is_dark()
+    let now_s = now_epoch_sec()
+
+    let tray_icon = resolve_resource("tray-icon.png")
+    let dock_light = resolve_resource("icon-dock-light.png")
+    let dock_dark = resolve_resource("icon-dock-dark.png")
+
+    let wake_fd = tray_init(tray_icon)
+    defer tray_shutdown()
+
+    let init_app = if sys_dark { Appearance.Dark } else { Appearance.Light }
+    let state = AppState.new(Snapshot {}, prefs, init_app, .Glass, home, now_s)
+    state.scanning = true
+    let init_dark = state.resolved_dark()
+
+    // Open borderless macOS 26 Liquid Glass Compact FloatingPanel (starts hidden).
+    let compact_mode = ui.SurfaceMode.FloatingPanel {
+        start_hidden: true
+        focus: .Activating
+        ignores_mouse: false
+        min_w_pt: COMPACT_W
+        min_h_pt: COMPACT_H
+    }
+    let compact_win = if init_dark {
+        ui.Window.open(COMPACT_W, COMPACT_H, "TokBar", .Dark, compact_mode)
+    } else {
+        ui.Window.open(COMPACT_W, COMPACT_H, "TokBar", .Light, compact_mode)
+    }
+    if !compact_win.is_open() { return 2u8 }
+    defer compact_win.close()
+
+    configure_window_fonts(mut compact_win)
+    let _ = compact_win.set_glass(liquid_glass_knobs(init_dark, 20.0))
+    let _ = compact_win.set_dock_icon_visible(prefs.dock_visible)
+    if prefs.dock_visible {
+        set_app_dock_icon(init_dark, dock_light, dock_dark)
+    }
+    tray_sync_menu(prefs)
+    tray_set_title(" …")
+    tray_set_tooltip("TokBar — 正在扫描本地 AI 工具 Token 用量…")
+
+    // Watch tray wake_fd so the event loop sleeps at ~0% CPU when hidden.
+    let tray_watch: Option<ui.FdWake> = if wake_fd >= 0i32 { compact_win.watch_fd(wake_fd, 0u32) } else { .None }
+    defer {
+        if move tray_watch is .Some(w) { w.close() }
+    }
+
+    // Comfy window is opened lazily on first expand / menu "打开独立窗口".
+    let comfy_win = if init_dark { ui.Window.headless(.Dark) } else { ui.Window.headless(.Light) }
+    defer {
+        if comfy_win.is_open() { comfy_win.close() }
+    }
+
+    let compact_scene = ui.Scene.open_in<AppMsg>(1u64, 512u64, COMPACT_W, COMPACT_H)
+    let comfy_scene = ui.Scene.open_in<AppMsg>(2u64, 512u64, COMFY_W, COMFY_H)
+
+    let compact_visible = false
+    let comfy_visible = false
+    let last_scan_sec: i64 = 0
+    let bg_in_flight: i64 = 1
+    let search_seq: u64 = 0u64
+
+    let scan_req_ch = std.sync.Channel.unbounded<ScanReq>()
+    let search_req_ch = std.sync.Channel.unbounded<SearchReq>()
+    let bg_res_ch = std.sync.Channel.unbounded<BgRes>()
+
+    let scan_home = home.clone()
+    let search_home = home.clone()
+    let search_agy_dirs = default_agy_dirs(home)
+
+    let _ = scope {
+        // Worker 1: Async local scanner + Codex .jsonl.zst backfill batches
+        let t_scan = fork {
+            loop {
+                let req = scan_req_ch.recv() catch { std.sync.ChannelClosed {} => break }
+                match move req {
+                    .Shutdown => break
+                    .RunScan => {
+                        let opts = default_scan_options(scan_home, now_epoch_sec())
+                        let snap = scan_with_options(opts)
+                        let pending = snap.pending_zst.clone()
+                        let cached_zst = snap.codex_cached_zst
+                        let total_zst = snap.codex_total_zst
+                        let cache_path = opts.cache_path.clone()
+                        let _ = bg_res_ch.send(.ScanDone { snap })
+
+                        if !pending.is_empty() {
+                            let done = cached_zst
+                            let off: u64 = 0u64
+                            let batch: u64 = 120u64
+                            let bnum: u64 = 0u64
+                            while off < pending.len() {
+                                if std.tasks.scope_cancelled() { break }
+                                let end = std.num.min<u64>(off + batch, pending.len())
+                                let slice_v = pending.slice(off, end)
+                                let enriched = enrich_codex_zst_batch(slice_v.view_of(), cache_path, batch)
+                                off = end
+                                done += enriched.to_i64()
+                                bnum += 1u64
+                                let _ = bg_res_ch.send(.BackfillStatus { text: "解包 Codex $done/$total_zst…" })
+                                if off >= pending.len() || bnum % 3u64 == 0u64 {
+                                    let re_opts = default_scan_options(scan_home, now_epoch_sec())
+                                    let re_snap = scan_with_options(re_opts)
+                                    let _ = bg_res_ch.send(.ScanDone { snap: re_snap })
+                                }
+                            }
+                            let _ = bg_res_ch.send(.BackfillStatus { text: "" })
+                        }
+                    }
+                }
+            }
+        }
+
+        // Worker 2: Owns linear SearchIndex + batched FTS5 body indexer + on-demand preview loader
+        let t_search = fork {
+            let db_path = default_search_index_path(search_home)
+            let open_res = try open_search_index(db_path)
+            let idx_opt: Option<SearchIndex> = match move open_res {
+                .Ok(idx) => .Some(move idx)
+                .Err(_) => .None
+            }
+            let bodies_pending = false
+            loop {
+                let got: Option<SearchReq> = if bodies_pending {
+                    match search_req_ch.recv_timeout(12_000_000u64) {
+                        .Ok(r) => .Some(r.clone())
+                        .Err(.Timeout) => .None
+                        .Err(.Closed) => break
+                    }
+                } else {
+                    match try search_req_ch.recv() {
+                        .Ok(r) => .Some(r.clone())
+                        .Err(_) => break
+                    }
+                }
+
+                match move got {
+                    .None => {
+                        // Incremental FTS5 body indexing batch (60 docs per tick)
+                        idx_opt = match move idx_opt {
+                            .Some(idx) => {
+                                match try idx.index_body_batch(60u64) {
+                                    .Ok(pair) => {
+                                        let processed = pair.0
+                                        let remaining = pair.1
+                                        let st = idx.stats()
+                                        if processed <= 0 || remaining <= 0 {
+                                            bodies_pending = false
+                                            let _ = bg_res_ch.send(.IndexStatus { text: "" })
+                                        } else {
+                                            let _ = bg_res_ch.send(.IndexStatus { text: "索引 ${format_number(st.0)}/${format_number(st.1)}…" })
+                                        }
+                                    }
+                                    .Err(_) => {
+                                        bodies_pending = false
+                                        let _ = bg_res_ch.send(.IndexStatus { text: "" })
+                                    }
+                                }
+                                .Some(move idx)
+                            }
+                            .None => {
+                                bodies_pending = false
+                                .None
+                            }
+                        }
+                    }
+                    .Some(.Shutdown) => break
+                    .Some(.SyncSnap { snap }) => {
+                        idx_opt = match move idx_opt {
+                            .Some(idx) => {
+                                match try idx.sync_snapshot(snap, search_agy_dirs.view_of()) {
+                                    .Ok(st) => {
+                                        if st.1 > 0 && st.0 < st.1 {
+                                            bodies_pending = true
+                                            let _ = bg_res_ch.send(.IndexStatus { text: "索引 ${format_number(st.0)}/${format_number(st.1)}…" })
+                                        } else {
+                                            bodies_pending = false
+                                            let _ = bg_res_ch.send(.IndexStatus { text: "" })
+                                        }
+                                    }
+                                    .Err(_) => ()
+                                }
+                                .Some(move idx)
+                            }
+                            .None => .None
+                        }
+                    }
+                    .Some(.Query { seq, query, source, sort_mode, snap }) => {
+                        let out = SearchResult {}
+                        let ok_fts = false
+                        idx_opt = match move idx_opt {
+                            .Some(idx) => {
+                                match try idx.search(query, source, sort_mode, SEARCH_HIT_LIMIT, 0u64) {
+                                    .Ok(r) => {
+                                        if r.total_docs > 0 {
+                                            out = r
+                                            ok_fts = true
+                                        }
+                                    }
+                                    .Err(_) => ()
+                                }
+                                .Some(move idx)
+                            }
+                            .None => .None
+                        }
+                        if !ok_fts {
+                            out = fallback_search_result(snap, source, query, sort_mode, SEARCH_HIT_LIMIT)
+                        }
+                        let _ = bg_res_ch.send(.SearchDone { seq, result: out })
+                    }
+                    .Some(.LoadPreview { conv_key, session }) => {
+                        let turns = load_session_preview(session, 10u64)
+                        let _ = bg_res_ch.send(.PreviewDone { conv_key, turns })
+                    }
+                }
+            }
+            if move idx_opt is .Some(idx) {
+                SearchIndex.close(move idx)
+            }
+        }
+
+        // Kick off initial background scan immediately
+        let _ = scan_req_ch.send(.RunScan)
+
+        let ev_buf = Vec.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let text_outline = ui.OutlineText {}
+        let quitting = false
+
+        while !quitting {
+            // 1. Drain macOS Tray commands
+            let tray_drained = false
+            loop {
+                let cmd = tray_poll_cmd()
+                match cmd {
+                    .None => break
+                    .ToggleCompact => {
+                        tray_drained = true
+                        if compact_visible {
+                            compact_win.set_visible(false)
+                            compact_visible = false
+                            state.preview_open = false
+                        } else {
+                            state.comfy_mode = false
+                            state.now_sec = now_epoch_sec()
+                            if tray_anchor(COMPACT_W, COMPACT_H) is .Some(pt) {
+                                let _ = compact_win.set_panel_origin(pt.0, pt.1)
+                            }
+                            compact_scene.invalidate()
+                            compact_win.set_visible(true)
+                            compact_visible = true
+                            if last_scan_sec == 0 || (state.now_sec - last_scan_sec) >= 30 {
+                                state.scanning = true
+                                bg_in_flight += 1
+                                let _ = scan_req_ch.send(.RunScan)
+                            }
+                        }
+                    }
+                    .OpenComfy => {
+                        tray_drained = true
+                        state.comfy_mode = true
+                        state.pending_layout_switch = .Some(true)
+                    }
+                    .OpenSearch => {
+                        tray_drained = true
+                        state.search_open = true
+                        state.pending_search_query = true
+                        if comfy_visible {
+                            comfy_scene.invalidate()
+                        } else {
+                            state.comfy_mode = false
+                            if tray_anchor(COMPACT_W, COMPACT_H) is .Some(pt) {
+                                let _ = compact_win.set_panel_origin(pt.0, pt.1)
+                            }
+                            compact_scene.invalidate()
+                            compact_win.set_visible(true)
+                            compact_visible = true
+                        }
+                    }
+                    .Refresh => {
+                        tray_drained = true
+                        state.scanning = true
+                        state.pending_refresh = true
+                    }
+                    .SetTrayMode { mode } => {
+                        tray_drained = true
+                        state.prefs.tray_mode = if mode < 0 || mode > 2 { 0 } else { mode }
+                        state.pending_save_prefs = true
+                        update_tray_text(state.snap, state.prefs.tray_mode)
+                    }
+                    .SetTheme { mode } => {
+                        tray_drained = true
+                        state.prefs.theme_mode = if mode < 0 || mode > 2 { 0 } else { mode }
+                        state.pending_save_prefs = true
+                    }
+                    .SetAccent { idx } => {
+                        tray_drained = true
+                        state.prefs.accent_idx = if idx < 0 || idx >= ACCENT_COUNT { DEFAULT_ACCENT_IDX } else { idx }
+                        state.pending_save_prefs = true
+                    }
+                    .ToggleDock => {
+                        tray_drained = true
+                        state.prefs.dock_visible = !state.prefs.dock_visible
+                        let _ = compact_win.set_dock_icon_visible(state.prefs.dock_visible)
+                        if state.prefs.dock_visible {
+                            set_app_dock_icon(state.resolved_dark(), dock_light, dock_dark)
+                        }
+                        state.pending_save_prefs = true
+                    }
+                    .OutsideClick => {
+                        tray_drained = true
+                        if compact_visible {
+                            compact_win.set_visible(false)
+                            compact_visible = false
+                            state.preview_open = false
+                        }
+                    }
+                    .SystemThemeChanged { dark } => {
+                        tray_drained = true
+                        state.system_dark = dark
+                        let rd = state.resolved_dark()
+                        apply_window_theme(mut compact_win, rd, 20.0)
+                        if comfy_win.is_open() { apply_window_theme(mut comfy_win, rd, 0.0) }
+                        if state.prefs.dock_visible {
+                            set_app_dock_icon(rd, dock_light, dock_dark)
+                        }
+                        compact_scene.invalidate()
+                        comfy_scene.invalidate()
+                    }
+                    .Quit => {
+                        tray_drained = true
+                        quitting = true
+                        break
+                    }
+                }
+            }
+            if tray_drained {
+                if tray_watch is .Some(w) { let _ = w.rearm() }
+            }
+            if quitting { break }
+
+            // 2. Drain background worker results
+            loop {
+                match bg_res_ch.try_recv() {
+                    .Err(_) => break
+                    .Ok(res) => {
+                        match move res {
+                            .ScanDone { snap } => {
+                                if bg_in_flight > 0 { bg_in_flight -= 1 }
+                                state.scanning = false
+                                state.now_sec = now_epoch_sec()
+                                last_scan_sec = state.now_sec
+                                update_tray_text(snap, state.prefs.tray_mode)
+                                let _ = search_req_ch.send(.SyncSnap { snap: snap.clone() })
+                                state.snap = snap
+                                if state.search_open {
+                                    state.pending_search_query = true
+                                }
+                                compact_scene.invalidate()
+                                comfy_scene.invalidate()
+                            }
+                            .BackfillStatus { text } => {
+                                state.backfill_status = text
+                                compact_scene.invalidate()
+                                comfy_scene.invalidate()
+                            }
+                            .IndexStatus { text } => {
+                                state.index_status = text
+                                compact_scene.invalidate()
+                                comfy_scene.invalidate()
+                            }
+                            .SearchDone { seq, result } => {
+                                if bg_in_flight > 0 { bg_in_flight -= 1 }
+                                if seq == search_seq {
+                                    state.search_result = result
+                                    let keep = for h in state.search_result.hits {
+                                        if h.session.conv_key == state.selected_sess_key { break true }
+                                    } else { false }
+                                    if !keep {
+                                        state.selected_sess_key = if !state.search_result.hits.is_empty() {
+                                            state.search_result.hits[0u64].session.conv_key.clone()
+                                        } else { "" }
+                                    }
+                                    compact_scene.invalidate()
+                                    comfy_scene.invalidate()
+                                }
+                            }
+                            .PreviewDone { conv_key, turns } => {
+                                if bg_in_flight > 0 { bg_in_flight -= 1 }
+                                if state.preview_conv_key == conv_key {
+                                    state.preview_turns = turns
+                                    state.preview_loading = false
+                                    compact_scene.invalidate()
+                                    comfy_scene.invalidate()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Drain UI side-effect mailboxes
+            if state.pending_quit {
+                quitting = true
+                break
+            }
+            if state.pending_hide {
+                state.pending_hide = false
+                if comfy_visible && state.comfy_mode {
+                    comfy_win.set_visible(false)
+                    comfy_visible = false
+                    state.comfy_mode = false
+                } else if compact_visible {
+                    compact_win.set_visible(false)
+                    compact_visible = false
+                }
+            }
+            if state.pending_layout_switch is .Some(want_comfy) {
+                state.pending_layout_switch = .None
+                if want_comfy {
+                    if compact_visible {
+                        compact_win.set_visible(false)
+                        compact_visible = false
+                    }
+                    let rd = state.resolved_dark()
+                    if !comfy_win.is_open() {
+                        let comfy_mode = ui.SurfaceMode.Standard {
+                            start_hidden: true
+                            unified_toolbar: false
+                            tabbed: false
+                            min_w_pt: 684.0
+                            min_h_pt: 560.0
+                        }
+                        comfy_win = if rd {
+                            ui.Window.open(COMFY_W, COMFY_H, "TokBar", .Dark, comfy_mode)
+                        } else {
+                            ui.Window.open(COMFY_W, COMFY_H, "TokBar", .Light, comfy_mode)
+                        }
+                        if comfy_win.is_open() {
+                            configure_window_fonts(mut comfy_win)
+                            let _ = comfy_win.set_glass(liquid_glass_knobs(rd, 0.0))
+                        }
+                    }
+                    if comfy_win.is_open() {
+                        state.comfy_mode = true
+                        comfy_scene.invalidate()
+                        comfy_win.set_visible(true)
+                        comfy_visible = true
+                    }
+                } else {
+                    if comfy_visible && comfy_win.is_open() {
+                        comfy_win.set_visible(false)
+                        comfy_visible = false
+                    }
+                    state.comfy_mode = false
+                    if tray_anchor(COMPACT_W, COMPACT_H) is .Some(pt) {
+                        let _ = compact_win.set_panel_origin(pt.0, pt.1)
+                    }
+                    compact_scene.invalidate()
+                    compact_win.set_visible(true)
+                    compact_visible = true
+                }
+            }
+            if state.pending_save_prefs {
+                state.pending_save_prefs = false
+                save_user_prefs(home, state.prefs)
+                tray_sync_menu(state.prefs)
+                let rd = state.resolved_dark()
+                apply_window_theme(mut compact_win, rd, 20.0)
+                if comfy_win.is_open() { apply_window_theme(mut comfy_win, rd, 0.0) }
+                if state.prefs.dock_visible {
+                    set_app_dock_icon(rd, dock_light, dock_dark)
+                }
+                compact_scene.invalidate()
+                comfy_scene.invalidate()
+            }
+            if std.mem.replace(mut state.pending_copy_text, .None) is .Some(txt) {
+                if comfy_visible && comfy_win.is_open() {
+                    let _ = comfy_win.clipboard_write(txt)
+                } else {
+                    let _ = compact_win.clipboard_write(txt)
+                }
+            }
+            if std.mem.replace(mut state.pending_open_dir, .None) is .Some(dir) {
+                let _ = open_path_in_finder(dir)
+            }
+            if state.pending_refresh {
+                state.pending_refresh = false
+                bg_in_flight += 1
+                let _ = scan_req_ch.send(.RunScan)
+            }
+            if state.pending_search_query {
+                state.pending_search_query = false
+                search_seq += 1u64
+                bg_in_flight += 1
+                let _ = search_req_ch.send(.Query {
+                    seq: search_seq
+                    query: state.search_field.value.clone()
+                    source: state.selected_source
+                    sort_mode: state.search_sort
+                    snap: state.snap.clone()
+                })
+            }
+            if std.mem.replace(mut state.pending_preview_load, .None) is .Some(sess) {
+                bg_in_flight += 1
+                let ck = sess.conv_key.clone()
+                let _ = search_req_ch.send(.LoadPreview { conv_key: ck, session: move sess })
+            }
+
+            // 4. Adaptive periodic background refresh (2m visible / 6m hidden; paused if icon-only & hidden)
+            let cur_sec = now_epoch_sec()
+            let any_vis = compact_visible || comfy_visible
+            let poll_iv = if any_vis { VISIBLE_POLL_SEC } else { HIDDEN_POLL_SEC }
+            if !state.scanning && last_scan_sec > 0 && (any_vis || state.prefs.tray_mode != 2) && (cur_sec - last_scan_sec) >= poll_iv {
+                state.scanning = true
+                bg_in_flight += 1
+                let _ = scan_req_ch.send(.RunScan)
+            }
+
+            // 5. Render visible windows
+            if compact_visible {
+                let kind = compact_scene.step_host_with(state, mut compact_win, draw_compact_view)
+                let act = compact_scene.wants_frame()
+                if !(kind is .Idle) || compact_win.has_pending_submit() {
+                    let _ = compact_win.present(mut compact_scene, kind, act)
+                }
+            }
+            if comfy_visible && comfy_win.is_open() {
+                let kind = comfy_scene.step_host_with(state, mut comfy_win, draw_comfy_view)
+                let act = comfy_scene.wants_frame()
+                if !(kind is .Idle) || comfy_win.has_pending_submit() {
+                    let _ = comfy_win.present(mut comfy_scene, kind, act)
+                }
+            }
+
+            // 6. Poll OS events with zero-busy-wait timeout (wakes immediately via wake_fd or OS events)
+            let wait_ms: u64 = if bg_in_flight > 0 || (compact_visible && compact_scene.wants_frame()) || (comfy_visible && comfy_scene.wants_frame()) {
+                16u64
+            } else if any_vis {
+                250u64
+            } else {
+                10_000u64
+            }
+
+            if comfy_visible && comfy_win.is_open() {
+                let slice_comfy = ev_buf.items.slice_mut(0u64, 32u64)
+                let alive = comfy_win.poll_inputs_with(wait_ms, mut slice_comfy, mut comfy_scene, mut state, text_outline, draw_comfy_view, on_app_msg)
+                if !alive {
+                    // Closing Comfy window hides it back to tray instead of quitting the app.
+                    comfy_win.set_visible(false)
+                    comfy_visible = false
+                    state.comfy_mode = false
+                    comfy_scene.quit = false
+                }
+                // Non-blocking drain on compact window (also pumps tray wake_fd)
+                let slice_c0 = ev_buf.items.slice_mut(0u64, 32u64)
+                let _ = compact_win.poll_inputs_with(0u64, mut slice_c0, mut compact_scene, mut state, text_outline, draw_compact_view, on_app_msg)
+            } else {
+                let slice_c = ev_buf.items.slice_mut(0u64, 32u64)
+                let alive = compact_win.poll_inputs_with(wait_ms, mut slice_c, mut compact_scene, mut state, text_outline, draw_compact_view, on_app_msg)
+                if !alive {
+                    if state.pending_quit {
+                        quitting = true
+                    } else {
+                        compact_win.set_visible(false)
+                        compact_visible = false
+                        compact_scene.quit = false
+                    }
+                }
+            }
+        }
+
+        // Shutdown background workers cleanly
+        let _ = scan_req_ch.send(.Shutdown)
+        let _ = search_req_ch.send(.Shutdown)
+        std.sync.Channel.close(scan_req_ch)
+        std.sync.Channel.close(search_req_ch)
+        let _ = std.tasks.Task.join(move t_scan)
+        let _ = std.tasks.Task.join(move t_search)
+    }
+
+    std.sync.Channel.release(move scan_req_ch)
+    std.sync.Channel.release(move search_req_ch)
+    std.sync.Channel.release(move bg_res_ch)
+    0u8
+}
+
+// =========================================================================
+// Main Entrypoint
+// =========================================================================
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, TokBarTray } {
+        let args = std.os.args()
+        let home = resolve_home_dir()
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--print-stats" {
+                return run_print_stats(home)
+            }
+            if arg == "--search" {
+                let query = if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "" }
+                return run_cli_search(home, query)
+            }
+            if arg == "--screenshot" {
+                let dir = if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "screenshots" }
+                let live = false
+                for a in args {
+                    if a == "--live-data" { live = true }
+                }
+                return run_screenshots(dir, live, home)
+            }
+            i += 1u64
+        }
+
+        run_gui(home)
+    }
 }

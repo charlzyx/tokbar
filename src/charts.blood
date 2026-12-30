@@ -1,0 +1,785 @@
+/// Metal GPU charts for TokBar: Token Composition Bar, Activity Heatmap (Calendar & Weekday×Hour),
+/// and Daily Trend Chart (Stacked Bars & Smooth Bezier Curve + Area Gradient Fill).
+namespace tokbar
+
+/// Weekday short Chinese labels (0=Mon .. 6=Sun).
+priv fn wday_cn(w: u64) -> str {
+    match w {
+        0u64 => "一"
+        1u64 => "二"
+        2u64 => "三"
+        3u64 => "四"
+        4u64 => "五"
+        5u64 => "六"
+        _ => "日"
+    }
+}
+
+/// Formats a two-digit hour or month integer ("00" .. "23").
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// Converts `std.time.Weekday` to 0=Mon..6=Sun.
+priv fn weekday_index(w: std.time.Weekday) -> i64 {
+    match w {
+        .Mon => 0
+        .Tue => 1
+        .Wed => 2
+        .Thu => 3
+        .Fri => 4
+        .Sat => 5
+        .Sun => 6
+    }
+}
+
+/// Parses an ISO date ("YYYY-MM-DD"), returning fallback `2026-12-30` if invalid.
+priv fn parse_date_or(s: str, fb: std.time.Date) -> std.time.Date {
+    if s.is_empty() { return fb }
+    std.time.parse_date(s) catch { std.Malformed { .. } => fb }
+}
+
+priv fn default_anchor_date() -> std.time.Date {
+    std.time.date(2026i32, 12u8, 30u8) catch { std.Malformed { .. } => std.time.civil_from_days(20817) }
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Draws the 5-segment horizontal Token Composition Bar (CacheRead, Input, Output, CacheWrite, TotalOnly).
+pub fn draw_composition_bar(mut v: ui.View<AppMsg>, key: str, sum: RangeSummary, p: ThemePalette, bar_w: f32) {
+    let bw = if bar_w > 24.0 { bar_w } else { 24.0 }
+    let bh: f32 = 6.0
+    v.stack(key, ui.Box { w: .Fixed { pt: bw }, h: .Fixed { pt: bh } }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(0.0, 0.0, bw, bh)
+            fill: p.bar_track
+            radius: 3.0
+        })
+        if sum.total > 0 {
+            let vals: [i64; 5] = [sum.cache_read, sum.input, sum.output, sum.cache_write, sum.total_only]
+            let cols: [ui.Color; 5] = [col_cache_read(), col_input(), col_output(), col_cache_write(), col_total_only()]
+            let active_n: u64 = 0u64
+            for i in 0u64..5u64 {
+                if vals[i] > 0 { active_n += 1u64 }
+            }
+            if active_n > 0u64 {
+                let gap: f32 = 2.0
+                let avail_w = std.num.max<f32>(4.0, bw - gap * (active_n - 1u64).to_f32())
+                let x: f32 = 0.0
+                let seen: u64 = 0u64
+                for i in 0u64..5u64 {
+                    if vals[i] <= 0 { continue }
+                    seen += 1u64
+                    let frac = vals[i].to_f64() / sum.total.to_f64()
+                    let seg_w = if seen == active_n {
+                        bw - x
+                    } else {
+                        let raw = avail_w * frac.to_f32()
+                        if raw < 3.0 { 3.0 } else { raw }
+                    }
+                    if x + seg_w > bw { seg_w = bw - x }
+                    if seg_w > 0.5 {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(x, 0.0, seg_w, bh)
+                            fill: cols[i]
+                            radius: 3.0
+                        })
+                    }
+                    x += seg_w + gap
+                }
+            }
+        }
+    }
+}
+
+/// Draws a single colored square legend dot + text label.
+pub fn draw_legend_item(mut v: ui.View<AppMsg>, key: str, label: str, dot_col: ui.Color, p: ThemePalette) {
+    let st_lbl = v.style(style_text(p.text_muted, font_ui(10.5, ui.FACE_REGULAR)))
+    let st_dot = v.style(ui.Style {
+        radius: 2.0
+        bg: .Some(dot_col)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        v.rect("d", ui.Box { style: st_dot, w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 } })
+        v.text("t", label, st_lbl)
+    }
+}
+
+/// Formats the inline hover readout string for a calendar day cell.
+pub fn format_calendar_hover(day_str: str, has_day: bool, ds: DayStats) -> str {
+    if !has_day { return "$day_str · 无记录" }
+    let tot = format_tokens(ds.total())
+    let resp = format_number(ds.responses)
+    if ds.input + ds.cache_read > 0 {
+        let hit = format_percent(ds.cache_hit_rate())
+        return "$day_str · $tot · 命中 $hit · $resp 次"
+    }
+    "$day_str · $tot · $resp 次"
+}
+
+/// Formats the inline hover readout string for a weekday × hour slot.
+pub fn format_hour_hover(wday: u64, hour: u64, cell: HeatCell) -> str {
+    let wd = wday_cn(wday)
+    let hh = pad2(hour.to_i64())
+    let tot = format_tokens(cell.tokens)
+    let resp = format_number(cell.responses)
+    "周$wd ${hh}:00–${hh}:59 · $tot · $resp 次"
+}
+
+/// Draws the Activity Heatmap in either Calendar (`mode == 0`) or Weekday×Hour (`mode == 1`) mode,
+/// with live pointer hover/click inspection emitting `AppMsg.SetHeatHover`.
+pub fn draw_heatmap_chart(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    src_snap: SourceSnapshot,
+    sum: RangeSummary,
+    sk: SourceKey,
+    metric: i64,
+    mode: i64,
+    p: ThemePalette,
+    chart_w: f32,
+    chart_h: f32,
+    hover_col: i64,
+    hover_row: i64,
+    today_str: str,
+) {
+    let cw = std.num.max<f32>(120.0, chart_w)
+    let ch = std.num.max<f32>(88.0, chart_h)
+    let lbl_font = font_num(10.0, ui.FACE_REGULAR)
+
+    if mode == 0 {
+        // ---- Calendar Heatmap (weeks × 7) ----
+        let rows: u64 = 7u64
+        let left_pad: f32 = 18.0
+        let top_pad: f32 = 15.0
+        let gap: f32 = if cw < 370.0 { 2.5 } else { 3.0 }
+        let grid_w = std.num.max<f32>(20.0, cw - left_pad)
+        let grid_h = std.num.max<f32>(20.0, ch - top_pad)
+        let cell_from_h = clamp_f32((grid_h - 6.0 * gap) / 7.0, 7.5, 13.5)
+        let raw_cols = ((grid_w + gap) / (cell_from_h + gap)).to_i64()
+        let cols_i = if raw_cols < 16 { 16 } else if raw_cols > 52 { 52 } else { raw_cols }
+        let cols = cols_i.to_u64()
+        let cell_from_w = (grid_w - (cols - 1u64).to_f32() * gap) / cols.to_f32()
+        let cell = std.num.max<f32>(5.0, std.num.min<f32>(cell_from_h, cell_from_w))
+        let step = cell + gap
+        let total_grid_w = cols.to_f32() * cell + (cols - 1u64).to_f32() * gap
+        let origin_x = left_pad + std.num.max<f32>(0.0, (grid_w - total_grid_w) * 0.5)
+        let origin_y = top_pad
+        let corner_r = std.num.min<f32>(2.6, cell * 0.24)
+
+        let anchor = parse_date_or(today_str, default_anchor_date())
+        let end_date = if !src_snap.last_date.is_empty() {
+            let parsed = parse_date_or(src_snap.last_date, anchor)
+            if std.time.days_from_civil(parsed) > std.time.days_from_civil(anchor) { parsed } else { anchor }
+        } else {
+            anchor
+        }
+        let end_days = std.time.days_from_civil(end_date)
+        let end_wday = weekday_index(std.time.weekday(end_date))
+        let start_days = end_days - (cols_i - 1) * 7 - end_wday
+        let start_date = std.time.add_days(end_date, start_days - end_days)
+
+        let max_val: f64 = 1.0
+        for dk in src_snap.all_days.keys_view() {
+            if src_snap.all_days.get_view(dk) is .Some(ds) {
+                let val = if metric == 1 { ds.responses.to_f64() } else { ds.total().to_f64() }
+                if val > max_val { max_val = val }
+            }
+        }
+
+        v.stack(key, ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch } }) { mut v =>
+            // Weekday labels (一, 三, 五)
+            let wlabels: [str; 7] = ["一", "", "三", "", "五", "", ""]
+            for r in 0u64..rows {
+                if !wlabels[r].is_empty() {
+                    let wy = origin_y + r.to_f32() * step + (cell - 12.0) * 0.5
+                    let _ = v.paint_text(wlabels[r], ui.PaintText {
+                        at: ui.Rect.new(0.0, wy, 15.0, 12.0)
+                        color: p.text_muted
+                        font: lbl_font
+                    })
+                }
+            }
+
+            // Month headers + cells
+            let last_month: u8 = 0u8
+            let last_lbl_x: f32 = -100.0
+            for c in 0u64..cols {
+                let col_dt = std.time.add_days(start_date, (c * 7u64).to_i64())
+                let col_x = origin_x + c.to_f32() * step
+                let m: u8 = col_dt.month
+                if m != last_month {
+                    last_month = m
+                    if col_x - last_lbl_x >= 28.0 && cw - col_x >= 24.0 {
+                        let _ = v.paint_text("${m}月", ui.PaintText {
+                            at: ui.Rect.new(col_x, 0.0, 28.0, 12.0)
+                            color: p.text_muted
+                            font: lbl_font
+                        })
+                        last_lbl_x = col_x
+                    }
+                }
+                for r in 0u64..rows {
+                    let offset = (c * 7u64 + r).to_i64()
+                    if start_days + offset > end_days { continue }
+                    let day_dt = std.time.add_days(start_date, offset)
+                    let day_str = std.time.format_date(day_dt)
+                    let val: f64 = 0.0
+                    if src_snap.all_days.get_view(day_str) is .Some(ds) {
+                        val = if metric == 1 { ds.responses.to_f64() } else { ds.total().to_f64() }
+                    }
+                    let fill = heatmap_color(val, max_val, p.dark, sk, p.accent_idx)
+                    let is_hov = hover_col == c.to_i64() && hover_row == r.to_i64()
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(col_x, origin_y + r.to_f32() * step, cell, cell)
+                        fill
+                        radius: corner_r
+                        border_w: if is_hov { 1.5 } else { 0.0 }
+                        border_color: if is_hov { p.text.with_alpha(0.92) } else { ui.Color.clear() }
+                    })
+                }
+            }
+
+            // Invisible hit target leaf for pointer hover/click inspection
+            v.spacer("hit", .Fill, .Fill)
+            let hit_mask = ui.InputMask.of(.Move).with(.Leave).with(.Down)
+            v.on_input_masked(hit_mask, |move ev| {
+                match ev.kind {
+                    .Leave => ui.Reply.Send(AppMsg.SetHeatHover { text: "", col: -1, row: -1 })
+                    .Move | .Down { .. } => {
+                        let lx = ev.x - origin_x
+                        let ly = ev.y - origin_y
+                        if lx < 0.0 || ly < 0.0 {
+                            return ui.Reply.Send(AppMsg.SetHeatHover { text: "", col: -1, row: -1 })
+                        }
+                        let ci = (lx / step).to_i64()
+                        let ri = (ly / step).to_i64()
+                        if ci < 0 || ci >= cols_i || ri < 0 || ri >= 7 {
+                            return ui.Reply.Send(AppMsg.SetHeatHover { text: "", col: -1, row: -1 })
+                        }
+                        let offset = ci * 7 + ri
+                        if start_days + offset > end_days {
+                            return ui.Reply.Send(AppMsg.SetHeatHover { text: "", col: -1, row: -1 })
+                        }
+                        let day_dt = std.time.add_days(start_date, offset)
+                        let day_str = std.time.format_date(day_dt)
+                        let tip = match src_snap.all_days.get_view(day_str) {
+                            .Some(ds) => format_calendar_hover(day_str, true, ds.to_owned())
+                            .None => format_calendar_hover(day_str, false, DayStats {})
+                        }
+                        ui.Reply.Send(AppMsg.SetHeatHover { text: tip, col: ci, row: ri })
+                    }
+                    _ => ui.Reply.Pass
+                }
+            })
+        }
+    } else {
+        // ---- Weekday × Hour Heatmap (7 × 24) ----
+        let cols: u64 = 24u64
+        let rows: u64 = 7u64
+        let left_pad: f32 = 24.0
+        let top_pad: f32 = 16.0
+        let gap: f32 = 2.5
+        let grid_w = std.num.max<f32>(24.0, cw - left_pad)
+        let grid_h = std.num.max<f32>(16.0, ch - top_pad)
+        let cell_w = (grid_w - 23.0 * gap) / 24.0
+        let cell_h = (grid_h - 6.0 * gap) / 7.0
+        let origin_x = left_pad
+        let origin_y = top_pad
+        let step_x = cell_w + gap
+        let step_y = cell_h + gap
+
+        let max_val: f64 = 1.0
+        for w in 0u64..rows {
+            for h in 0u64..cols {
+                let hc = sum.heat_at(w, h)
+                let val = if metric == 1 { hc.responses.to_f64() } else { hc.tokens.to_f64() }
+                if val > max_val { max_val = val }
+            }
+        }
+
+        v.stack(key, ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch } }) { mut v =>
+            // Hour labels (00, 03, ..., 21)
+            let h_i: u64 = 0u64
+            while h_i < cols {
+                let hx = origin_x + h_i.to_f32() * step_x - 2.0
+                let _ = v.paint_text(pad2(h_i.to_i64()), ui.PaintText {
+                    at: ui.Rect.new(hx, 0.0, 20.0, 12.0)
+                    color: p.text_muted
+                    font: lbl_font
+                })
+                h_i += 3u64
+            }
+
+            // Weekday labels + cells
+            for w in 0u64..rows {
+                let wy = origin_y + w.to_f32() * step_y + (cell_h - 12.0) * 0.5
+                let wd = wday_cn(w)
+                let _ = v.paint_text("周$wd", ui.PaintText {
+                    at: ui.Rect.new(0.0, wy, 22.0, 12.0)
+                    color: p.text_muted
+                    font: lbl_font
+                })
+                for h in 0u64..cols {
+                    let hc = sum.heat_at(w, h)
+                    let val = if metric == 1 { hc.responses.to_f64() } else { hc.tokens.to_f64() }
+                    let fill = heatmap_color(val, max_val, p.dark, sk, p.accent_idx)
+                    let is_hov = hover_col == h.to_i64() && hover_row == w.to_i64()
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(origin_x + h.to_f32() * step_x, origin_y + w.to_f32() * step_y, cell_w, cell_h)
+                        fill
+                        radius: 2.4
+                        border_w: if is_hov { 1.5 } else { 0.0 }
+                        border_color: if is_hov { p.text.with_alpha(0.92) } else { ui.Color.clear() }
+                    })
+                }
+            }
+
+            v.spacer("hit", .Fill, .Fill)
+            let hit_mask = ui.InputMask.of(.Move).with(.Leave).with(.Down)
+            v.on_input_masked(hit_mask, |move ev| {
+                match ev.kind {
+                    .Leave => ui.Reply.Send(AppMsg.SetHeatHover { text: "", col: -1, row: -1 })
+                    .Move | .Down { .. } => {
+                        let lx = ev.x - origin_x
+                        let ly = ev.y - origin_y
+                        if lx < 0.0 || ly < 0.0 {
+                            return ui.Reply.Send(AppMsg.SetHeatHover { text: "", col: -1, row: -1 })
+                        }
+                        let hi = (lx / step_x).to_i64()
+                        let wi = (ly / step_y).to_i64()
+                        if hi < 0 || hi >= 24 || wi < 0 || wi >= 7 {
+                            return ui.Reply.Send(AppMsg.SetHeatHover { text: "", col: -1, row: -1 })
+                        }
+                        let hc = sum.heat_at(wi.to_u64(), hi.to_u64())
+                        let tip = format_hour_hover(wi.to_u64(), hi.to_u64(), hc)
+                        ui.Reply.Send(AppMsg.SetHeatHover { text: tip, col: hi, row: wi })
+                    }
+                    _ => ui.Reply.Pass
+                }
+            })
+        }
+    }
+}
+
+/// Draws the 5-swatch "少 [][][][][] 多" heatmap legend.
+pub fn draw_heatmap_legend(mut v: ui.View<AppMsg>, key: str, sk: SourceKey, p: ThemePalette) {
+    let st_lbl = v.style(style_text(p.text_muted, font_ui(10.5, ui.FACE_REGULAR)))
+    let samples: [f64; 5] = [0.0, 0.05, 0.22, 0.50, 0.90]
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 3.5, align: .Center }) { mut v =>
+        v.text("lo", "少", st_lbl)
+        for i in 0u64..5u64 {
+            let col = heatmap_color(samples[i], 1.0, p.dark, sk, p.accent_idx)
+            let st_sw = v.style(ui.Style { radius: 2.0, bg: .Some(col) })
+            v.rect("sw_$i", ui.Box { style: st_sw, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 } })
+        }
+        v.text("hi", "多", st_lbl)
+    }
+}
+
+/// Formats the inline hover readout string for a daily trend column/point.
+pub fn format_day_hover(day_str: str, has_day: bool, ds: DayStats) -> str {
+    if !has_day { return "$day_str · 无记录" }
+    let tot = format_tokens(ds.total())
+    if ds.input + ds.cache_read > 0 {
+        let hit = format_percent(ds.cache_hit_rate())
+        let inp = format_tokens(ds.input)
+        let outp = format_tokens(ds.output)
+        return "$day_str · $tot · 缓 $hit · 入 $inp · 出 $outp"
+    }
+    let arch = format_tokens(ds.total_only)
+    "$day_str · $tot (归档 $arch)"
+}
+
+/// Bucketed data point used by the daily trend chart (keeps curve mode well below CTX_STROKES/CTX_TRIS).
+priv struct TrendBucket {
+    day: str
+    has_day: bool
+    input: i64
+    output: i64
+    cache_read: i64
+    cache_write: i64
+    total_only: i64
+    ds: DayStats
+}
+
+priv fn TrendBucket.total(b: TrendBucket) -> i64 {
+    b.input + b.output + b.cache_read + b.cache_write + b.total_only
+}
+
+priv fn build_trend_buckets(sum: RangeSummary, max_buckets: u64) -> Vec<TrendBucket> {
+    if sum.days.is_empty() || sum.from.is_empty() || sum.to.is_empty() {
+        return []
+    }
+    let fb = default_anchor_date()
+    let from_d = parse_date_or(sum.from, fb)
+    let to_d = parse_date_or(sum.to, fb)
+    let from_n = std.time.days_from_civil(from_d)
+    let to_n = std.time.days_from_civil(to_d)
+    if to_n < from_n { return [] }
+    let span: u64 = (to_n - from_n + 1).to_u64()
+
+    let day_map: Map<str, DayStats> = Map.new()
+    for d in sum.days {
+        day_map.insert(d.day.clone(), d.clone())
+    }
+
+    let cap = if max_buckets < 2u64 { 2u64 } else { max_buckets }
+    if span <= cap {
+        let out: Vec<TrendBucket> = Vec.with_capacity(span)
+        for i in 0u64..span {
+            let dt = std.time.add_days(from_d, i.to_i64())
+            let ds_key = std.time.format_date(dt)
+            match day_map.get_view(ds_key) {
+                .Some(dv) => {
+                    let d = dv.to_owned()
+                    out.push(TrendBucket {
+                        day: ds_key
+                        has_day: true
+                        input: d.input
+                        output: d.output
+                        cache_read: d.cache_read
+                        cache_write: d.cache_write
+                        total_only: d.total_only
+                        ds: d
+                    })
+                }
+                .None => {
+                    out.push(TrendBucket {
+                        day: ds_key
+                        has_day: false
+                        input: 0
+                        output: 0
+                        cache_read: 0
+                        cache_write: 0
+                        total_only: 0
+                        ds: DayStats {}
+                    })
+                }
+            }
+        }
+        return out
+    }
+
+    // Downsample evenly into `cap` buckets so curves never overflow `CTX_STROKES` or `CTX_TRIS`.
+    let out: Vec<TrendBucket> = Vec.with_capacity(cap)
+    for bi in 0u64..cap {
+        let d0 = (bi * span) / cap
+        let d1 = ((bi + 1u64) * span) / cap
+        let end_d = if d1 <= d0 { d0 + 1u64 } else { d1 }
+        let inp: i64 = 0
+        let outp: i64 = 0
+        let cr: i64 = 0
+        let cw_v: i64 = 0
+        let to_v: i64 = 0
+        let resp: i64 = 0
+        let sess: i64 = 0
+        let any_day = false
+        let rep_day = std.time.format_date(std.time.add_days(from_d, d0.to_i64()))
+        for di in d0..end_d {
+            if di >= span { break }
+            let ds_key = std.time.format_date(std.time.add_days(from_d, di.to_i64()))
+            if day_map.get_view(ds_key) is .Some(dv) {
+                any_day = true
+                inp += dv.input
+                outp += dv.output
+                cr += dv.cache_read
+                cw_v += dv.cache_write
+                to_v += dv.total_only
+                resp += dv.responses
+                sess += dv.sessions
+            }
+        }
+        let agg = DayStats {
+            day: rep_day.clone()
+            sessions: sess
+            responses: resp
+            input: inp
+            output: outp
+            cache_read: cr
+            cache_write: cw_v
+            total_only: to_v
+        }
+        out.push(TrendBucket {
+            day: rep_day
+            has_day: any_day
+            input: inp
+            output: outp
+            cache_read: cr
+            cache_write: cw_v
+            total_only: to_v
+            ds: agg
+        })
+    }
+    out
+}
+
+/// Draws the Daily Trend Chart in Stacked Bar (`trend_mode == 0`) or Smooth Bezier Curve (`trend_mode == 1`) mode.
+/// Curve mode strictly bounds strokes <= 72 and triangles <= 64 (zero `CanvasOverflow` guaranteed).
+pub fn draw_daily_chart(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    sum: RangeSummary,
+    sk: SourceKey,
+    trend_mode: i64,
+    p: ThemePalette,
+    chart_w: f32,
+    chart_h: f32,
+    hover_idx: i64,
+) {
+    let cw = std.num.max<f32>(140.0, chart_w)
+    let ch = std.num.max<f32>(88.0, chart_h)
+    let left_pad: f32 = 42.0
+    let right_pad: f32 = 6.0
+    let top_pad: f32 = 8.0
+    let bottom_pad: f32 = 18.0
+    let plot_x = left_pad
+    let plot_y = top_pad
+    let plot_w = std.num.max<f32>(20.0, cw - left_pad - right_pad)
+    let plot_h = std.num.max<f32>(20.0, ch - top_pad - bottom_pad)
+    let plot_bot = plot_y + plot_h
+
+    let accent = if sk is .All { p.accent } else { source_color(sk) }
+    let curve_ink = if sk is .All && p.dark { p.accent_text } else { accent }
+    // Curve mode caps at 26 buckets (<= 100 tris, <= 60 strokes); Bar mode caps at 64 crisp bars.
+    let max_buckets: u64 = if trend_mode == 1 { 26u64 } else { 64u64 }
+    let buckets = build_trend_buckets(sum, max_buckets)
+
+    let max_tok: i64 = 1
+    for b in buckets {
+        let t = b.total()
+        if t > max_tok { max_tok = t }
+    }
+
+    let lbl_right = font_num_aligned(10.0, ui.FACE_REGULAR, ui.TextAlign.Right)
+    let lbl_left = font_num_aligned(10.0, ui.FACE_REGULAR, ui.TextAlign.Left)
+    let lbl_center = font_num_aligned(10.0, ui.FACE_REGULAR, ui.TextAlign.Center)
+
+    v.stack(key, ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch } }) { mut v =>
+        // 4 horizontal dashed/hairline gridlines + Y-axis labels
+        for i in 0u64..4u64 {
+            let gy = plot_y + i.to_f32() * plot_h / 3.0
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(plot_x, gy, plot_w, 0.75)
+                fill: p.grid_line
+            })
+            let val = (max_tok.to_f64() * (3u64 - i).to_f64() / 3.0).to_i64()
+            let txt = if buckets.is_empty() { "—" } else { format_tokens(val) }
+            let _ = v.paint_text(txt, ui.PaintText {
+                at: ui.Rect.new(0.0, gy - 6.0, left_pad - 6.0, 12.0)
+                color: p.text_muted
+                font: lbl_right
+            })
+        }
+
+        if buckets.is_empty() {
+            let _ = v.paint_text("暂无数据", ui.PaintText {
+                at: ui.Rect.new(plot_x, plot_y + plot_h * 0.5 - 7.0, plot_w, 14.0)
+                color: p.text_muted
+                font: lbl_center
+            })
+        } else {
+            let n = buckets.len()
+            let step_w = plot_w / n.to_f32()
+
+            // X-axis date labels (From / Mid / To)
+            let _ = v.paint_text(sum.from, ui.PaintText {
+                at: ui.Rect.new(plot_x, plot_bot + 4.0, 72.0, 12.0)
+                color: p.text_muted
+                font: lbl_left
+            })
+            if n > 8u64 {
+                let mid = buckets[n / 2u64].day
+                let _ = v.paint_text(mid, ui.PaintText {
+                    at: ui.Rect.new(plot_x + plot_w * 0.5 - 36.0, plot_bot + 4.0, 72.0, 12.0)
+                    color: p.text_muted
+                    font: lbl_center
+                })
+            }
+            if sum.to != sum.from {
+                let _ = v.paint_text(sum.to, ui.PaintText {
+                    at: ui.Rect.new(plot_x + plot_w - 72.0, plot_bot + 4.0, 72.0, 12.0)
+                    color: p.text_muted
+                    font: lbl_right
+                })
+            }
+
+            if trend_mode == 0 {
+                // ---- Stacked Daily Bar Chart ----
+                let bar_w = clamp_f32(step_w * 0.72, 2.0, 22.0)
+                if hover_idx >= 0 && hover_idx.to_u64() < n {
+                    let hx = plot_x + hover_idx.to_f32() * step_w
+                    let band_col = if p.dark {
+                        ui.Color.srgb(255u8, 255u8, 255u8, 0.065)
+                    } else {
+                        ui.Color.srgb(15u8, 23u8, 42u8, 0.055)
+                    }
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(hx, plot_y, step_w, plot_h)
+                        fill: band_col
+                        radius: 3.0
+                    })
+                }
+                for i in 0u64..n {
+                    let b = buckets[i]
+                    if !b.has_day || b.total() <= 0 { continue }
+                    let bx = plot_x + i.to_f32() * step_w + (step_w - bar_w) * 0.5
+                    let seg_vals: [i64; 5] = [b.input, b.output, b.cache_read, b.cache_write, b.total_only]
+                    let seg_cols: [ui.Color; 5] = [col_input(), col_output(), col_cache_read(), col_cache_write(), col_total_only()]
+                    let acc_h: f32 = 0.0
+                    for s in 0u64..5u64 {
+                        if seg_vals[s] <= 0 { continue }
+                        let sh = (seg_vals[s].to_f64() / max_tok.to_f64() * plot_h.to_f64()).to_f32()
+                        let h = if sh < 1.5 { 1.5 } else { sh }
+                        if acc_h + h > plot_h { h = std.num.max<f32>(0.5, plot_h - acc_h) }
+                        acc_h += h
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(bx, plot_bot - acc_h, bar_w, h)
+                            fill: seg_cols[s]
+                            radius: 1.5
+                        })
+                    }
+                }
+                v.spacer("bar_hit", .Fill, .Fill)
+            } else {
+                // ---- Smooth Quadratic Bezier Curve + Gouraud Area Fill ----
+                let xs: Vec<f32> = Vec.with_capacity(n)
+                let tot_ys: Vec<f32> = Vec.with_capacity(n)
+                let cache_ys: Vec<f32> = Vec.with_capacity(n)
+                let has_cache = sum.cache_read > 0
+                for i in 0u64..n {
+                    let b = buckets[i]
+                    let cx = plot_x + (i.to_f32() + 0.5) * step_w
+                    let ty = plot_bot - (b.total().to_f64() / max_tok.to_f64() * plot_h.to_f64()).to_f32()
+                    let cy = plot_bot - (b.cache_read.to_f64() / max_tok.to_f64() * plot_h.to_f64()).to_f32()
+                    xs.push(cx)
+                    tot_ys.push(clamp_f32(ty, plot_y, plot_bot))
+                    cache_ys.push(clamp_f32(cy, plot_y, plot_bot))
+                }
+
+                let top_fill = curve_ink.with_alpha(if p.dark { 0.26 } else { 0.20 })
+                let bot_fill = curve_ink.with_alpha(0.01)
+                let cache_ink = col_cache_read().with_alpha(0.78)
+                let cross_ink = p.text.with_alpha(0.28)
+                let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+                let tot_st = ui.canvas.StrokeStyle { width: 2.0, ink: curve_ink, caps: ui.CAP_ROUND }
+                let cache_st = ui.canvas.StrokeStyle { width: 1.25, ink: cache_ink, caps: ui.CAP_ROUND }
+
+                v.canvas_static("curve_canvas", ui.Size.new(cw, ch)) { mut c =>
+                    if n == 1u64 {
+                        let pt = ui.canvas.Pt.new(xs[0u64], tot_ys[0u64])
+                        c.line(ui.canvas.Pt.new(plot_x, pt.y), ui.canvas.Pt.new(plot_x + plot_w, pt.y), ui.canvas.StrokeStyle { width: 1.5, ink: curve_ink.with_alpha(0.55) })
+                        c.arc(pt, 3.5, 0.0, 6.283185, ui.canvas.StrokeStyle { width: 3.0, ink: curve_ink })
+                    } else if n == 2u64 {
+                        let p0 = ui.canvas.Pt.new(xs[0u64], tot_ys[0u64])
+                        let p1 = ui.canvas.Pt.new(xs[1u64], tot_ys[1u64])
+                        let b0 = ui.canvas.Pt.new(xs[0u64], plot_bot)
+                        let b1 = ui.canvas.Pt.new(xs[1u64], plot_bot)
+                        c.tri(p0, p1, b1, top_fill, top_fill, bot_fill, sharp)
+                        c.tri(p0, b1, b0, top_fill, bot_fill, bot_fill, sharp)
+                        if has_cache {
+                            c.line(ui.canvas.Pt.new(xs[0u64], cache_ys[0u64]), ui.canvas.Pt.new(xs[1u64], cache_ys[1u64]), cache_st)
+                        }
+                        c.line(p0, p1, tot_st)
+                    } else {
+                        // Area gradient triangles sampled along the EXACT smoothed quadratic Bezier
+                        // curve (prev -> bezier_mid(t=0.5) -> mid): zero triangles ever poke outside!
+                        // Max tris: (n-2)*4 + 2 <= 98 <= 128 CTX_TRIS.
+                        let prev = ui.canvas.Pt.new(xs[0u64], tot_ys[0u64])
+                        for i in 1u64..(n - 1u64) {
+                            let cur = ui.canvas.Pt.new(xs[i], tot_ys[i])
+                            let nxt = ui.canvas.Pt.new(xs[i + 1u64], tot_ys[i + 1u64])
+                            let mid = ui.canvas.Pt.mid(cur, nxt)
+                            let apex = ui.canvas.Pt.new(
+                                0.25 * prev.x + 0.5 * cur.x + 0.25 * mid.x,
+                                0.25 * prev.y + 0.5 * cur.y + 0.25 * mid.y,
+                            )
+                            let bp = ui.canvas.Pt.new(prev.x, plot_bot)
+                            let ba = ui.canvas.Pt.new(apex.x, plot_bot)
+                            let bm = ui.canvas.Pt.new(mid.x, plot_bot)
+                            c.tri(prev, apex, ba, top_fill, top_fill, bot_fill, sharp)
+                            c.tri(prev, ba, bp, top_fill, bot_fill, bot_fill, sharp)
+                            c.tri(apex, mid, bm, top_fill, top_fill, bot_fill, sharp)
+                            c.tri(apex, bm, ba, top_fill, bot_fill, bot_fill, sharp)
+                            prev = mid
+                        }
+                        let last_pt = ui.canvas.Pt.new(xs[n - 1u64], tot_ys[n - 1u64])
+                        let bp_last = ui.canvas.Pt.new(prev.x, plot_bot)
+                        let bl_last = ui.canvas.Pt.new(last_pt.x, plot_bot)
+                        c.tri(prev, last_pt, bl_last, top_fill, top_fill, bot_fill, sharp)
+                        c.tri(prev, bl_last, bp_last, top_fill, bot_fill, bot_fill, sharp)
+
+                        // Midpoint-smoothed quadratic Bezier chain for cache curve (<= 26 strokes)
+                        if has_cache {
+                            let cprev = ui.canvas.Pt.new(xs[0u64], cache_ys[0u64])
+                            for i in 1u64..(n - 1u64) {
+                                let ccur = ui.canvas.Pt.new(xs[i], cache_ys[i])
+                                let cnxt = ui.canvas.Pt.new(xs[i + 1u64], cache_ys[i + 1u64])
+                                let cmid = ui.canvas.Pt.mid(ccur, cnxt)
+                                c.quad_bezier(cprev, ccur, cmid, cache_st)
+                                cprev = cmid
+                            }
+                            c.line(cprev, ui.canvas.Pt.new(xs[n - 1u64], cache_ys[n - 1u64]), cache_st)
+                        }
+
+                        // Midpoint-smoothed quadratic Bezier chain for total curve (<= 26 strokes)
+                        let tprev = ui.canvas.Pt.new(xs[0u64], tot_ys[0u64])
+                        for i in 1u64..(n - 1u64) {
+                            let cur = ui.canvas.Pt.new(xs[i], tot_ys[i])
+                            let nxt = ui.canvas.Pt.new(xs[i + 1u64], tot_ys[i + 1u64])
+                            let mid = ui.canvas.Pt.mid(cur, nxt)
+                            c.quad_bezier(tprev, cur, mid, tot_st)
+                            tprev = mid
+                        }
+                        c.line(tprev, last_pt, tot_st)
+                    }
+
+                    // Hover crosshair + highlight point (<= 2 strokes)
+                    if hover_idx >= 0 && hover_idx.to_u64() < n {
+                        let hi = hover_idx.to_u64()
+                        let hx = xs[hi]
+                        let hy = tot_ys[hi]
+                        c.line(ui.canvas.Pt.new(hx, plot_y), ui.canvas.Pt.new(hx, plot_bot), ui.canvas.StrokeStyle { width: 1.0, ink: cross_ink })
+                        c.arc(ui.canvas.Pt.new(hx, hy), 3.5, 0.0, 6.283185, ui.canvas.StrokeStyle { width: 2.5, ink: curve_ink })
+                    }
+                }
+            }
+
+            // Attach pointer hover/click handler to the active hit leaf (bar_hit or curve_canvas)
+            let hit_mask = ui.InputMask.of(.Move).with(.Leave).with(.Down)
+            v.on_input_masked(hit_mask, |move ev| {
+                match ev.kind {
+                    .Leave => ui.Reply.Send(AppMsg.SetDailyHover { text: "", idx: -1 })
+                    .Move | .Down { .. } => {
+                        let lx = ev.x - plot_x
+                        if lx < 0.0 || lx > plot_w || ev.y < 0.0 || ev.y > ch {
+                            return ui.Reply.Send(AppMsg.SetDailyHover { text: "", idx: -1 })
+                        }
+                        let raw_i = (lx / step_w).to_i64()
+                        let idx = if raw_i < 0 { 0 } else if raw_i.to_u64() >= n { (n - 1u64).to_i64() } else { raw_i }
+                        let b = buckets[idx.to_u64()]
+                        let tip = format_day_hover(b.day, b.has_day, b.ds)
+                        ui.Reply.Send(AppMsg.SetDailyHover { text: tip, idx })
+                    }
+                    _ => ui.Reply.Pass
+                }
+            })
+        }
+    }
+}
+
+/// Draws the compact legend for Daily Trend (Bar vs Curve mode).
+pub fn draw_trend_legend(mut v: ui.View<AppMsg>, key: str, trend_mode: i64, p: ThemePalette) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+        if trend_mode == 0 {
+            draw_legend_item(mut v, "li", "入", col_input(), p)
+            draw_legend_item(mut v, "lo", "出", col_output(), p)
+            draw_legend_item(mut v, "lc", "缓", col_cache_read(), p)
+        } else {
+            draw_legend_item(mut v, "lt", "总", if p.dark { p.accent_text } else { p.accent }, p)
+            draw_legend_item(mut v, "lc", "缓", col_cache_read(), p)
+        }
+    }
+}

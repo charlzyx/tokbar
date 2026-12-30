@@ -1,0 +1,1820 @@
+/// TokBar Compact (436×612) and Comfortable Standalone (824×736) Liquid Glass UI views,
+/// shared state/message reducer, and realistic demo dataset generator for screenshots & tests.
+namespace tokbar
+
+pub const COMPACT_W: f32 = 436.0
+pub const COMPACT_H: f32 = 612.0
+pub const COMFY_W: f32 = 824.0
+pub const COMFY_H: f32 = 736.0
+pub const DEFAULT_VISIBLE_MODELS: u64 = 15u64
+
+/// All UI actions dispatched by buttons, shortcuts, chart hovers, and text field edits.
+pub enum AppMsg {
+    ToggleSearch
+    OpenSearch
+    CloseSearch
+    SetComfy { comfy: bool }
+    ToggleLayout
+    Refresh
+    Quit
+    HideWindow
+    SelectSource { src: SourceKey }
+    ToggleSourcesExpanded
+    SelectRange { range: RangeKey }
+    CycleTheme
+    SetThemeMode { mode: i64 }
+    SetAccent { idx: i64 }
+    CycleAccent
+    SetCompactChartTab { tab: i64 }
+    SetHeatMetric { metric: i64 }
+    SetHeatMode { mode: i64 }
+    SetHeatHover { text: str, col: i64, row: i64 }
+    SetTrendMode { mode: i64 }
+    SetDailyHover { text: str, idx: i64 }
+    ToggleModelsExpanded
+    SearchFieldEdit { change: ui.FieldChange }
+    ClearSearch
+    SetSearchSort { mode: SearchSortMode }
+    SelectSession { conv_key: str }
+    StepSession { delta: i64 }
+    CopyResumeCmd
+    CopySessionId
+    OpenSessionDir
+    TogglePreview
+    ClosePreview
+    EscapePressed
+    ClearToast { seq: u64 }
+    Noop
+}
+
+/// Complete reactive UI state shared by Compact Popover, Comfy Window, CLI screenshots, and tests.
+pub struct AppState {
+    pub snap: Snapshot = Snapshot {}
+    pub home_dir: str = ""
+    pub now_sec: i64 = 0
+    pub system_dark: bool = true
+    pub glass_active: bool = true
+    pub prefs: UserPrefs = default_user_prefs()
+
+    pub comfy_mode: bool = false
+    pub scanning: bool = false
+    pub backfill_status: str = ""
+    pub index_status: str = ""
+
+    pub selected_source: SourceKey = .All
+    pub sources_expanded: bool = false
+    pub selected_range: RangeKey = .All
+
+    pub compact_chart_tab: i64 = 0
+    pub heat_metric: i64 = 0
+    pub heat_mode: i64 = 0
+    pub heat_hover: str = ""
+    pub heat_hover_col: i64 = -1
+    pub heat_hover_row: i64 = -1
+
+    pub trend_mode: i64 = 0
+    pub daily_hover: str = ""
+    pub daily_hover_idx: i64 = -1
+    pub models_expanded: bool = false
+
+    // Cmd+K search state
+    pub search_open: bool = false
+    pub search_field: ui.TextField = ui.TextField {}
+    pub search_sort: SearchSortMode = .Relevance
+    pub search_result: SearchResult = SearchResult {}
+    pub selected_sess_key: str = ""
+    pub preview_open: bool = false
+    pub preview_loading: bool = false
+    pub preview_conv_key: str = ""
+    pub preview_turns: Vec<PreviewTurn> = []
+
+    // Ephemeral toast banner
+    pub toast_text: str = ""
+    pub toast_seq: u64 = 0u64
+
+    // Host side-effect mailboxes drained by main.blood event loop
+    pub pending_refresh: bool = false
+    pub pending_save_prefs: bool = false
+    pub pending_search_query: bool = false
+    pub pending_preview_load: Option<SessionInfo> = .None
+    pub pending_copy_text: Option<str> = .None
+    pub pending_open_dir: Option<str> = .None
+    pub pending_layout_switch: Option<bool> = .None
+    pub pending_hide: bool = false
+    pub pending_quit: bool = false
+}
+
+pub fn AppState.new(
+    snap: Snapshot,
+    prefs: UserPrefs,
+    appearance: Appearance,
+    backdrop: BackdropMode,
+    home_dir: str,
+    now_sec: i64,
+) -> AppState {
+    let init_res = fallback_search_result(snap, .All, "", .Relevance, SEARCH_HIT_LIMIT)
+    let first_key = if init_res.hits.len() > 0u64 { init_res.hits[0u64].session.conv_key.clone() } else { "" }
+    AppState {
+        snap: snap.clone()
+        home_dir: home_dir.clone()
+        now_sec
+        system_dark: appearance is .Dark
+        glass_active: backdrop is .Glass
+        prefs
+        search_result: init_res
+        selected_sess_key: first_key
+    }
+}
+
+/// Resolves dark mode from `prefs.theme_mode` (0=auto, 1=dark, 2=light) + `system_dark`.
+pub fn AppState.resolved_dark(s: AppState) -> bool {
+    match s.prefs.theme_mode {
+        1 => true
+        2 => false
+        _ => s.system_dark
+    }
+}
+
+pub fn AppState.palette(s: AppState) -> ThemePalette {
+    let app = if s.resolved_dark() { Appearance.Dark } else { Appearance.Light }
+    let bd = if s.glass_active { BackdropMode.Glass } else { BackdropMode.Opaque }
+    ThemePalette.resolve(app, s.prefs.accent_idx, bd)
+}
+
+pub fn AppState.source_snapshot(s: AppState, sk: SourceKey) -> SourceSnapshot {
+    match s.snap.by_source.get_view(sk) {
+        .Some(ss) => ss.to_owned()
+        .None => SourceSnapshot {
+            first_date: s.snap.first_date.clone()
+            last_date: s.snap.last_date.clone()
+            active_sessions: s.snap.active_db_count
+            all_days: s.snap.all_days.clone()
+            ranges: s.snap.ranges.clone()
+        }
+    }
+}
+
+pub fn AppState.current_summary(s: AppState) -> RangeSummary {
+    s.snap.range_for(s.selected_source, s.selected_range)
+}
+
+priv fn push_toast(mut state: AppState, move text: str, mut cmds: ui.Cmds<AppMsg>) {
+    state.toast_seq += 1u64
+    state.toast_text = text
+    let seq = state.toast_seq
+    cmds.after(std.time.millis(1800), AppMsg.ClearToast { seq })
+}
+
+priv fn refresh_fallback_search(mut state: AppState) {
+    let res = fallback_search_result(
+        state.snap,
+        state.selected_source,
+        state.search_field.value,
+        state.search_sort,
+        SEARCH_HIT_LIMIT,
+    )
+    let keep = for h in res.hits {
+        if h.session.conv_key == state.selected_sess_key { break true }
+    } else { false }
+    if !keep {
+        state.selected_sess_key = if res.hits.len() > 0u64 {
+            res.hits[0u64].session.conv_key.clone()
+        } else { "" }
+    }
+    state.search_result = res
+}
+
+priv fn request_preview_for_selected(mut state: AppState) {
+    let .Some(sess) = active_session_from_hits(state.search_result.hits.view_of(), state.selected_sess_key) else {
+        state.preview_turns = []
+        state.preview_loading = false
+        return
+    }
+    if state.preview_conv_key == sess.conv_key && !state.preview_turns.is_empty() {
+        return
+    }
+    state.preview_conv_key = sess.conv_key.clone()
+    state.preview_turns = []
+    state.preview_loading = true
+    state.pending_preview_load = .Some(sess)
+}
+
+/// Pure reducer handling every `AppMsg` transition and scheduling UI commands/mailboxes.
+pub fn on_app_msg(mut state: AppState, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> {
+    match move msg {
+        .Noop => ()
+        .ToggleSearch => {
+            if state.search_open {
+                state.search_open = false
+                state.preview_open = false
+                state.preview_loading = false
+            } else {
+                state.search_open = true
+                refresh_fallback_search(mut state)
+                state.pending_search_query = true
+                if state.comfy_mode {
+                    request_preview_for_selected(mut state)
+                }
+                cmds.focus(ui.key("root").child("search_root").child("search_bar").child("search_input"))
+            }
+        }
+        .OpenSearch => {
+            state.search_open = true
+            refresh_fallback_search(mut state)
+            state.pending_search_query = true
+            if state.comfy_mode {
+                request_preview_for_selected(mut state)
+            }
+            cmds.focus(ui.key("root").child("search_root").child("search_bar").child("search_input"))
+        }
+        .CloseSearch => {
+            state.search_open = false
+            state.preview_open = false
+            state.preview_loading = false
+        }
+        .SetComfy { comfy } => {
+            state.comfy_mode = comfy
+            state.pending_layout_switch = .Some(comfy)
+            if comfy && state.search_open {
+                request_preview_for_selected(mut state)
+            }
+        }
+        .ToggleLayout => {
+            let next = !state.comfy_mode
+            state.comfy_mode = next
+            state.pending_layout_switch = .Some(next)
+            if next && state.search_open {
+                request_preview_for_selected(mut state)
+            }
+        }
+        .Refresh => {
+            state.scanning = true
+            state.pending_refresh = true
+        }
+        .Quit => {
+            state.pending_quit = true
+            cmds.quit()
+        }
+        .HideWindow => {
+            state.pending_hide = true
+        }
+        .SelectSource { src } => {
+            state.selected_source = src
+            state.heat_hover = ""
+            state.heat_hover_col = -1
+            state.heat_hover_row = -1
+            state.daily_hover = ""
+            state.daily_hover_idx = -1
+            if state.search_open {
+                refresh_fallback_search(mut state)
+                state.pending_search_query = true
+                if state.comfy_mode { request_preview_for_selected(mut state) }
+            }
+        }
+        .ToggleSourcesExpanded => {
+            state.sources_expanded = !state.sources_expanded
+        }
+        .SelectRange { range } => {
+            state.selected_range = range
+            state.heat_hover = ""
+            state.heat_hover_col = -1
+            state.heat_hover_row = -1
+            state.daily_hover = ""
+            state.daily_hover_idx = -1
+        }
+        .CycleTheme => {
+            // Toggle cleanly between dark and light (resolved)
+            let cur_dark = state.resolved_dark()
+            state.prefs.theme_mode = if cur_dark { 2 } else { 1 }
+            state.pending_save_prefs = true
+        }
+        .SetThemeMode { mode } => {
+            let m = if mode < 0 || mode > 2 { 0 } else { mode }
+            state.prefs.theme_mode = m
+            state.pending_save_prefs = true
+        }
+        .SetAccent { idx } => {
+            let a = if idx < 0 || idx >= ACCENT_COUNT { DEFAULT_ACCENT_IDX } else { idx }
+            state.prefs.accent_idx = a
+            state.pending_save_prefs = true
+        }
+        .CycleAccent => {
+            state.prefs.accent_idx = (state.prefs.accent_idx + 1) % ACCENT_COUNT
+            state.pending_save_prefs = true
+        }
+        .SetCompactChartTab { tab } => {
+            state.compact_chart_tab = if tab == 1 { 1 } else { 0 }
+            state.heat_hover = ""
+            state.heat_hover_col = -1
+            state.heat_hover_row = -1
+            state.daily_hover = ""
+            state.daily_hover_idx = -1
+        }
+        .SetHeatMetric { metric } => {
+            state.heat_metric = if metric == 1 { 1 } else { 0 }
+            state.heat_hover = ""
+            state.heat_hover_col = -1
+            state.heat_hover_row = -1
+        }
+        .SetHeatMode { mode } => {
+            state.heat_mode = if mode == 1 { 1 } else { 0 }
+            state.heat_hover = ""
+            state.heat_hover_col = -1
+            state.heat_hover_row = -1
+        }
+        .SetHeatHover { text, col, row } => {
+            state.heat_hover = text
+            state.heat_hover_col = col
+            state.heat_hover_row = row
+        }
+        .SetTrendMode { mode } => {
+            state.trend_mode = if mode == 1 { 1 } else { 0 }
+            state.daily_hover = ""
+            state.daily_hover_idx = -1
+        }
+        .SetDailyHover { text, idx } => {
+            state.daily_hover = text
+            state.daily_hover_idx = idx
+        }
+        .ToggleModelsExpanded => {
+            state.models_expanded = !state.models_expanded
+        }
+        .SearchFieldEdit { change } => {
+            let act = state.search_field.apply_change(change)
+            if act is .Changed {
+                refresh_fallback_search(mut state)
+                state.pending_search_query = true
+                if state.comfy_mode { request_preview_for_selected(mut state) }
+            }
+        }
+        .ClearSearch => {
+            state.search_field.set("")
+            refresh_fallback_search(mut state)
+            state.pending_search_query = true
+            if state.comfy_mode { request_preview_for_selected(mut state) }
+            cmds.focus(ui.key("root").child("search_root").child("search_bar").child("search_input"))
+        }
+        .SetSearchSort { mode } => {
+            state.search_sort = mode
+            refresh_fallback_search(mut state)
+            state.pending_search_query = true
+            if state.comfy_mode { request_preview_for_selected(mut state) }
+        }
+        .SelectSession { conv_key } => {
+            if state.selected_sess_key != conv_key {
+                state.selected_sess_key = conv_key
+                if state.comfy_mode || state.preview_open {
+                    request_preview_for_selected(mut state)
+                }
+            }
+        }
+        .StepSession { delta } => {
+            let hits = state.search_result.hits
+            if !hits.is_empty() {
+                let found_idx: Option<i64> = for i in 0u64..hits.len() {
+                    if hits[i].session.conv_key == state.selected_sess_key {
+                        break .Some(i.to_i64())
+                    }
+                } else { .None }
+                let next_i = match found_idx {
+                    .None => 0
+                    .Some(cur_idx) => {
+                        let cand = cur_idx + delta
+                        if cand < 0 { 0 } else if cand >= hits.len().to_i64() { hits.len().to_i64() - 1 } else { cand }
+                    }
+                }
+                let next_key = hits[next_i.to_u64()].session.conv_key.clone()
+                if next_key != state.selected_sess_key {
+                    state.selected_sess_key = next_key
+                    if state.comfy_mode || state.preview_open {
+                        request_preview_for_selected(mut state)
+                    }
+                }
+            }
+        }
+        .CopyResumeCmd => {
+            if active_session_from_hits(state.search_result.hits.view_of(), state.selected_sess_key) is .Some(sess) {
+                let cmd = sess.resume_command()
+                if !cmd.is_empty() {
+                    state.pending_copy_text = .Some(cmd)
+                    push_toast(mut state, "已复制恢复命令", mut cmds)
+                }
+            }
+        }
+        .CopySessionId => {
+            if active_session_from_hits(state.search_result.hits.view_of(), state.selected_sess_key) is .Some(sess) {
+                if !sess.session_id.is_empty() {
+                    state.pending_copy_text = .Some(sess.session_id.clone())
+                    push_toast(mut state, "已复制会话 ID", mut cmds)
+                }
+            }
+        }
+        .OpenSessionDir => {
+            if active_session_from_hits(state.search_result.hits.view_of(), state.selected_sess_key) is .Some(sess) {
+                if !sess.cwd.trim().is_empty() {
+                    state.pending_open_dir = .Some(sess.cwd.clone())
+                    push_toast(mut state, "已在访达打开目录", mut cmds)
+                }
+            }
+        }
+        .TogglePreview => {
+            if !state.comfy_mode {
+                if state.preview_open {
+                    state.preview_open = false
+                } else {
+                    state.preview_open = true
+                    request_preview_for_selected(mut state)
+                }
+            }
+        }
+        .ClosePreview => {
+            state.preview_open = false
+        }
+        .EscapePressed => {
+            if state.preview_open && !state.comfy_mode {
+                state.preview_open = false
+            } else if state.search_open {
+                state.search_open = false
+                state.preview_open = false
+            } else if !state.comfy_mode {
+                state.pending_hide = true
+            }
+        }
+        .ClearToast { seq } => {
+            if state.toast_seq == seq {
+                state.toast_text = ""
+            }
+        }
+    }
+    cmds
+}
+
+// =========================================================================
+// Shared UI Building Blocks
+// =========================================================================
+
+/// Draws the TokBar 3-bar ascending vector icon inside an accent Liquid Glass squircle.
+priv fn draw_brand_icon(mut v: ui.View<AppMsg>, p: ThemePalette) {
+    let grad = ui.Gradient {
+        from: p.accent_hover
+        to: p.accent_pressed
+        vertical: true
+        rim_alpha: 0.25
+    }
+    let st_badge = v.style(ui.Style {
+        radius: 6.5
+        corners: ui.CornerShape.Squircle
+        gradient: .Some(grad)
+    })
+    v.stack("brand_icon", ui.Box { style: st_badge, w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        let bar_ink = ui.Color.from_rgb(0xFFFFFFu32, 0.96)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(5.0, 11.5, 3.0, 5.5), fill: bar_ink, radius: 1.5 })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(9.5, 7.5, 3.0, 9.5), fill: bar_ink, radius: 1.5 })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(14.0, 5.0, 3.0, 12.0), fill: bar_ink, radius: 1.5 })
+    }
+}
+
+/// Draws a circular 28×28 ghost SF Symbol icon button.
+priv fn draw_icon_btn(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    symbol: str,
+    active: bool,
+    p: ThemePalette,
+    move msg: AppMsg,
+) {
+    let bg = if active { p.accent_soft } else { ui.Color.clear() }
+    let hov = if active { p.accent.with_alpha(0.28) } else { p.ghost_hover }
+    let tint = ui.IconTint.Color { color: if active { p.accent_text } else { p.text_muted } }
+    let st = v.style(ui.Style {
+        radius: 14.0
+        corners: ui.CornerShape.Circle
+        bg: .Some(bg)
+        hover_bg: .Some(hov)
+        pressed_bg: .Some(p.ghost_pressed)
+    })
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.system_symbol("ic", symbol, 15.0, 13.0, ui.FACE_MEDIUM, tint)
+    }
+    v.on_click(move msg)
+}
+
+/// Draws the accent color switcher button (a 26×26 ghost circle holding a glowing accent dot).
+priv fn draw_accent_dot_btn(mut v: ui.View<AppMsg>, p: ThemePalette) {
+    let st = v.style(ui.Style {
+        radius: 13.0
+        corners: ui.CornerShape.Circle
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.ghost_hover)
+        pressed_bg: .Some(p.ghost_pressed)
+    })
+    let st_ring = v.style(ui.Style {
+        radius: 6.0
+        corners: ui.CornerShape.Circle
+        border_w: 1.5
+        border: .Some(p.text.with_alpha(0.22))
+        bg: .Some(p.accent)
+    })
+    v.row("accent_btn", ui.Box { style: st, w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.rect("dot", ui.Box { style: st_ring, w: .Fixed { pt: 11.0 }, h: .Fixed { pt: 11.0 } })
+    }
+    v.on_click(AppMsg.CycleAccent)
+}
+
+/// Draws the Search toggle pill (`搜索 ⌘K` / `统计 Esc`).
+priv fn draw_search_pill(mut v: ui.View<AppMsg>, search_open: bool, p: ThemePalette) {
+    let bg = if search_open { p.accent_soft } else { p.pill_track }
+    let bd = if search_open { p.accent_soft_border } else { p.plate_border }
+    let fg = if search_open { p.accent_text } else { p.text_muted }
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(9.0, 4.0)
+        radius: 13.0
+        corners: ui.CornerShape.Capsule
+        border_w: 1.0
+        bg: .Some(bg)
+        hover_bg: .Some(if search_open { p.accent.with_alpha(0.24) } else { p.ghost_hover })
+        pressed_bg: .Some(p.ghost_pressed)
+        border: .Some(bd)
+    })
+    let st_lbl = v.style(style_text(fg, font_ui(11.5, ui.FACE_MEDIUM)))
+    let st_kbd_box = v.style(ui.Style {
+        pad: ui.Insets.xy(5.0, 1.5)
+        radius: 8.0
+        corners: ui.CornerShape.Capsule
+        bg: .Some(p.pill_active)
+    })
+    let st_kbd = v.style(style_text(p.text, font_num(9.5, ui.FACE_SEMIBOLD)))
+
+    let sym = if search_open { "chart.bar.fill" } else { "magnifyingglass" }
+    let lbl = if search_open { "统计" } else { "搜索" }
+    let kbd = if search_open { "Esc" } else { "⌘K" }
+
+    v.row("search_pill", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 26.0 }, gap: 5.0, align: .Center }) { mut v =>
+        v.system_symbol("ic", sym, 12.0, 11.5, ui.FACE_MEDIUM, ui.IconTint.Color { color: fg })
+        v.text("lbl", lbl, st_lbl)
+        v.row("kb", ui.Box { style: st_kbd_box, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+            v.text("kt", kbd, st_kbd)
+        }
+    }
+    v.on_click(AppMsg.ToggleSearch)
+}
+
+/// Estimates source pill width in points to pack row 1 cleanly without overflow.
+priv fn estimate_source_pill_w(sk: SourceKey, comfy: bool) -> f32 {
+    let lbl = sk.label()
+    let text_w: f32 = 0.0
+    let pos: u64 = 0u64
+    while pos < lbl.len() {
+        let dec = std.text.decode_char(lbl, pos)
+        if dec.len == 0u64 { break }
+        let cp: u32 = dec.c
+        if cp > 127u32 {
+            text_w += 12.0
+        } else if cp >= 65u32 && cp <= 90u32 {
+            text_w += 8.2
+        } else {
+            text_w += 6.8
+        }
+        pos += dec.len
+    }
+    let pad_w: f32 = if comfy { 16.0 } else { 13.0 }
+    let dot_w: f32 = if sk is .All { 0.0 } else { 9.0 }
+    text_w + pad_w + dot_w
+}
+
+/// Looks up a concrete source's summary WITHOUT falling back to `snap.ranges` (All).
+priv fn exact_source_range(snap: Snapshot, sk: SourceKey, range: RangeKey) -> RangeSummary {
+    match snap.by_source.get_view(sk) {
+        .Some(ss) => ss.to_owned().range_or_empty(range)
+        .None => RangeSummary { weekday_hour: empty_weekday_hour() }
+    }
+}
+
+/// Collects `SourceKey.All` followed by active concrete sources sorted by All-range tokens desc.
+priv fn active_sorted_sources(snap: Snapshot, selected: SourceKey) -> Vec<SourceKey> {
+    let concrete = concrete_source_keys()
+    let ranked: Vec<(SourceKey, i64, i64)> = []
+    for sk in concrete {
+        let tot = exact_source_range(snap, sk, .All).total
+        let sess = snap.source_count(sk)
+        if sk != selected && tot <= 0 && sess <= 0 { continue }
+        ranked.push((sk, tot, sess))
+    }
+    ranked.sort_by(|a: (SourceKey, i64, i64), b: (SourceKey, i64, i64)| -> std.Ordering {
+        if a.1 > b.1 { .Less }
+        else if a.1 < b.1 { .Greater }
+        else if a.2 > b.2 { .Less }
+        else if a.2 < b.2 { .Greater }
+        else { .Equal }
+    })
+    let out: Vec<SourceKey> = [.All]
+    for r in ranked { out.push(r.0) }
+    out
+}
+
+/// Draws a single clickable source pill (`全部` or colored dot + agent label).
+priv fn draw_source_pill_item(
+    mut v: ui.View<AppMsg>,
+    sk: SourceKey,
+    active: bool,
+    comfy: bool,
+    p: ThemePalette,
+) {
+    let pad_x: f32 = if comfy { 8.0 } else { 6.5 }
+    let bg = if active { p.pill_active } else { ui.Color.clear() }
+    let hov = if active { p.pill_active } else { p.ghost_hover }
+    let fg = if active { p.text } else { p.text_muted }
+    let bw = if active { 0.5 } else { 0.0 }
+    let bd = if active { Option<ui.Color>.Some(p.pill_active_border) } else { Option<ui.Color>.None }
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(pad_x, 3.0)
+        radius: 11.0
+        corners: ui.CornerShape.Capsule
+        border_w: bw
+        bg: .Some(bg)
+        hover_bg: .Some(hov)
+        pressed_bg: .Some(p.ghost_pressed)
+        border: bd
+    })
+    let st_txt = v.style(style_text(fg, font_ui(11.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })))
+
+    v.row("src_${sk.code()}", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 23.0 }, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+        if !(sk is .All) {
+            let st_dot = v.style(ui.Style { radius: 2.5, corners: ui.CornerShape.Circle, bg: .Some(source_color(sk)) })
+            v.rect("dot", ui.Box { style: st_dot, w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 } })
+        }
+        v.text("lbl", sk.label(), st_txt)
+    }
+    v.on_click(AppMsg.SelectSource { src: sk })
+}
+
+/// Draws the Source Pill Strip with automatic `+N` overflow folding & expandable multi-row tray.
+priv fn draw_source_pill_strip(
+    state: AppState,
+    mut v: ui.View<AppMsg>,
+    p: ThemePalette,
+    comfy: bool,
+    avail_w: f32,
+) {
+    let all = active_sorted_sources(state.snap, state.selected_source)
+    let gap: f32 = 2.0
+    let budget = std.num.max<f32>(200.0, avail_w - 8.0)
+    let toggle_w: f32 = 42.0
+
+    let total_w: f32 = 0.0
+    for i in 0u64..all.len() {
+        if i > 0u64 { total_w += gap }
+        total_w += estimate_source_pill_w(all[i], comfy)
+    }
+
+    let needs_fold = total_w > budget && all.len() > 2u64
+    let vis: Vec<SourceKey> = []
+    let hidden_count: u64 = 0u64
+
+    if !needs_fold {
+        vis = all.clone()
+    } else {
+        let pill_budget = budget - toggle_w
+        let used = estimate_source_pill_w(all[0u64], comfy)
+        vis.push(all[0u64])
+        let sel_in_vis = state.selected_source is .All
+        // Reserve room for selected source if it isn't `.All`
+        let sel_w = if sel_in_vis { 0.0 } else { estimate_source_pill_w(state.selected_source, comfy) + gap }
+        for i in 1u64..all.len() {
+            let sk = all[i]
+            let w = estimate_source_pill_w(sk, comfy)
+            if sk == state.selected_source {
+                if !sel_in_vis {
+                    vis.push(sk)
+                    used += gap + w
+                    sel_in_vis = true
+                }
+                continue
+            }
+            let reserve = if sel_in_vis { 0.0 } else { sel_w }
+            if vis.len() > 1u64 && used + gap + w + reserve > pill_budget {
+                continue
+            }
+            vis.push(sk)
+            used += gap + w
+        }
+        if !sel_in_vis {
+            vis.push(state.selected_source)
+        }
+        hidden_count = if all.len() > vis.len() { all.len() - vis.len() } else { 0u64 }
+    }
+
+    let expanded = needs_fold && state.sources_expanded
+    let st_track = v.style(ui.Style {
+        pad: ui.Insets.all(3.0)
+        radius: if expanded { 12.0 } else { 14.0 }
+        corners: if expanded { ui.CornerShape.Rounded } else { ui.CornerShape.Capsule }
+        bg: .Some(p.pill_track)
+    })
+
+    if !expanded {
+        v.row("src_strip", ui.Box { style: st_track, w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            for sk in vis {
+                draw_source_pill_item(mut v, sk, state.selected_source == sk, comfy, p)
+            }
+            if hidden_count > 0u64 {
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                let st_more = v.style(style_ghost_btn(p, false, 8.0, 3.0, 11.0))
+                v.button_box("src_more", "+$hidden_count", .Hug, .Fixed { pt: 23.0 }, st_more, AppMsg.ToggleSourcesExpanded)
+            }
+        }
+    } else {
+        // Multi-row wrapped tray inside rounded pill track
+        let row_budget = budget - 6.0
+        let rows: Vec<Vec<SourceKey>> = []
+        let cur_row: Vec<SourceKey> = []
+        let cur_w: f32 = 0.0
+        for sk in all {
+            let w = estimate_source_pill_w(sk, comfy)
+            if !cur_row.is_empty() && cur_w + gap + w > row_budget {
+                rows.push(cur_row)
+                cur_row = []
+                cur_w = 0.0
+            }
+            if !cur_row.is_empty() { cur_w += gap }
+            cur_row.push(sk)
+            cur_w += w
+        }
+        if !cur_row.is_empty() { rows.push(cur_row) }
+
+        v.col("src_strip_exp", ui.Box { style: st_track, w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            for ri in 0u64..rows.len() {
+                let row_items = rows[ri]
+                let is_last = ri + 1u64 == rows.len()
+                v.row_at("srow", ri, ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                    for sk in row_items {
+                        draw_source_pill_item(mut v, sk, state.selected_source == sk, comfy, p)
+                    }
+                    if is_last {
+                        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                        let st_less = v.style(style_ghost_btn(p, true, 8.0, 3.0, 11.0))
+                        v.button_box("src_less", "收起", .Hug, .Fixed { pt: 23.0 }, st_less, AppMsg.ToggleSourcesExpanded)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws the Range Segmented Control (`今天` / `7天` / `30天` / `90天` / `全部`).
+priv fn draw_range_pills(mut v: ui.View<AppMsg>, selected: RangeKey, p: ThemePalette, compact: bool) {
+    let st_track = v.style(style_pill_track(p))
+    let px: f32 = if compact { 6.5 } else { 8.5 }
+    let pt: f32 = if compact { 11.0 } else { 11.5 }
+    let ranges = all_range_keys()
+    v.row("range_seg", ui.Box { style: st_track, w: .Hug, h: .Hug, gap: 1.5, align: .Center }) { mut v =>
+        for r in ranges {
+            let act = r == selected
+            let st_btn = v.style(style_pill_btn(p, act, px, 2.5, pt))
+            v.button_box("rg_${r.code()}", r.label(), .Hug, .Fixed { pt: 22.0 }, st_btn, AppMsg.SelectRange { range: r })
+        }
+    }
+}
+
+priv struct HeroMetric {
+    label: str
+    value: str
+    sub: str
+}
+
+/// Draws a single Hero KPI sub-metric cell (Comfy 4-column bar).
+priv fn draw_hero_metric(mut v: ui.View<AppMsg>, key: str, m: HeroMetric, p: ThemePalette) {
+    let st_lbl = v.style(style_text(p.text_muted, font_ui(11.0, ui.FACE_MEDIUM)))
+    let st_val = v.style(style_text(p.text, font_num(15.5, ui.FACE_SEMIBOLD)))
+    let st_sub = v.style(style_text(p.text_faint, font_num(10.5, ui.FACE_REGULAR)))
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.text("l", m.label, st_lbl)
+        v.text("v", m.value, st_val)
+        v.text("s", m.sub, st_sub)
+    }
+}
+
+/// Draws the Top Models Breakdown Card with source-colored progress bars and expand toggle.
+priv fn draw_models_card(
+    state: AppState,
+    mut v: ui.View<AppMsg>,
+    sum: RangeSummary,
+    p: ThemePalette,
+    compact: bool,
+    card_inner_w: f32,
+) {
+    let pad = if compact { ui.Insets.xy(11.0, 9.0) } else { ui.Insets.xy(13.0, 11.0) }
+    let st_plate = v.style(style_plate(p, pad, 14.0))
+    let st_title = v.style(style_text(p.text, font_ui(12.5, ui.FACE_SEMIBOLD)))
+    let st_muted = v.style(style_text(p.text_muted, font_num(11.0, ui.FACE_REGULAR)))
+    let st_model = v.style(style_text(p.text, font_ui(11.5, ui.FACE_REGULAR)))
+    let st_tok = v.style(style_text(p.text, font_num(11.5, ui.FACE_SEMIBOLD)))
+
+    let total_models = sum.models.len()
+    let max_show = if state.models_expanded || total_models <= DEFAULT_VISIBLE_MODELS {
+        total_models
+    } else {
+        DEFAULT_VISIBLE_MODELS
+    }
+    let name_cols: u64 = if compact { 26u64 } else { 42u64 }
+    let bar_w = std.num.max<f32>(100.0, card_inner_w)
+
+    v.col("models_card", ui.Box { style: st_plate, w: .Fill, h: .Hug, gap: if compact { 6.0 } else { 7.5 } }) { mut v =>
+        v.row("mhdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("t", "模型用量", st_title)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            v.text("c", "$total_models 模型 · ${format_number(sum.responses)} 次", st_muted)
+        }
+
+        if total_models == 0u64 {
+            v.text("empty", "暂无模型数据", st_muted)
+        } else {
+            v.col("mlist", ui.Box { w: .Fill, h: .Hug, gap: if compact { 6.0 } else { 7.0 } }) { mut v =>
+                for i in 0u64..max_show {
+                    let m = sum.models[i]
+                    let m_tot = m.total()
+                    let share = if sum.total > 0 { m_tot.to_f64() / sum.total.to_f64() * 100.0 } else { 0.0 }
+                    let bar_col = source_color(m.source)
+                    let share_str = if compact {
+                        format_percent(share)
+                    } else if m.input + m.cache_read > 0 {
+                        "${format_percent(share)} · 命中 ${format_percent(m.cache_hit_rate())}"
+                    } else {
+                        "${format_percent(share)} · ${format_number(m.responses)} 次"
+                    }
+                    let fill_frac = if sum.total > 0 {
+                        let f = (m_tot.to_f64() / sum.total.to_f64()).to_f32()
+                        if f < 0.015 && m_tot > 0 { 0.015 } else if f > 1.0 { 1.0 } else { f }
+                    } else { 0.0 }
+
+                    v.col_at("mrow", i, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            if state.selected_source is .All {
+                                let st_dot = v.style(ui.Style { radius: 2.5, corners: ui.CornerShape.Circle, bg: .Some(bar_col) })
+                                v.rect("d", ui.Box { style: st_dot, w: .Fixed { pt: 5.5 }, h: .Fixed { pt: 5.5 } })
+                            }
+                            v.text_box("nm", truncate_display(m.model, name_cols), .Fill, .Hug, st_model)
+                            v.text_box("sh", share_str, .Hug, .Hug, st_muted)
+                            v.text_box("tk", format_tokens(m_tot), .Hug, .Hug, st_tok)
+                        }
+                        v.stack("bar", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 3.0 } }) { mut v =>
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect.new(0.0, 0.0, bar_w, 3.0)
+                                fill: p.bar_track
+                                radius: 1.5
+                            })
+                            let fw = bar_w * fill_frac
+                            if fw > 0.5 {
+                                let _ = v.paint_rect(ui.PaintRect {
+                                    at: ui.Rect.new(0.0, 0.0, fw, 3.0)
+                                    fill: bar_col
+                                    radius: 1.5
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+
+            if total_models > DEFAULT_VISIBLE_MODELS {
+                let st_exp = v.style(ui.Style {
+                    pad: ui.Insets.xy(12.0, 4.0)
+                    radius: 12.0
+                    corners: ui.CornerShape.Capsule
+                    bg: .Some(p.pill_track)
+                    hover_bg: .Some(p.ghost_hover)
+                    color: .Some(p.text_muted)
+                    hover_color: .Some(p.text)
+                    font: font_num_aligned(11.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
+                    text_align: .Some(ui.TextAlign.Center)
+                })
+                let lbl = if state.models_expanded { "收起模型列表" } else { "展开全部 $total_models 个模型" }
+                v.row("mexp_row", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { top: 2.0, left: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.button_box("mexp_btn", lbl, .Hug, .Fixed { pt: 24.0 }, st_exp, AppMsg.ToggleModelsExpanded)
+                }
+            }
+        }
+    }
+}
+
+/// Formats footer status text cleanly ("23:51 · 1,284 会话 · 42ms").
+priv fn format_footer_status(state: AppState, comfy: bool) -> str {
+    if state.scanning { return "扫描中…" }
+    if !state.backfill_status.is_empty() { return state.backfill_status.clone() }
+    if !state.index_status.is_empty() { return state.index_status.clone() }
+    let sess_raw = if state.snap.active_db_count > 0 { state.snap.active_db_count } else { state.snap.sessions.len().to_i64() }
+    let sess_cnt = format_number(sess_raw)
+    let dt = std.time.utc(std.time.Timestamp { ns: state.snap.generated_at_sec * 1_000_000_000 })
+    let hu: u8 = dt.time.hour
+    let mu: u8 = dt.time.minute
+    let hh = if hu < 10u8 { "0$hu" } else { "$hu" }
+    let mm = if mu < 10u8 { "0$mu" } else { "$mu" }
+    let time_s = if state.snap.generated_at_sec > 0 { "$hh:$mm" } else { "就绪" }
+    if comfy {
+        "$time_s 更新 · $sess_cnt 会话 · ${state.snap.scan_duration_ms}ms"
+    } else {
+        "$time_s · $sess_cnt 会话"
+    }
+}
+
+/// Formats the Hero composition summary line ("缓存 108.4M · 输入 18.2M · 输出 11.4M").
+priv fn format_comp_summary(sum: RangeSummary) -> str {
+    if sum.total <= 0 { return "暂无数据" }
+    if sum.total_only > 0 && sum.input + sum.cache_read == 0 {
+        return "归档 ${format_tokens(sum.total_only)} · 解包中…"
+    }
+    let s = "缓存 ${format_tokens(sum.cache_read)} · 输入 ${format_tokens(sum.input)} · 输出 ${format_tokens(sum.output)}"
+    if sum.total_only > 0 {
+        s.push(" · 归档 ${format_tokens(sum.total_only)}")
+    }
+    s
+}
+
+/// Draws the entire TokBar UI (Compact Popover `comfy == false`, or Comfy Standalone `comfy == true`).
+pub fn draw_tokbar(state: AppState, mut v: ui.View<AppMsg>, comfy: bool) {
+    let p = state.palette()
+    let vp = v.vp()
+    let win_w = if vp.w > 100.0 { vp.w } else if comfy { COMFY_W } else { COMPACT_W }
+    let pad_h: f32 = if comfy { 16.0 } else { 13.0 }
+    let content_w = std.num.max<f32>(360.0, win_w - pad_h * 2.0)
+
+    let root_style = if p.glass_active {
+        v.style(ui.Style {
+            pad: ui.Insets { left: pad_h, top: 0.0, right: pad_h, bottom: 11.0 }
+            bg: .Some(ui.Color.clear())
+        })
+    } else {
+        v.style(ui.Style {
+            pad: ui.Insets { left: pad_h, top: 0.0, right: pad_h, bottom: 11.0 }
+            radius: if comfy { 0.0 } else { 20.0 }
+            corners: if comfy { ui.CornerShape.Sharp } else { ui.CornerShape.Squircle }
+            border_w: if comfy { 0.0 } else { 1.0 }
+            border: if comfy { .None } else { .Some(p.root_border) }
+            gradient: .Some(ui.Gradient { from: p.root_bg, to: p.root_bg_bottom, vertical: true })
+        })
+    }
+
+    v.col("root", ui.Box { style: root_style, w: .Fill, h: .Fill, gap: if comfy { 9.0 } else { 7.5 } }) { mut v =>
+        // Global in-window shortcuts (matching Go TokBar; never hijacks OS-wide Cmd+K)
+        v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, AppMsg.ToggleSearch)
+        v.key(.Char { ch: 114u32 }, ui.Mods { cmd: true }, AppMsg.Refresh)
+        v.key(.Char { ch: 119u32 }, ui.Mods { cmd: true }, AppMsg.HideWindow)
+        v.key(.Char { ch: 113u32 }, ui.Mods { cmd: true }, AppMsg.Quit)
+        if !state.search_open {
+            v.key(.Escape, ui.Mods {}, AppMsg.EscapePressed)
+        }
+
+        // ======================== STICKY HEADER ========================
+        let header_left: f32 = if comfy { 74.0 } else { 0.0 }
+        let header_top: f32 = if comfy { 11.0 } else { 11.0 }
+        v.col("header", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+            v.row("title_row", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 6.0
+                align: .Center
+                pad: ui.Insets { left: header_left, top: header_top, right: 0.0, bottom: 0.0 }
+            }) { mut v =>
+                let st_brand = v.style(style_text(p.text, font_ui(14.0, ui.FACE_SEMIBOLD)))
+                v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    draw_brand_icon(mut v, p)
+                    v.text("name", "TokBar", st_brand)
+                }
+
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+
+                draw_search_pill(mut v, state.search_open, p)
+
+                v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                    let theme_sym = if state.resolved_dark() { "sun.max.fill" } else { "moon.fill" }
+                    draw_icon_btn(mut v, "theme_btn", theme_sym, false, p, AppMsg.CycleTheme)
+                    draw_accent_dot_btn(mut v, p)
+                    let ref_sym = if state.scanning { "arrow.trianglehead.2.clockwise.rotate.90" } else { "arrow.clockwise" }
+                    draw_icon_btn(mut v, "refresh_btn", ref_sym, state.scanning, p, AppMsg.Refresh)
+                    let lay_sym = if comfy { "rectangle.compress.vertical" } else { "macwindow" }
+                    draw_icon_btn(mut v, "layout_btn", lay_sym, comfy, p, AppMsg.ToggleLayout)
+                }
+            }
+
+            // Source Pill Strip
+            draw_source_pill_strip(state, mut v, p, comfy, content_w)
+        }
+
+        // ======================== MAIN BODY ========================
+        if state.search_open {
+            draw_search_view(state, mut v, p, comfy, content_w)
+        } else {
+            let sum = state.current_summary()
+            let src_snap = state.source_snapshot(state.selected_source)
+            let st_muted = v.style(style_text(p.text_muted, font_num(11.0, ui.FACE_REGULAR)))
+            let st_caption = v.style(style_text(p.text_muted, font_ui(11.5, ui.FACE_MEDIUM)))
+            let st_card_title = v.style(style_text(p.text, font_ui(12.5, ui.FACE_SEMIBOLD)))
+            let st_div = v.style(ui.Style { bg: .Some(p.hairline) })
+
+            if comfy {
+                // ======================== COMFY 2-COLUMN DASHBOARD (824×736) ========================
+                v.scroll("stats_scroll", ui.Box { w: .Fill, h: .Fill, gap: 9.0 }) { mut v =>
+                    // 1. Hero KPI Glass Plate
+                    let st_hero = v.style(style_plate(p, ui.Insets.xy(14.0, 12.0), 15.0))
+                    let st_hero_num = v.style(style_text(p.text, font_num(28.0, ui.FACE_BOLD)))
+                    let st_hit_pill = v.style(ui.Style {
+                        pad: ui.Insets.xy(8.0, 3.0)
+                        radius: 11.0
+                        corners: ui.CornerShape.Capsule
+                        bg: .Some(p.accent_soft)
+                        border_w: 0.75
+                        border: .Some(p.accent_soft_border)
+                    })
+                    let st_hit_txt = v.style(style_text(p.accent_text, font_num(11.0, ui.FACE_SEMIBOLD)))
+
+                    v.col("hero_card", ui.Box { style: st_hero, w: .Fill, h: .Hug, gap: 7.5 }) { mut v =>
+                        v.row("h_top", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            v.text("cap", source_header_caption(state.selected_source), st_caption)
+                            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                            draw_range_pills(mut v, state.selected_range, p, false)
+                        }
+
+                        v.row("h_kpi", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                            v.text("big_tok", format_tokens(sum.total), st_hero_num)
+                            if sum.input + sum.cache_read > 0 {
+                                v.row("hit_badge", ui.Box { style: st_hit_pill, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("ht", "命中 ${format_percent(sum.cache_hit_rate)}", st_hit_txt)
+                                }
+                            }
+                            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                            if !sum.from.is_empty() {
+                                v.text("span", "${sum.from} — ${sum.to}", st_muted)
+                            }
+                        }
+
+                        // Per-source inline summary badges when SourceAll (ranked active sources only)
+                        if state.selected_source is .All {
+                            let active_srcs = active_sorted_sources(state.snap, .All)
+                            let shown: u64 = 0u64
+                            v.row("src_badges", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                                for sk in active_srcs {
+                                    if sk is .All { continue }
+                                    let stot = exact_source_range(state.snap, sk, state.selected_range).total
+                                    if stot <= 0 || shown >= 7u64 { continue }
+                                    shown += 1u64
+                                    let dcol = source_color(sk)
+                                    let st_d = v.style(ui.Style { radius: 2.5, corners: ui.CornerShape.Circle, bg: .Some(dcol) })
+                                    let st_sn = v.style(style_text(p.text_muted, font_ui(11.0, ui.FACE_MEDIUM)))
+                                    let st_sv = v.style(style_text(p.text, font_num(11.0, ui.FACE_SEMIBOLD)))
+                                    v.row("sb_${sk.code()}", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                        v.rect("d", ui.Box { style: st_d, w: .Fixed { pt: 5.5 }, h: .Fixed { pt: 5.5 } })
+                                        v.text("n", sk.label(), st_sn)
+                                        v.text("v", format_tokens(stot), st_sv)
+                                    }
+                                }
+                            }
+                        }
+
+                        draw_composition_bar(mut v, "comp_bar", sum, p, content_w - 28.0)
+
+                        v.row("comp_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                            v.text_box("csum", format_comp_summary(sum), .Fill, .Hug, st_muted)
+                            draw_legend_item(mut v, "cl_c", "缓存", col_cache_read(), p)
+                            draw_legend_item(mut v, "cl_i", "输入", col_input(), p)
+                            draw_legend_item(mut v, "cl_o", "输出", col_output(), p)
+                            if sum.total_only > 0 {
+                                draw_legend_item(mut v, "cl_t", "归档", col_total_only(), p)
+                            }
+                        }
+
+                        v.rect("div", ui.Box { style: st_div, w: .Fill, h: .Fixed { pt: 1.0 } })
+
+                        // 4-column Sub-Metrics
+                        let busiest_cap = if sum.busiest_day.len() >= 10u64 {
+                            "峰值 ${sum.busiest_day[5u64..10u64]}"
+                        } else { "—" }
+                        let busiest_tok = if sum.busiest_tokens > 0 {
+                            "峰 ${format_tokens(sum.busiest_tokens)}"
+                        } else { "—" }
+                        v.row("sub_metrics", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                            draw_hero_metric(mut v, "m_sess", HeroMetric { label: "活跃会话", value: format_number(sum.sessions), sub: "${format_number(sum.responses)} 次回复" }, p)
+                            draw_hero_metric(mut v, "m_days", HeroMetric { label: "活跃天数", value: "${sum.active_days} 天", sub: busiest_tok }, p)
+                            draw_hero_metric(mut v, "m_streak", HeroMetric { label: "最长连续", value: "${sum.longest_streak} 天", sub: "当前 ${sum.current_streak} 天" }, p)
+                            let hit_val = if sum.input + sum.cache_read > 0 { format_percent(sum.cache_hit_rate) } else { "—" }
+                            draw_hero_metric(mut v, "m_hit", HeroMetric { label: "缓存命中", value: hit_val, sub: busiest_cap }, p)
+                        }
+                    }
+
+                    // 2. Side-by-Side Heatmap + Daily Trend Cards
+                    let col_w = (content_w - 9.0) * 0.5
+                    let chart_w = std.num.max<f32>(240.0, col_w - 24.0)
+                    let st_chart_card = v.style(style_plate(p, ui.Insets.xy(12.0, 10.0), 14.0))
+                    let st_track = v.style(style_pill_track(p))
+
+                    v.row("charts_row", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }) { mut v =>
+                        // Left: Activity Heatmap
+                        v.col("heat_card", ui.Box { style: st_chart_card, w: .Fixed { pt: col_w }, h: .Hug, gap: 6.5 }) { mut v =>
+                            v.row("hhdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                                v.text("ht", "活跃热力", st_card_title)
+                                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                                v.row("hm", ui.Box { style: st_track, w: .Hug, h: .Hug, gap: 1.5, align: .Center }) { mut v =>
+                                    let st_mt = v.style(style_pill_btn(p, state.heat_metric == 0, 6.0, 2.0, 10.5))
+                                    let st_mc = v.style(style_pill_btn(p, state.heat_metric == 1, 6.0, 2.0, 10.5))
+                                    v.button_box("m0", "Token", .Hug, .Fixed { pt: 20.0 }, st_mt, AppMsg.SetHeatMetric { metric: 0 })
+                                    v.button_box("m1", "次数", .Hug, .Fixed { pt: 20.0 }, st_mc, AppMsg.SetHeatMetric { metric: 1 })
+                                }
+                                v.row("hd", ui.Box { style: st_track, w: .Hug, h: .Hug, gap: 1.5, align: .Center }) { mut v =>
+                                    let st_d0 = v.style(style_pill_btn(p, state.heat_mode == 0, 6.0, 2.0, 10.5))
+                                    let st_d1 = v.style(style_pill_btn(p, state.heat_mode == 1, 6.0, 2.0, 10.5))
+                                    v.button_box("d0", "日历", .Hug, .Fixed { pt: 20.0 }, st_d0, AppMsg.SetHeatMode { mode: 0 })
+                                    v.button_box("d1", "时段", .Hug, .Fixed { pt: 20.0 }, st_d1, AppMsg.SetHeatMode { mode: 1 })
+                                }
+                            }
+
+                            draw_heatmap_chart(
+                                mut v, "heat_canvas", src_snap, sum, state.selected_source,
+                                state.heat_metric, state.heat_mode, p, chart_w, 126.0,
+                                state.heat_hover_col, state.heat_hover_row, state.snap.today,
+                            )
+
+                            v.row("hftr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                let htxt = if !state.heat_hover.is_empty() {
+                                    truncate_display(state.heat_hover, 34u64)
+                                } else if state.heat_mode == 0 {
+                                    "近 22 周活跃度"
+                                } else {
+                                    "星期 × 24小时"
+                                }
+                                v.text_box("hr", htxt, .Fill, .Hug, st_muted)
+                                draw_heatmap_legend(mut v, "hleg", state.selected_source, p)
+                            }
+                        }
+
+                        // Right: Daily Trend
+                        v.col("trend_card", ui.Box { style: st_chart_card, w: .Fixed { pt: col_w }, h: .Hug, gap: 6.5 }) { mut v =>
+                            v.row("thdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                                v.text("tt", "每日趋势", st_card_title)
+                                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                                v.row("tm", ui.Box { style: st_track, w: .Hug, h: .Hug, gap: 1.5, align: .Center }) { mut v =>
+                                    let st_t0 = v.style(style_pill_btn(p, state.trend_mode == 0, 7.0, 2.0, 10.5))
+                                    let st_t1 = v.style(style_pill_btn(p, state.trend_mode == 1, 7.0, 2.0, 10.5))
+                                    v.button_box("t0", "柱状", .Hug, .Fixed { pt: 20.0 }, st_t0, AppMsg.SetTrendMode { mode: 0 })
+                                    v.button_box("t1", "曲线", .Hug, .Fixed { pt: 20.0 }, st_t1, AppMsg.SetTrendMode { mode: 1 })
+                                }
+                            }
+
+                            draw_daily_chart(
+                                mut v, "daily_canvas", sum, state.selected_source,
+                                state.trend_mode, p, chart_w, 126.0, state.daily_hover_idx,
+                            )
+
+                            v.row("tftr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                let ttxt = if !state.daily_hover.is_empty() {
+                                    truncate_display(state.daily_hover, 34u64)
+                                } else {
+                                    "${sum.days.len()} 天有记录"
+                                }
+                                v.text_box("tr", ttxt, .Fill, .Hug, st_muted)
+                                draw_trend_legend(mut v, "tleg", state.trend_mode, p)
+                            }
+                        }
+                    }
+
+                    // 3. Top Models Breakdown Card
+                    draw_models_card(state, mut v, sum, p, false, content_w - 26.0)
+                }
+            } else {
+                // ======================== COMPACT POPOVER DASHBOARD (436×612) ========================
+                v.scroll("stats_scroll", ui.Box { w: .Fill, h: .Fill, gap: 7.5 }) { mut v =>
+                    // 1. Sleek Compact Hero Card
+                    let st_hero = v.style(style_plate(p, ui.Insets.xy(11.0, 9.5), 14.0))
+                    let st_hero_num = v.style(style_text(p.text, font_num(26.0, ui.FACE_BOLD)))
+                    let st_hit_pill = v.style(ui.Style {
+                        pad: ui.Insets.xy(7.0, 2.5)
+                        radius: 10.0
+                        corners: ui.CornerShape.Capsule
+                        bg: .Some(p.accent_soft)
+                        border_w: 0.75
+                        border: .Some(p.accent_soft_border)
+                    })
+                    let st_hit_txt = v.style(style_text(p.accent_text, font_num(10.5, ui.FACE_SEMIBOLD)))
+
+                    v.col("hero_card", ui.Box { style: st_hero, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.row("h_top", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            v.text("cap", source_header_caption(state.selected_source), st_caption)
+                            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                            draw_range_pills(mut v, state.selected_range, p, true)
+                        }
+
+                        v.row("h_kpi", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            v.text("big_tok", format_tokens(sum.total), st_hero_num)
+                            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                            if sum.input + sum.cache_read > 0 {
+                                v.row("hit_badge", ui.Box { style: st_hit_pill, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                                    v.text("ht", "命中 ${format_percent(sum.cache_hit_rate)}", st_hit_txt)
+                                }
+                            }
+                        }
+
+                        draw_composition_bar(mut v, "comp_bar", sum, p, content_w - 22.0)
+
+                        let sub_line = "${format_number(sum.sessions)} 会话 · ${format_number(sum.responses)} 回复 · ${sum.active_days} 活跃天 · 连续 ${sum.longest_streak} 天"
+                        v.text_box("h_sub", truncate_display(sub_line, 48u64), .Fill, .Hug, st_muted)
+                    }
+
+                    // 2. Tabbed Chart Card (热力 | 趋势)
+                    let st_chart = v.style(style_plate(p, ui.Insets.xy(11.0, 9.0), 14.0))
+                    let st_track = v.style(style_pill_track(p))
+                    let chart_w = content_w - 22.0
+
+                    v.col("chart_card", ui.Box { style: st_chart, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.row("chdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            v.row("ctab", ui.Box { style: st_track, w: .Hug, h: .Hug, gap: 1.5, align: .Center }) { mut v =>
+                                let st_c0 = v.style(style_pill_btn(p, state.compact_chart_tab == 0, 7.0, 2.0, 11.0))
+                                let st_c1 = v.style(style_pill_btn(p, state.compact_chart_tab == 1, 7.0, 2.0, 11.0))
+                                v.button_box("c0", "热力", .Hug, .Fixed { pt: 21.0 }, st_c0, AppMsg.SetCompactChartTab { tab: 0 })
+                                v.button_box("c1", "趋势", .Hug, .Fixed { pt: 21.0 }, st_c1, AppMsg.SetCompactChartTab { tab: 1 })
+                            }
+                            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                            if state.compact_chart_tab == 0 {
+                                v.row("hm", ui.Box { style: st_track, w: .Hug, h: .Hug, gap: 1.5, align: .Center }) { mut v =>
+                                    let st_m0 = v.style(style_pill_btn(p, state.heat_metric == 0, 5.5, 2.0, 10.5))
+                                    let st_m1 = v.style(style_pill_btn(p, state.heat_metric == 1, 5.5, 2.0, 10.5))
+                                    v.button_box("m0", "Token", .Hug, .Fixed { pt: 21.0 }, st_m0, AppMsg.SetHeatMetric { metric: 0 })
+                                    v.button_box("m1", "次数", .Hug, .Fixed { pt: 21.0 }, st_m1, AppMsg.SetHeatMetric { metric: 1 })
+                                }
+                                v.row("hd", ui.Box { style: st_track, w: .Hug, h: .Hug, gap: 1.5, align: .Center }) { mut v =>
+                                    let st_d0 = v.style(style_pill_btn(p, state.heat_mode == 0, 5.5, 2.0, 10.5))
+                                    let st_d1 = v.style(style_pill_btn(p, state.heat_mode == 1, 5.5, 2.0, 10.5))
+                                    v.button_box("d0", "日历", .Hug, .Fixed { pt: 21.0 }, st_d0, AppMsg.SetHeatMode { mode: 0 })
+                                    v.button_box("d1", "时段", .Hug, .Fixed { pt: 21.0 }, st_d1, AppMsg.SetHeatMode { mode: 1 })
+                                }
+                            } else {
+                                v.row("tm", ui.Box { style: st_track, w: .Hug, h: .Hug, gap: 1.5, align: .Center }) { mut v =>
+                                    let st_t0 = v.style(style_pill_btn(p, state.trend_mode == 0, 7.0, 2.0, 10.5))
+                                    let st_t1 = v.style(style_pill_btn(p, state.trend_mode == 1, 7.0, 2.0, 10.5))
+                                    v.button_box("t0", "柱状", .Hug, .Fixed { pt: 21.0 }, st_t0, AppMsg.SetTrendMode { mode: 0 })
+                                    v.button_box("t1", "曲线", .Hug, .Fixed { pt: 21.0 }, st_t1, AppMsg.SetTrendMode { mode: 1 })
+                                }
+                            }
+                        }
+
+                        if state.compact_chart_tab == 0 {
+                            draw_heatmap_chart(
+                                mut v, "heat_canvas", src_snap, sum, state.selected_source,
+                                state.heat_metric, state.heat_mode, p, chart_w, 104.0,
+                                state.heat_hover_col, state.heat_hover_row, state.snap.today,
+                            )
+                            v.row("hftr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                let htxt = if !state.heat_hover.is_empty() {
+                                    truncate_display(state.heat_hover, 34u64)
+                                } else if state.heat_mode == 0 {
+                                    "近 22 周活跃度"
+                                } else {
+                                    "星期 × 24小时"
+                                }
+                                v.text_box("hr", htxt, .Fill, .Hug, st_muted)
+                                draw_heatmap_legend(mut v, "hleg", state.selected_source, p)
+                            }
+                        } else {
+                            draw_daily_chart(
+                                mut v, "daily_canvas", sum, state.selected_source,
+                                state.trend_mode, p, chart_w, 104.0, state.daily_hover_idx,
+                            )
+                            v.row("tftr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                let ttxt = if !state.daily_hover.is_empty() {
+                                    truncate_display(state.daily_hover, 34u64)
+                                } else {
+                                    "${sum.days.len()} 天有记录"
+                                }
+                                v.text_box("tr", ttxt, .Fill, .Hug, st_muted)
+                                draw_trend_legend(mut v, "tleg", state.trend_mode, p)
+                            }
+                        }
+                    }
+
+                    // 3. Top Models Card
+                    draw_models_card(state, mut v, sum, p, true, content_w - 22.0)
+                }
+            }
+        }
+
+        // ======================== QUIET FOOTER ========================
+        let st_foot = v.style(style_text(p.text_muted, font_num(11.0, ui.FACE_REGULAR)))
+        let st_quit = v.style(style_ghost_btn(p, false, 8.0, 2.5, 11.0))
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+            v.text_box("status", format_footer_status(state, comfy), .Fill, .Hug, st_foot)
+            v.button_box("quit_btn", "退出", .Hug, .Fixed { pt: 22.0 }, st_quit, AppMsg.Quit)
+        }
+
+        // ======================== TOAST BANNER ========================
+        if !state.toast_text.is_empty() {
+            let st_toast = v.style(ui.Style {
+                pad: ui.Insets.xy(14.0, 6.0)
+                radius: 14.0
+                corners: ui.CornerShape.Capsule
+                border_w: 1.0
+                bg: .Some(p.toast_bg)
+                border: .Some(p.toast_border)
+                overlay: true
+                blocks_input: false
+                shadow_blur: 14.0
+                shadow_dy: 4.0
+                shadow_alpha: 0.25
+            })
+            let st_ttxt = v.style(style_text(p.text, font_ui(11.5, ui.FACE_MEDIUM)))
+            v.row("toast_ov", ui.Box { style: st_toast, w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.system_symbol("ok", "checkmark.circle.fill", 13.0, 12.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: p.accent_text })
+                v.text("msg", state.toast_text, st_ttxt)
+            }
+        }
+    }
+}
+
+pub fn draw_compact_view(state: AppState, mut v: ui.View<AppMsg>) {
+    draw_tokbar(state, mut v, false)
+}
+
+pub fn draw_comfy_view(state: AppState, mut v: ui.View<AppMsg>) {
+    draw_tokbar(state, mut v, true)
+}
+
+// =========================================================================
+// Realistic Demo Dataset (used by `--screenshot` & `src/ui_tests.blood`)
+// =========================================================================
+
+priv fn demo_build_range_summary(
+    all_days: Map<str, DayStats>,
+    from_date: std.time.Date,
+    to_date: std.time.Date,
+    models: Vec<ModelUsage>,
+    wh: Vec<HeatCell>,
+    longest_streak: i64,
+    current_streak: i64,
+) -> RangeSummary {
+    let from_n = std.time.days_from_civil(from_date)
+    let to_n = std.time.days_from_civil(to_date)
+    let days: Vec<DayStats> = []
+    let sessions: i64 = 0
+    let responses: i64 = 0
+    let input: i64 = 0
+    let output: i64 = 0
+    let cache_read: i64 = 0
+    let cache_write: i64 = 0
+    let total_only: i64 = 0
+    let active_days: i64 = 0
+    let busiest_day = ""
+    let busiest_tokens: i64 = 0
+
+    let span = (to_n - from_n + 1).to_u64()
+    for i in 0u64..span {
+        let dt = std.time.add_days(from_date, i.to_i64())
+        let ds_key = std.time.format_date(dt)
+        if all_days.get_view(ds_key) is .Some(dv) {
+            let d = dv.to_owned()
+            let t = d.total()
+            if t > 0 {
+                active_days += 1
+                if t > busiest_tokens {
+                    busiest_tokens = t
+                    busiest_day = ds_key.clone()
+                }
+            }
+            sessions += d.sessions
+            responses += d.responses
+            input += d.input
+            output += d.output
+            cache_read += d.cache_read
+            cache_write += d.cache_write
+            total_only += d.total_only
+            days.push(d)
+        }
+    }
+    let total = input + output + cache_read + cache_write + total_only
+    let denom = input + cache_read
+    let hit = if denom > 0 { cache_read.to_f64() / denom.to_f64() * 100.0 } else { 0.0 }
+
+    // Scale demo model totals proportionally to this range's actual `total` so percentages sum to 100%.
+    let raw_m_sum: i64 = 0
+    for m in models { raw_m_sum += m.total() }
+    let scaled_models: Vec<ModelUsage> = Vec.with_capacity(models.len())
+    if raw_m_sum > 0 && total > 0 {
+        let ratio = total.to_f64() / raw_m_sum.to_f64()
+        for m in models {
+            scaled_models.push(ModelUsage {
+                model: m.model.clone()
+                source: m.source
+                responses: std.num.max<i64>(1, (m.responses.to_f64() * ratio).to_i64())
+                input: (m.input.to_f64() * ratio).to_i64()
+                output: (m.output.to_f64() * ratio).to_i64()
+                thinking: (m.thinking.to_f64() * ratio).to_i64()
+                cache_read: (m.cache_read.to_f64() * ratio).to_i64()
+                cache_write: (m.cache_write.to_f64() * ratio).to_i64()
+                total_only: (m.total_only.to_f64() * ratio).to_i64()
+            })
+        }
+    }
+
+    RangeSummary {
+        from: std.time.format_date(from_date)
+        to: std.time.format_date(to_date)
+        sessions
+        responses
+        input
+        output
+        cache_read
+        cache_write
+        total_only
+        total
+        cache_hit_rate: hit
+        active_days
+        busiest_day
+        busiest_tokens
+        longest_streak
+        current_streak
+        days
+        models: scaled_models
+        weekday_hour: wh.clone()
+    }
+}
+
+priv fn demo_build_src_snap(
+    days_m: Map<str, DayStats>,
+    filt_sk: SourceKey,
+    sess_cnt: i64,
+    start_d: std.time.Date,
+    today_d: std.time.Date,
+    all_models: [ModelUsage],
+    wh: [HeatCell],
+) -> SourceSnapshot {
+    let src_models: Vec<ModelUsage> = []
+    for m in all_models {
+        if filt_sk is .All || m.source == filt_sk {
+            src_models.push(m.clone())
+        }
+    }
+    let wh_v = wh.to_vec()
+    let ranges: Map<RangeKey, RangeSummary> = Map.new()
+    ranges.insert(.Today, demo_build_range_summary(days_m, today_d, today_d, src_models, wh_v, 12, 12))
+    ranges.insert(.Days7, demo_build_range_summary(days_m, std.time.add_days(today_d, -6), today_d, src_models, wh_v, 7, 7))
+    ranges.insert(.Days30, demo_build_range_summary(days_m, std.time.add_days(today_d, -29), today_d, src_models, wh_v, 18, 12))
+    ranges.insert(.Days90, demo_build_range_summary(days_m, std.time.add_days(today_d, -89), today_d, src_models, wh_v, 28, 12))
+    ranges.insert(.All, demo_build_range_summary(days_m, start_d, today_d, src_models, wh_v, 28, 12))
+    SourceSnapshot {
+        first_date: std.time.format_date(start_d)
+        last_date: std.time.format_date(today_d)
+        active_sessions: sess_cnt
+        all_days: days_m.clone()
+        ranges
+    }
+}
+
+/// Builds a rich, realistic multi-agent demo snapshot (9 active AI agents, 150 days of history,
+/// 18 top models, realistic 7×24 activity patterns, and Chinese + bilingual sessions).
+pub fn build_demo_snapshot() -> Snapshot {
+    let today_d = std.time.date(2026i32, 12u8, 30u8) catch { std.Malformed { .. } => std.time.civil_from_days(20817) }
+    let start_d = std.time.add_days(today_d, -199)
+    let now_sec: i64 = 1798645920
+
+    let all_days: Map<str, DayStats> = Map.new()
+    let agy_days: Map<str, DayStats> = Map.new()
+    let codex_days: Map<str, DayStats> = Map.new()
+    let claude_days: Map<str, DayStats> = Map.new()
+    let cursor_days: Map<str, DayStats> = Map.new()
+    let opencode_days: Map<str, DayStats> = Map.new()
+    let pi_days: Map<str, DayStats> = Map.new()
+    let omp_days: Map<str, DayStats> = Map.new()
+    let gemini_days: Map<str, DayStats> = Map.new()
+    let zed_days: Map<str, DayStats> = Map.new()
+
+    // Populate 200 realistic calendar days with organic 4-tier heatmap distribution (light, medium, busy, peak).
+    for i in 0u64..200u64 {
+        let dt = std.time.add_days(start_d, i.to_i64())
+        let ds_key = std.time.format_date(dt)
+        let wd: i64 = match std.time.weekday(dt) {
+            .Mon => 0
+            .Tue => 1
+            .Wed => 2
+            .Thu => 3
+            .Fri => 4
+            .Sat => 5
+            .Sun => 6
+        }
+        let h = ((i * 73u64 + 19u64) % 100u64).to_i64()
+        let weekend_skip = (wd == 6 && h < 52) || (wd == 5 && h < 28)
+        if weekend_skip && i < 188u64 { continue }
+
+        // Create organic tier variation across all 4 ramp levels (12%..100% of peak)
+        let tier: i64 = if wd >= 5 {
+            18 + (h * 42 / 100)
+        } else if h < 24 {
+            20 + h
+        } else if h < 62 {
+            58 + ((h - 24) * 55 / 38)
+        } else if h < 86 {
+            122 + ((h - 62) * 56 / 24)
+        } else {
+            188 + ((h - 86) * 52 / 14)
+        }
+        let late_boost: i64 = if i > 160u64 { 20 } else { 0 }
+        let wave: i64 = tier + late_boost
+        let base_unit: i64 = wave * 7_200
+        let inp = base_unit * 14 / 100
+        let outp = base_unit * 9 / 100
+        let cr = base_unit * 72 / 100
+        let cw = base_unit * 3 / 100
+        let to_v = base_unit * 2 / 100
+        let resp = 14 + (wave / 4)
+        let sess = 2 + (wave / 32)
+
+        all_days.insert(ds_key.clone(), DayStats {
+            day: ds_key.clone()
+            sessions: sess
+            responses: resp
+            input: inp
+            output: outp
+            cache_read: cr
+            cache_write: cw
+            total_only: to_v
+        })
+        agy_days.insert(ds_key.clone(), DayStats {
+            day: ds_key.clone(), sessions: std.num.max<i64>(1, sess * 36 / 100), responses: resp * 36 / 100,
+            input: inp * 36 / 100, output: outp * 36 / 100, cache_read: cr * 38 / 100, cache_write: cw * 35 / 100, total_only: 0,
+        })
+        codex_days.insert(ds_key.clone(), DayStats {
+            day: ds_key.clone(), sessions: std.num.max<i64>(1, sess * 24 / 100), responses: resp * 24 / 100,
+            input: inp * 24 / 100, output: outp * 24 / 100, cache_read: cr * 22 / 100, cache_write: cw * 25 / 100, total_only: to_v,
+        })
+        claude_days.insert(ds_key.clone(), DayStats {
+            day: ds_key.clone(), sessions: std.num.max<i64>(1, sess * 18 / 100), responses: resp * 18 / 100,
+            input: inp * 18 / 100, output: outp * 18 / 100, cache_read: cr * 20 / 100, cache_write: cw * 20 / 100, total_only: 0,
+        })
+        cursor_days.insert(ds_key.clone(), DayStats {
+            day: ds_key.clone(), sessions: 1, responses: resp * 10 / 100,
+            input: inp * 10 / 100, output: outp * 10 / 100, cache_read: cr * 10 / 100, cache_write: cw * 10 / 100, total_only: 0,
+        })
+        opencode_days.insert(ds_key.clone(), DayStats {
+            day: ds_key.clone(), sessions: 1, responses: resp * 5 / 100,
+            input: inp * 5 / 100, output: outp * 5 / 100, cache_read: cr * 4 / 100, cache_write: cw * 5 / 100, total_only: 0,
+        })
+        pi_days.insert(ds_key.clone(), DayStats {
+            day: ds_key.clone(), sessions: 1, responses: resp * 3 / 100,
+            input: inp * 3 / 100, output: outp * 3 / 100, cache_read: cr * 3 / 100, cache_write: 0, total_only: 0,
+        })
+        omp_days.insert(ds_key.clone(), DayStats {
+            day: ds_key.clone(), sessions: 1, responses: resp * 2 / 100,
+            input: inp * 2 / 100, output: outp * 2 / 100, cache_read: cr * 1 / 100, cache_write: 0, total_only: 0,
+        })
+        gemini_days.insert(ds_key.clone(), DayStats {
+            day: ds_key.clone(), sessions: 1, responses: std.num.max<i64>(1, resp / 80),
+            input: inp * 1 / 100, output: outp * 1 / 100, cache_read: cr * 1 / 100, cache_write: 0, total_only: 0,
+        })
+        zed_days.insert(ds_key.clone(), DayStats {
+            day: ds_key.clone(), sessions: 1, responses: std.num.max<i64>(1, resp / 100),
+            input: inp * 1 / 100, output: outp * 1 / 100, cache_read: cr * 1 / 100, cache_write: 0, total_only: 0,
+        })
+    }
+
+    // Build realistic 7×24 Weekday × Hour matrix (peaking 10:00-12:00, 14:00-18:00, 21:00-23:00)
+    let wh = empty_weekday_hour()
+    for w in 0u64..7u64 {
+        let wd_mult: i64 = if w < 5u64 { 100 } else { 52 }
+        for h in 0u64..24u64 {
+            let hr_w: i64 = if h >= 2u64 && h <= 7u64 {
+                4
+            } else if h >= 10u64 && h <= 12u64 {
+                82
+            } else if h >= 14u64 && h <= 18u64 {
+                95
+            } else if h >= 20u64 && h <= 23u64 {
+                76
+            } else {
+                32
+            }
+            let jitter = ((w * 37u64 + h * 19u64) % 30u64).to_i64()
+            let toks = (hr_w + jitter) * wd_mult * 1_450
+            let resp = std.num.max<i64>(1, (hr_w + jitter) * wd_mult / 220)
+            wh[w * 24u64 + h] = HeatCell { tokens: toks, responses: resp }
+        }
+    }
+
+    // 18 Realistic Top Models across sources
+    let all_models: Vec<ModelUsage> = [
+        ModelUsage { model: "claude-sonnet-4-6", source: .Agy, responses: 1120, input: 6_200_000, output: 3_900_000, cache_read: 37_400_000, cache_write: 1_100_000 },
+        ModelUsage { model: "gpt-5.4-codex", source: .Codex, responses: 842, input: 4_800_000, output: 2_950_000, cache_read: 22_800_000, cache_write: 750_000, total_only: 1_200_000 },
+        ModelUsage { model: "claude-opus-4-6", source: .Claude, responses: 618, input: 3_400_000, output: 2_200_000, cache_read: 19_600_000, cache_write: 620_000 },
+        ModelUsage { model: "gemini-2.5-pro", source: .Agy, responses: 495, input: 2_900_000, output: 1_850_000, cache_read: 14_200_000, cache_write: 410_000 },
+        ModelUsage { model: "claude-sonnet-4-5", source: .Cursor, responses: 386, input: 2_100_000, output: 1_300_000, cache_read: 10_400_000, cache_write: 310_000 },
+        ModelUsage { model: "o3-pro", source: .Codex, responses: 274, input: 1_650_000, output: 1_120_000, cache_read: 7_800_000, cache_write: 210_000 },
+        ModelUsage { model: "deepseek-r1-0528", source: .OpenCode, responses: 218, input: 1_280_000, output: 940_000, cache_read: 5_900_000, cache_write: 160_000 },
+        ModelUsage { model: "claude-haiku-4-5", source: .Claude, responses: 312, input: 980_000, output: 640_000, cache_read: 4_850_000, cache_write: 120_000 },
+        ModelUsage { model: "gpt-5.3-mini", source: .Pi, responses: 196, input: 820_000, output: 540_000, cache_read: 3_600_000, cache_write: 90_000 },
+        ModelUsage { model: "qwen3-coder-480b", source: .OMP, responses: 142, input: 610_000, output: 410_000, cache_read: 2_450_000, cache_write: 70_000 },
+        ModelUsage { model: "gemini-2.5-flash", source: .Gemini, responses: 168, input: 480_000, output: 310_000, cache_read: 1_780_000, cache_write: 40_000 },
+        ModelUsage { model: "claude-3.7-sonnet", source: .Zed, responses: 94, input: 360_000, output: 240_000, cache_read: 1_220_000, cache_write: 30_000 },
+        ModelUsage { model: "gpt-4.1", source: .Cursor, responses: 88, input: 290_000, output: 190_000, cache_read: 980_000, cache_write: 20_000 },
+        ModelUsage { model: "o4-mini", source: .Codex, responses: 76, input: 240_000, output: 155_000, cache_read: 810_000, cache_write: 15_000 },
+        ModelUsage { model: "deepseek-v3.1", source: .OpenCode, responses: 62, input: 190_000, output: 120_000, cache_read: 640_000, cache_write: 12_000 },
+        ModelUsage { model: "codestral-25.01", source: .Pi, responses: 45, input: 140_000, output: 95_000, cache_read: 420_000, cache_write: 10_000 },
+        ModelUsage { model: "qwen2.5-coder-32b", source: .OMP, responses: 38, input: 110_000, output: 72_000, cache_read: 310_000, cache_write: 8_000 },
+        ModelUsage { model: "gemini-2.0-flash", source: .Gemini, responses: 29, input: 85_000, output: 54_000, cache_read: 210_000, cache_write: 5_000 },
+    ]
+
+    let all_ss = demo_build_src_snap(all_days, .All, 1284, start_d, today_d, all_models.view_of(), wh.view_of())
+    let by_source: Map<SourceKey, SourceSnapshot> = Map.new()
+    by_source.insert(.All, all_ss.clone())
+    by_source.insert(.Agy, demo_build_src_snap(agy_days, .Agy, 462, start_d, today_d, all_models.view_of(), wh.view_of()))
+    by_source.insert(.Codex, demo_build_src_snap(codex_days, .Codex, 318, start_d, today_d, all_models.view_of(), wh.view_of()))
+    by_source.insert(.Claude, demo_build_src_snap(claude_days, .Claude, 214, start_d, today_d, all_models.view_of(), wh.view_of()))
+    by_source.insert(.Cursor, demo_build_src_snap(cursor_days, .Cursor, 122, start_d, today_d, all_models.view_of(), wh.view_of()))
+    by_source.insert(.OpenCode, demo_build_src_snap(opencode_days, .OpenCode, 68, start_d, today_d, all_models.view_of(), wh.view_of()))
+    by_source.insert(.Pi, demo_build_src_snap(pi_days, .Pi, 42, start_d, today_d, all_models.view_of(), wh.view_of()))
+    by_source.insert(.OMP, demo_build_src_snap(omp_days, .OMP, 28, start_d, today_d, all_models.view_of(), wh.view_of()))
+    by_source.insert(.Gemini, demo_build_src_snap(gemini_days, .Gemini, 18, start_d, today_d, all_models.view_of(), wh.view_of()))
+    by_source.insert(.Zed, demo_build_src_snap(zed_days, .Zed, 12, start_d, today_d, all_models.view_of(), wh.view_of()))
+
+    let src_counts: Map<SourceKey, i64> = Map.new()
+    src_counts.insert(.Agy, 462)
+    src_counts.insert(.Codex, 318)
+    src_counts.insert(.Claude, 214)
+    src_counts.insert(.Cursor, 122)
+    src_counts.insert(.OpenCode, 68)
+    src_counts.insert(.Pi, 42)
+    src_counts.insert(.OMP, 28)
+    src_counts.insert(.Gemini, 18)
+    src_counts.insert(.Zed, 12)
+
+    let sessions: Vec<SessionInfo> = [
+        SessionInfo {
+            conv_key: "agy:demo-perf-001"
+            source: .Agy
+            session_id: "0b3fe20a-a071-47ea-812f-65f406e141b2"
+            title: "排查 Liquid Glass 滚动和窗口切换感觉蛮卡的问题"
+            preview: "在 macOS 26 上滚动模型列表的时候感觉蛮卡的，帮我定位是不是 Metal 帧重绘或者 FTS5 同步阻塞主线程"
+            cwd: "/Users/dev/workspace/tokbar"
+            model: "claude-sonnet-4-6"
+            responses: 38
+            input: 420_000
+            output: 260_000
+            cache_read: 3_520_000
+            cache_write: 95_000
+            total_tokens: 4_295_000
+            first_ts: now_sec - 7200
+            last_ts: now_sec - 180
+        },
+        SessionInfo {
+            conv_key: "codex:demo-zst-002"
+            source: .Codex
+            session_id: "0194c8e9-f30c-44ec-b8c9-c7b338df06b8"
+            title: "优化 Codex .jsonl.zst 归档日志的增量解包与缓存"
+            preview: "冷扫描 8,000+ 个 rollout 文件太慢，加上 SQLite FileStamp 缓存和后台分批解包后感觉蛮卡的情况彻底消失"
+            cwd: "/Users/dev/workspace/tokbar"
+            model: "gpt-5.4-codex"
+            responses: 29
+            input: 310_000
+            output: 195_000
+            cache_read: 2_680_000
+            cache_write: 64_000
+            total_tokens: 3_249_000
+            first_ts: now_sec - 18_400
+            last_ts: now_sec - 2_400
+        },
+        SessionInfo {
+            conv_key: "claude:demo-fts-003"
+            source: .Claude
+            session_id: "c8c7563c-0089-4feb-af26-1f9b200bd2c9"
+            title: "实现中文二元组分词与 FTS5 BM25 极速全文检索"
+            preview: "支持中英文混合查询、CamelCase 切词和高亮上下文摘要，确保 8,000 会话搜索耗时低于 12ms"
+            cwd: "/Users/dev/workspace/tokbar/src"
+            model: "claude-opus-4-6"
+            responses: 44
+            input: 580_000
+            output: 340_000
+            cache_read: 4_810_000
+            cache_write: 120_000
+            total_tokens: 5_850_000
+            first_ts: now_sec - 46_000
+            last_ts: now_sec - 9_600
+        },
+        SessionInfo {
+            conv_key: "cursor:demo-tray-004"
+            source: .Cursor
+            session_id: "afd2bf99-2189-45a2-99cc-71a43f91b201"
+            title: "重构 macOS NSStatusItem 菜单栏锚点与 0% 空闲唤醒"
+            preview: "通过 wake_fd 接入 Window.watch_fd，隐藏卡片时完全零轮询，点击状态栏图标毫秒级弹出"
+            cwd: "/Users/dev/workspace/tokbar/mac"
+            model: "claude-sonnet-4-5"
+            responses: 21
+            input: 210_000
+            output: 145_000
+            cache_read: 1_890_000
+            cache_write: 42_000
+            total_tokens: 2_287_000
+            first_ts: now_sec - 86_400
+            last_ts: now_sec - 28_800
+        },
+        SessionInfo {
+            conv_key: "opencode:demo-chart-005"
+            source: .OpenCode
+            session_id: "opencode-sess-9921"
+            title: "Metal 曲线趋势图 Bezier 降采样与 Gouraud 渐变填充"
+            preview: "在 ui.canvas 256 strokes / 128 tris 限制下平滑绘制 90 天趋势曲线与缓存命中双线"
+            cwd: "/Users/dev/workspace/tokbar"
+            model: "deepseek-r1-0528"
+            responses: 17
+            input: 165_000
+            output: 112_000
+            cache_read: 1_240_000
+            cache_write: 28_000
+            total_tokens: 1_545_000
+            first_ts: now_sec - 172_800
+            last_ts: now_sec - 95_000
+        },
+        SessionInfo {
+            conv_key: "pi:demo-proto-006"
+            source: .Pi
+            session_id: "pi-2026-12-28-proto"
+            title: "手写零分配 Antigravity Protobuf Wire 解码器"
+            preview: "解析 model_usage、thinking、cache_read 和 duration_ms 字段，比反射方案快 6 倍"
+            cwd: "/Users/dev/workspace/blood-tools"
+            model: "gpt-5.3-mini"
+            responses: 15
+            input: 120_000
+            output: 84_000
+            cache_read: 890_000
+            cache_write: 18_000
+            total_tokens: 1_112_000
+            first_ts: now_sec - 260_000
+            last_ts: now_sec - 190_000
+        },
+        SessionInfo {
+            conv_key: "omp:demo-theme-007"
+            source: .OMP
+            session_id: "omp-theme-liquid-glass"
+            title: "适配 macOS 26 Liquid Glass 深浅双色与 6 套主题色"
+            preview: "包含蔚蓝、暖橙、翠绿、紫罗兰、玫红、石墨 6 套预设与 15 个 AI 客户端专属色阶"
+            cwd: "/Users/dev/workspace/tokbar"
+            model: "qwen3-coder-480b"
+            responses: 12
+            input: 95_000
+            output: 68_000
+            cache_read: 620_000
+            cache_write: 14_000
+            total_tokens: 797_000
+            first_ts: now_sec - 345_600
+            last_ts: now_sec - 290_000
+        },
+    ]
+
+    Snapshot {
+        data_version: 1u64
+        generated_at_sec: now_sec
+        first_date: std.time.format_date(start_d)
+        last_date: std.time.format_date(today_d)
+        today: std.time.format_date(today_d)
+        db_count: 1420
+        active_db_count: 1284
+        agy_db_count: 512
+        agy_active_count: 462
+        codex_threads: 318
+        codex_cached_zst: 318
+        codex_total_zst: 318
+        pi_file_count: 42
+        pi_active_count: 42
+        source_active_counts: src_counts
+        scan_duration_ms: 42
+        all_days
+        ranges: all_ss.ranges.clone()
+        by_source
+        sessions
+    }
+}
+
+/// Builds realistic conversation preview turns for demo sessions (used in `--screenshot` & tests).
+pub fn build_demo_preview(sess: SessionInfo) -> Vec<PreviewTurn> {
+    if sess.conv_key == "agy:demo-perf-001" {
+        return [
+            PreviewTurn {
+                role: "user"
+                text: "在 macOS 26 上滚动模型列表的时候感觉蛮卡的，帮我定位是不是 Metal 帧重绘或者 FTS5 同步阻塞主线程？"
+            },
+            PreviewTurn {
+                role: "assistant"
+                text: "已定位原因：1) 之前每帧热力图生成了 200+ 独立布局节点，改用 View.paint_rect + paint_text 后单帧开销降至 0.4ms；2) 将 FTS5 正文索引移入后台分批（每批 60 条），主线程彻底实现 120fps 顺滑滚动。"
+            },
+            PreviewTurn {
+                role: "user"
+                text: "太赞了！再帮我把窗口隐藏时的后台轮询改成 watch_fd 零唤醒模式。"
+            },
+            PreviewTurn {
+                role: "assistant"
+                text: "已完成：通过 tokbar_tray_init 返回的 wake_fd 注册 Window.watch_fd，窗口隐藏时空闲 CPU 占用降至 ~0%。"
+            },
+        ]
+    }
+    [
+        PreviewTurn {
+            role: "user"
+            text: if !sess.preview.is_empty() { sess.preview.clone() } else { sess.title.clone() }
+        },
+        PreviewTurn {
+            role: "assistant"
+            text: "已针对 ${sess.source.label()} (${sess.model}) 完成优化与全套单元测试验证，共消耗 ${format_tokens(sess.total_tokens)} tokens，缓存命中率 ${format_percent(sess.cache_hit_rate())}。"
+        },
+    ]
+}

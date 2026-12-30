@@ -1,0 +1,149 @@
+/// Headless UI layout, canvas budget, and interactive state transition tests for TokBar.
+namespace tokbar
+
+priv fn step_and_lint(state: AppState, comfy: bool) -> (ui.Scene<AppMsg>, ui.Window, Vec<ui.LayoutFinding>) {
+    let w = if comfy { COMFY_W } else { COMPACT_W }
+    let h = if comfy { COMFY_H } else { COMPACT_H }
+    let dark = state.resolved_dark()
+    let scene = ui.Scene.open<AppMsg>(512u64, w, h)
+    let shell = if dark { ui.Window.headless(.Dark) } else { ui.Window.headless(.Light) }
+    let _ = if comfy {
+        scene.step_with(state, mut shell, ui.OutlineText {}, draw_comfy_view)
+    } else {
+        scene.step_with(state, mut shell, ui.OutlineText {}, draw_compact_view)
+    }
+    let cfg = if dark { ui.LayoutLintConfig { theme: .Dark } } else { ui.LayoutLintConfig { theme: .Light } }
+    let findings = ui.lint_layout_frame(scene, shell.core.fb, cfg)
+    (move scene, move shell, findings)
+}
+
+priv fn total_canvas_dropped(w: ui.Scene<AppMsg>) -> u64 {
+    let dropped: u64 = 0u64
+    for rec in w.slab.v.decl.canvases {
+        dropped += rec.dropped.to_u64()
+    }
+    dropped
+}
+
+test "compact stats view renders cleanly in dark and light modes with zero layout findings" {
+    let snap = build_demo_snapshot()
+    let s_dark = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: 1, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, "/Users/dev", snap.generated_at_sec)
+    let (w1, _sh1, f1) = step_and_lint(s_dark, false)
+    assert f1.is_empty()
+    assert total_canvas_dropped(w1) == 0u64
+
+    let s_light = AppState.new(snap, UserPrefs { theme_mode: 2, accent_idx: 0, tray_mode: 0, dock_visible: false }, .Light, .Opaque, "/Users/dev", snap.generated_at_sec)
+    s_light.heat_mode = 1
+    let (w2, _sh2, f2) = step_and_lint(s_light, false)
+    assert f2.is_empty()
+    assert total_canvas_dropped(w2) == 0u64
+}
+
+test "compact trend bar and bezier curve modes drop zero canvas strokes or tris" {
+    let snap = build_demo_snapshot()
+    let s_bar = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: 1, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, "/Users/dev", snap.generated_at_sec)
+    s_bar.compact_chart_tab = 1
+    s_bar.trend_mode = 0
+    let (w1, _sh1, f1) = step_and_lint(s_bar, false)
+    assert f1.is_empty()
+    assert total_canvas_dropped(w1) == 0u64
+
+    let s_curve = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: 2, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, "/Users/dev", snap.generated_at_sec)
+    s_curve.compact_chart_tab = 1
+    s_curve.trend_mode = 1
+    s_curve.selected_range = .All
+    let (w2, _sh2, f2) = step_and_lint(s_curve, false)
+    assert f2.is_empty()
+    assert total_canvas_dropped(w2) == 0u64
+}
+
+test "comfy stats view renders cleanly in dark and light modes with zero layout findings" {
+    let snap = build_demo_snapshot()
+    let s_dark = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: 1, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, "/Users/dev", snap.generated_at_sec)
+    s_dark.comfy_mode = true
+    s_dark.trend_mode = 1
+    let (w1, _sh1, f1) = step_and_lint(s_dark, true)
+    assert f1.is_empty()
+    assert total_canvas_dropped(w1) == 0u64
+
+    let s_light = AppState.new(snap, UserPrefs { theme_mode: 2, accent_idx: 3, tray_mode: 0, dock_visible: false }, .Light, .Opaque, "/Users/dev", snap.generated_at_sec)
+    s_light.comfy_mode = true
+    s_light.trend_mode = 0
+    s_light.heat_mode = 1
+    let (w2, _sh2, f2) = step_and_lint(s_light, true)
+    assert f2.is_empty()
+    assert total_canvas_dropped(w2) == 0u64
+}
+
+test "compact and comfy search views render cleanly with Chinese query and preview" {
+    let snap = build_demo_snapshot()
+    let s_c = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: 1, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, "/Users/dev", snap.generated_at_sec)
+    s_c.search_open = true
+    s_c.search_field.set("感觉蛮卡的")
+    s_c.search_result = fallback_search_result(snap, .All, "感觉蛮卡的", .Relevance, SEARCH_HIT_LIMIT)
+    assert s_c.search_result.hits.len() >= 2u64
+    let top = s_c.search_result.hits[0u64].session.clone()
+    s_c.selected_sess_key = top.conv_key.clone()
+    s_c.preview_conv_key = top.conv_key.clone()
+    s_c.preview_open = true
+    s_c.preview_turns = build_demo_preview(top)
+    let (w1, _sh1, f1) = step_and_lint(s_c, false)
+    assert f1.is_empty()
+    assert total_canvas_dropped(w1) == 0u64
+
+    let s_w = s_c.clone()
+    s_w.comfy_mode = true
+    let (w2, _sh2, f2) = step_and_lint(s_w, true)
+    assert f2.is_empty()
+    assert total_canvas_dropped(w2) == 0u64
+}
+
+test "interactive state transitions update source, range, theme, accent, and search cleanly" {
+    let snap = build_demo_snapshot()
+    let state = AppState.new(snap, default_user_prefs(), .Dark, .Opaque, "/Users/dev", snap.generated_at_sec)
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.open<AppMsg>(512u64, COMPACT_W, COMPACT_H)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw_compact_view)
+
+    // Switch source to Codex
+    let _ = on_app_msg(mut state, .SelectSource { src: .Codex }, ui.Cmds.new<AppMsg>())
+    assert state.selected_source is .Codex
+
+    // Switch range to 7d
+    let _ = on_app_msg(mut state, .SelectRange { range: .Days7 }, ui.Cmds.new<AppMsg>())
+    assert state.selected_range is .Days7
+
+    // Toggle theme (dark -> light -> dark)
+    assert state.resolved_dark()
+    let _ = on_app_msg(mut state, .CycleTheme, ui.Cmds.new<AppMsg>())
+    assert !state.resolved_dark()
+    assert state.pending_save_prefs
+    let _ = on_app_msg(mut state, .CycleTheme, ui.Cmds.new<AppMsg>())
+    assert state.resolved_dark()
+
+    // Cycle accent preset
+    let prev_acc = state.prefs.accent_idx
+    let _ = on_app_msg(mut state, .CycleAccent, ui.Cmds.new<AppMsg>())
+    assert state.prefs.accent_idx == (prev_acc + 1) % ACCENT_COUNT
+
+    // Open search via Cmd+K shortcut, step selection, copy resume command, Escape closes search
+    scene.input_with(mut state, ui.Input.Key { key: .Char { ch: 107u32 }, mods: ui.Mods { cmd: true } }, draw_compact_view, on_app_msg)
+    assert state.search_open
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw_compact_view)
+
+    let _ = on_app_msg(mut state, .SelectSource { src: .All }, ui.Cmds.new<AppMsg>())
+    let first_key = state.selected_sess_key.clone()
+    let _ = on_app_msg(mut state, .StepSession { delta: 1 }, ui.Cmds.new<AppMsg>())
+    assert state.selected_sess_key != first_key
+
+    let _ = on_app_msg(mut state, .CopyResumeCmd, ui.Cmds.new<AppMsg>())
+    assert state.pending_copy_text is .Some(_)
+    assert state.toast_text == "已复制恢复命令"
+
+    let _ = on_app_msg(mut state, .TogglePreview, ui.Cmds.new<AppMsg>())
+    assert state.preview_open
+    let _ = on_app_msg(mut state, .EscapePressed, ui.Cmds.new<AppMsg>())
+    assert !state.preview_open && state.search_open
+    let _ = on_app_msg(mut state, .EscapePressed, ui.Cmds.new<AppMsg>())
+    assert !state.search_open
+}

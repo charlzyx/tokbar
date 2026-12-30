@@ -1,0 +1,559 @@
+/// Cmd+K session search view (Compact stacked & Comfy master-detail split pane) for TokBar.
+namespace tokbar
+
+pub const SEARCH_HIT_LIMIT: u64 = 120u64
+
+/// Case-insensitive ASCII substring check used for fast in-memory fallback search.
+priv fn contains_icase(haystack: str, needle_lower: str) -> bool {
+    if needle_lower.is_empty() { return true }
+    let h = std.text.ascii_lower_str(haystack)
+    h.contains(needle_lower)
+}
+
+/// Pure in-memory fallback search over `snap.sessions` when FTS5 index is unavailable or empty.
+pub fn fallback_search_result(
+    snap: Snapshot,
+    src: SourceKey,
+    query: str,
+    sort_mode: SearchSortMode,
+    limit: u64,
+) -> SearchResult {
+    let lim = if limit == 0u64 { SEARCH_HIT_LIMIT } else { limit }
+    let q = query.trim()
+    let ql = std.text.ascii_lower_str(q)
+    let matched: Vec<SearchHit> = []
+
+    for sess in snap.sessions {
+        if !(src is .All) && sess.source != src { continue }
+        if q.is_empty() {
+            matched.push(SearchHit { session: sess.clone(), score: 0.0, match_field: "", match_snippet: "" })
+        } else {
+            let field = ""
+            let snippet = ""
+            let score: f64 = 0.0
+            if contains_icase(sess.title, ql) {
+                field = "title"
+                snippet = sess.title.clone()
+                score = 10.0
+            } else if contains_icase(sess.preview, ql) {
+                field = "user"
+                snippet = sess.preview.clone()
+                score = 8.0
+            } else if contains_icase(sess.cwd, ql) {
+                field = "cwd"
+                snippet = sess.cwd.clone()
+                score = 6.0
+            } else if contains_icase(sess.model, ql) || contains_icase(sess.session_id, ql) || contains_icase(sess.source.label(), ql) {
+                field = "meta"
+                snippet = if !sess.model.is_empty() { sess.model.clone() } else { sess.session_id.clone() }
+                score = 4.0
+            }
+            if score > 0.0 {
+                matched.push(SearchHit {
+                    session: sess.clone()
+                    score
+                    match_field: field
+                    match_snippet: snippet
+                })
+            }
+        }
+    }
+
+    match sort_mode {
+        .Tokens => {
+            matched.sort_by(|a: SearchHit, b: SearchHit| -> std.Ordering {
+                if a.session.total_tokens > b.session.total_tokens { .Less }
+                else if a.session.total_tokens < b.session.total_tokens { .Greater }
+                else if a.session.last_ts > b.session.last_ts { .Less }
+                else if a.session.last_ts < b.session.last_ts { .Greater }
+                else { .Equal }
+            })
+        }
+        .Recent => {
+            matched.sort_by(|a: SearchHit, b: SearchHit| -> std.Ordering {
+                if a.session.last_ts > b.session.last_ts { .Less }
+                else if a.session.last_ts < b.session.last_ts { .Greater }
+                else { .Equal }
+            })
+        }
+        .Relevance => {
+            if !q.is_empty() {
+                matched.sort_by(|a: SearchHit, b: SearchHit| -> std.Ordering {
+                    if a.score > b.score { .Less }
+                    else if a.score < b.score { .Greater }
+                    else if a.session.last_ts > b.session.last_ts { .Less }
+                    else if a.session.last_ts < b.session.last_ts { .Greater }
+                    else { .Equal }
+                })
+            }
+        }
+    }
+
+    let total_matched = matched.len().to_i64()
+    let hits = if matched.len() > lim { matched.slice(0u64, lim) } else { matched }
+    SearchResult {
+        hits
+        total_matched
+        indexed_bodies: 0
+        total_docs: snap.sessions.len().to_i64()
+    }
+}
+
+/// Resolves the currently selected session from `hits` (defaulting to `hits[0]` if key not found).
+pub fn active_session_from_hits(hits: [SearchHit], selected_key: str) -> Option<SessionInfo> {
+    if hits.len() == 0u64 { return .None }
+    if !selected_key.is_empty() {
+        for h in hits {
+            if h.session.conv_key == selected_key {
+                return .Some(h.session.clone())
+            }
+        }
+    }
+    .Some(hits[0u64].session.clone())
+}
+
+priv fn match_field_badge(field: str, p: ThemePalette) -> (str, ui.Color) {
+    match field {
+        "user" => ("提问", p.accent_text)
+        "agent" | "assistant" => ("回复", col_cache_read())
+        "title" => ("标题", p.text_muted)
+        "cwd" => ("路径", col_total_only())
+        _ => ("匹配", p.text_muted)
+    }
+}
+
+/// Draws a single clickable search hit row.
+priv fn draw_search_hit_row(
+    mut v: ui.View<AppMsg>,
+    ix: u64,
+    hit: SearchHit,
+    selected: bool,
+    home: str,
+    now_sec: i64,
+    p: ThemePalette,
+    title_cols: u64,
+    sub_cols: u64,
+) {
+    let sess = hit.session
+    let dot_col = source_color(sess.source)
+    let title = truncate_display(sess.display_title(home), title_cols)
+    let tok_str = format_tokens(sess.total_tokens)
+    let rel = format_rel_time(sess.last_ts, now_sec)
+    let sub_right = if rel.is_empty() { "${sess.responses}轮" } else { "${sess.responses}轮 · $rel" }
+
+    let row_bg = if selected { p.accent_soft } else { ui.Color.clear() }
+    let row_bd = if selected { p.accent_soft_border } else { ui.Color.clear() }
+    let st_row = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 7.0)
+        radius: 10.0
+        corners: ui.CornerShape.Rounded
+        border_w: 1.0
+        bg: .Some(row_bg)
+        hover_bg: .Some(if selected { p.accent_soft } else { p.ghost_hover })
+        pressed_bg: .Some(p.accent.with_alpha(0.24))
+        border: .Some(row_bd)
+    })
+    let st_dot = v.style(ui.Style { radius: 3.0, corners: ui.CornerShape.Circle, bg: .Some(dot_col) })
+    let st_title = v.style(style_text(p.text, font_ui(12.5, ui.FACE_MEDIUM)))
+    let st_tok = v.style(style_text(p.text, font_num(11.5, ui.FACE_SEMIBOLD)))
+    let st_src = v.style(style_text(dot_col, font_ui(10.5, ui.FACE_SEMIBOLD)))
+    let st_sub = v.style(style_text(p.text_muted, font_ui(11.0, ui.FACE_REGULAR)))
+    let st_meta = v.style(style_text(p.text_muted, font_num(10.5, ui.FACE_REGULAR)))
+
+    let has_snip = !hit.match_snippet.is_empty()
+    let raw_sub = if has_snip {
+        collapse_whitespace(hit.match_snippet)
+    } else {
+        let cwd = sess.short_cwd(home)
+        if !cwd.is_empty() && !sess.model.is_empty() {
+            "$cwd · ${sess.model}"
+        } else if !cwd.is_empty() {
+            cwd
+        } else if !sess.model.is_empty() {
+            sess.model.clone()
+        } else {
+            sess.session_id.clone()
+        }
+    }
+    let sub_text = truncate_display(raw_sub, sub_cols)
+
+    let conv_key = sess.conv_key.clone()
+    v.col_at("hit", ix, ui.Box { style: st_row, w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        // Line 1: Source dot + display title + token count
+        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.rect("dot", ui.Box { style: st_dot, w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 } })
+            v.text_box("title", title, .Fill, .Hug, st_title)
+            v.text_box("tok", tok_str, .Hug, .Hug, st_tok)
+        }
+        // Line 2: Source label + match field tag (if snippet) + snippet/CWD + turns & rel time
+        v.row("bot", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            v.text_box("src", sess.source.label(), .Hug, .Hug, st_src)
+            if has_snip {
+                let (tag_lbl, tag_col) = match_field_badge(hit.match_field, p)
+                let st_badge = v.style(ui.Style {
+                    pad: ui.Insets.xy(5.0, 1.5)
+                    radius: 4.0
+                    bg: .Some(tag_col.with_alpha(0.16))
+                })
+                let st_btxt = v.style(style_text(tag_col, font_ui(9.5, ui.FACE_SEMIBOLD)))
+                v.row("tag", ui.Box { style: st_badge, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                    v.text("t", tag_lbl, st_btxt)
+                }
+            }
+            v.text_box("sub", sub_text, .Fill, .Hug, st_sub)
+            v.text_box("rt", sub_right, .Hug, .Hug, st_meta)
+        }
+    }
+    v.on_click(AppMsg.SelectSession { conv_key })
+}
+
+/// Draws the on-demand conversation preview turns + action dock for the selected session.
+priv fn draw_preview_body(
+    state: AppState,
+    mut v: ui.View<AppMsg>,
+    sess: SessionInfo,
+    p: ThemePalette,
+    comfy: bool,
+    wrap_cols: u64,
+) {
+    let st_muted = v.style(style_text(p.text_muted, font_ui(11.5, ui.FACE_REGULAR)))
+    let st_turn_txt = v.style(style_text(p.text, font_ui(11.5, ui.FACE_REGULAR)))
+
+    if state.preview_loading {
+        v.text("loading", "正在加载对话预览…", st_muted)
+        return
+    }
+    if state.preview_turns.is_empty() {
+        let fallback_hint = if !sess.preview.is_empty() {
+            truncate_display(collapse_whitespace(sess.preview), wrap_cols * 2u64)
+        } else {
+            "暂无正文预览，按 Enter 可直接复制恢复命令"
+        }
+        v.text_box("empty_prev", fallback_hint, .Fill, .Hug, st_muted)
+        return
+    }
+
+    let scroll_h: ui.Sizing = if comfy { .Fill } else { .Fixed { pt: 134.0 } }
+    v.scroll("preview_scroll", ui.Box { w: .Fill, h: scroll_h, gap: 6.0 }) { mut v =>
+        let n = state.preview_turns.len()
+        for i in 0u64..n {
+            let turn = state.preview_turns[i]
+            let is_user = turn.role == "user" || turn.role == "用户"
+            let role_lbl = if is_user { "用户" } else { "助手" }
+            let role_col = if is_user { p.accent_text } else { col_cache_read() }
+            let st_rbox = v.style(ui.Style {
+                pad: ui.Insets.xy(6.0, 2.0)
+                radius: 5.0
+                bg: .Some(role_col.with_alpha(0.18))
+            })
+            let st_rlbl = v.style(style_text(role_col, font_ui(10.0, ui.FACE_SEMIBOLD)))
+            let st_bubble = v.style(ui.Style {
+                pad: ui.Insets.xy(9.0, 5.5)
+                radius: 9.0
+                bg: .Some(if is_user { p.accent.with_alpha(0.11) } else { p.pill_track })
+            })
+            let clean = truncate_display(collapse_whitespace(turn.text), wrap_cols * 5u64)
+            v.col_at("turn", i, ui.Box { style: st_bubble, w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.row("rh", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.row("rb", ui.Box { style: st_rbox, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                        v.text("rl", role_lbl, st_rlbl)
+                    }
+                }
+                v.text_box("txt", clean, .Fill, .Hug, st_turn_txt)
+            }
+        }
+    }
+}
+
+/// Draws the action dock (resume command preview + Copy Resume / Copy ID / Open Dir / Toggle Preview).
+priv fn draw_action_dock(
+    state: AppState,
+    mut v: ui.View<AppMsg>,
+    sess: SessionInfo,
+    p: ThemePalette,
+    comfy: bool,
+    cmd_cols: u64,
+) {
+    let st_dock = v.style(style_plate(p, ui.Insets.xy(10.0, 8.0), 12.0))
+    let st_cmd = v.style(style_text(p.text_muted, font_num(10.5, ui.FACE_REGULAR)))
+    let st_primary = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 5.0)
+        radius: 13.0
+        corners: ui.CornerShape.Capsule
+        bg: .Some(p.accent)
+        hover_bg: .Some(p.accent_hover)
+        pressed_bg: .Some(p.accent_pressed)
+        color: .Some(p.text_on_accent)
+        font: font_ui_aligned(11.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+        text_align: .Some(ui.TextAlign.Center)
+    })
+    let st_sec = v.style(ui.Style {
+        pad: ui.Insets.xy(9.0, 5.0)
+        radius: 13.0
+        corners: ui.CornerShape.Capsule
+        bg: .Some(p.pill_track)
+        hover_bg: .Some(p.ghost_hover)
+        pressed_bg: .Some(p.ghost_pressed)
+        color: .Some(p.text)
+        font: font_ui_aligned(11.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
+        text_align: .Some(ui.TextAlign.Center)
+    })
+    let prev_active = state.preview_open && !comfy
+    let st_prev = v.style(ui.Style {
+        pad: ui.Insets.xy(9.0, 5.0)
+        radius: 13.0
+        corners: ui.CornerShape.Capsule
+        bg: .Some(if prev_active { p.accent_soft } else { p.pill_track })
+        hover_bg: .Some(if prev_active { p.accent.with_alpha(0.28) } else { p.ghost_hover })
+        pressed_bg: .Some(p.ghost_pressed)
+        color: .Some(if prev_active { p.accent_text } else { p.text })
+        font: font_ui_aligned(11.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
+        text_align: .Some(ui.TextAlign.Center)
+    })
+
+    let resume_cmd = truncate_display(sess.resume_command(), cmd_cols)
+    let has_cwd = !sess.cwd.trim().is_empty()
+
+    v.col("action_dock", ui.Box { style: st_dock, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        if !resume_cmd.is_empty() {
+            v.text_box("cmd_preview", resume_cmd, .Fill, .Hug, st_cmd)
+        }
+        v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.button_box("copy_cmd", "复制恢复命令", .Fill, .Fixed { pt: 26.0 }, st_primary, AppMsg.CopyResumeCmd)
+            v.button_box("copy_id", "复制 ID", .Hug, .Fixed { pt: 26.0 }, st_sec, AppMsg.CopySessionId)
+            if has_cwd {
+                v.button_box("open_dir", "打开目录", .Hug, .Fixed { pt: 26.0 }, st_sec, AppMsg.OpenSessionDir)
+            }
+            if !comfy {
+                let plbl = if state.preview_open { "收起" } else { "预览" }
+                v.button_box("toggle_prev", plbl, .Hug, .Fixed { pt: 26.0 }, st_prev, AppMsg.TogglePreview)
+            }
+        }
+    }
+}
+
+/// Renders the full Cmd+K Session Search view (Compact vertical layout OR Comfy Master-Detail split).
+pub fn draw_search_view(
+    state: AppState,
+    mut v: ui.View<AppMsg>,
+    p: ThemePalette,
+    comfy: bool,
+    content_w: f32,
+) {
+    let st_bar = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 5.0)
+        radius: 13.0
+        corners: ui.CornerShape.Squircle
+        border_w: 1.0
+        bg: .Some(p.search_bg)
+        border: .Some(p.search_border)
+        glass: ui.Glass.Surface
+        glass_rim: .Some(p.glass_rim)
+    })
+    let st_field = v.style(ui.Style {
+        pad: ui.Insets.xy(4.0, 4.0)
+        bg: .Some(ui.Color.clear())
+        color: .Some(p.text)
+        caret_ink: .Some(p.accent)
+        font: font_ui(if comfy { 14.0 } else { 13.5 }, ui.FACE_REGULAR)
+    })
+    let st_clear = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 3.0)
+        radius: 11.0
+        corners: ui.CornerShape.Capsule
+        bg: .Some(p.pill_track)
+        hover_bg: .Some(p.ghost_hover)
+        color: .Some(p.text_muted)
+        hover_color: .Some(p.text)
+        font: font_ui_aligned(11.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
+        text_align: .Some(ui.TextAlign.Center)
+    })
+    let st_track = v.style(style_pill_track(p))
+    let st_count = v.style(style_text(p.text_muted, font_num(11.0, ui.FACE_REGULAR)))
+    let st_badge_idx = v.style(ui.Style {
+        pad: ui.Insets.xy(7.0, 2.0)
+        radius: 10.0
+        corners: ui.CornerShape.Capsule
+        bg: .Some(p.accent_soft)
+    })
+    let st_badge_txt = v.style(style_text(p.accent_text, font_num(10.5, ui.FACE_MEDIUM)))
+    let st_plate = v.style(style_plate(p, ui.Insets.all(6.0), 14.0))
+    let st_card_title = v.style(style_text(p.text, font_ui(12.5, ui.FACE_SEMIBOLD)))
+    let st_empty = v.style(style_text(p.text_muted, font_ui(13.0, ui.FACE_REGULAR)))
+
+    let query_non_empty = !state.search_field.value.is_empty()
+    let mag_tint = ui.IconTint.Color { color: if query_non_empty { p.accent_text } else { p.text_muted } }
+
+    v.col("search_root", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
+        // Global search navigation shortcuts (when focus is outside text field)
+        v.key(.Up, ui.Mods {}, AppMsg.StepSession { delta: -1 })
+        v.key(.Down, ui.Mods {}, AppMsg.StepSession { delta: 1 })
+        v.key(.Enter, ui.Mods {}, AppMsg.CopyResumeCmd)
+        v.key(.Space, ui.Mods {}, AppMsg.TogglePreview)
+        v.key(.Escape, ui.Mods {}, AppMsg.EscapePressed)
+
+        // 1. Top Search Bar: Magnifying Glass + IME TextField + Clear + Sort Segmented Control
+        v.row("search_bar", ui.Box { style: st_bar, w: .Fill, h: .Fixed { pt: if comfy { 44.0 } else { 40.0 } }, gap: 7.0, align: .Center }) { mut v =>
+            v.system_symbol("mag", "magnifyingglass", 18.0, 14.0, ui.FACE_MEDIUM, mag_tint)
+
+            let fspec = ui.FieldSpec {
+                w: .Fill
+                h: .Fixed { pt: 28.0 }
+                style: st_field
+            }
+            v.text_field("search_input", "搜索对话、标题或目录…", state.search_field, fspec, |move change| {
+                AppMsg.SearchFieldEdit { change }
+            })
+            v.on_key(.Up, ui.Mods {}, AppMsg.StepSession { delta: -1 })
+            v.on_key(.Down, ui.Mods {}, AppMsg.StepSession { delta: 1 })
+            v.on_key(.Enter, ui.Mods {}, AppMsg.CopyResumeCmd)
+            v.on_key(.Escape, ui.Mods {}, AppMsg.EscapePressed)
+
+            if query_non_empty {
+                v.button_box("clear_q", "清空", .Hug, .Fixed { pt: 22.0 }, st_clear, AppMsg.ClearSearch)
+            }
+
+            // Sort segmented control: 相关 / 最近 / 用量
+            v.row("sort_seg", ui.Box { style: st_track, w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                let st_rel = v.style(style_pill_btn(p, state.search_sort is .Relevance, 7.0, 3.0, 11.0))
+                let st_rec = v.style(style_pill_btn(p, state.search_sort is .Recent, 7.0, 3.0, 11.0))
+                let st_tok = v.style(style_pill_btn(p, state.search_sort is .Tokens, 7.0, 3.0, 11.0))
+                v.button_box("s_rel", "相关", .Hug, .Fixed { pt: 22.0 }, st_rel, AppMsg.SetSearchSort { mode: .Relevance })
+                v.button_box("s_rec", "最近", .Hug, .Fixed { pt: 22.0 }, st_rec, AppMsg.SetSearchSort { mode: .Recent })
+                v.button_box("s_tok", "用量", .Hug, .Fixed { pt: 22.0 }, st_tok, AppMsg.SetSearchSort { mode: .Tokens })
+            }
+        }
+
+        // 2. Result Count & Keyboard Hint / Index Progress Row
+        let res = state.search_result
+        let count_str = if !(state.selected_source is .All) {
+            "${state.selected_source.label()} · ${format_number(res.total_matched)} / ${format_number(res.total_docs)}"
+        } else {
+            "${format_number(res.total_matched)} / ${format_number(res.total_docs)}"
+        }
+        v.row("count_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            v.text_box("cnt", count_str, .Hug, .Hug, st_count)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            if !state.index_status.is_empty() {
+                v.row("idx_badge", ui.Box { style: st_badge_idx, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                    v.text("it", state.index_status, st_badge_txt)
+                }
+            } else {
+                let hint = if comfy { "Enter 复制 · ↑↓ 切换 · Esc 返回" } else { "Enter 复制 · ↑↓ 切换 · Space 预览 · Esc 返回" }
+                v.text_box("hint", hint, .Hug, .Hug, st_count)
+            }
+        }
+
+        let active_opt = active_session_from_hits(res.hits.view_of(), state.selected_sess_key)
+        let active_key = match active_opt {
+            .Some(s) => s.conv_key.clone()
+            .None => ""
+        }
+
+        if comfy {
+            // ======================== COMFY MASTER-DETAIL SPLIT PANE ========================
+            let left_w = std.num.max<f32>(320.0, (content_w - 10.0) * 0.48)
+            v.row("split", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                // Left Pane: Scrollable Hit List
+                v.col("hit_pane", ui.Box { style: st_plate, w: .Fixed { pt: left_w }, h: .Fill }) { mut v =>
+                    if res.hits.is_empty() {
+                        v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.text("et", "无匹配会话", st_empty)
+                        }
+                    } else {
+                        v.scroll("hit_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                            let lim = std.num.min<u64>(res.hits.len(), 60u64)
+                            for i in 0u64..lim {
+                                let h = res.hits[i]
+                                let sel = h.session.conv_key == active_key
+                                draw_search_hit_row(mut v, i, h, sel, state.home_dir, state.now_sec, p, 38u64, 30u64)
+                            }
+                        }
+                    }
+                }
+
+                // Right Pane: Live Session Preview + Metadata + Action Dock
+                v.col("detail_pane", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                    match active_opt {
+                        .None => {
+                            v.col("no_sel", ui.Box { style: st_plate, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                v.text("nt", "选择一条会话以查看对话详情", st_empty)
+                            }
+                        }
+                        .Some(sess) => {
+                            let st_prev_plate = v.style(style_plate(p, ui.Insets.xy(12.0, 10.0), 14.0))
+                            let st_meta = v.style(style_text(p.text_muted, font_num(11.0, ui.FACE_REGULAR)))
+                            let st_src_pill = v.style(ui.Style {
+                                pad: ui.Insets.xy(7.0, 2.0)
+                                radius: 8.0
+                                bg: .Some(source_color(sess.source).with_alpha(0.16))
+                            })
+                            let st_src_txt = v.style(style_text(source_color(sess.source), font_ui(10.5, ui.FACE_SEMIBOLD)))
+                            let st_div = v.style(ui.Style { bg: .Some(p.hairline) })
+
+                            v.col("preview_card", ui.Box { style: st_prev_plate, w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
+                                v.row("phdr", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                                    v.row("sp", ui.Box { style: st_src_pill, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                                        v.text("st", sess.source.label(), st_src_txt)
+                                    }
+                                    let dtitle = truncate_display(sess.display_title(state.home_dir), 42u64)
+                                    v.text_box("dt", dtitle, .Fill, .Hug, st_card_title)
+                                }
+                                let hit_str = if sess.input + sess.cache_read > 0 {
+                                    " · 命中 ${format_percent(sess.cache_hit_rate())}"
+                                } else { "" }
+                                let m_line = "${format_tokens(sess.total_tokens)} tokens · ${sess.responses} 轮$hit_str · ${sess.model}"
+                                v.text_box("meta_line", truncate_display(m_line, 64u64), .Fill, .Hug, st_meta)
+                                if !sess.cwd.is_empty() {
+                                    let cwd_s = truncate_display(sess.short_cwd(state.home_dir), 64u64)
+                                    v.text_box("cwd_line", cwd_s, .Fill, .Hug, st_meta)
+                                }
+                                v.rect("div", ui.Box { style: st_div, w: .Fill, h: .Fixed { pt: 1.0 } })
+                                draw_preview_body(state, mut v, sess, p, true, 56u64)
+                            }
+
+                            draw_action_dock(state, mut v, sess, p, true, 54u64)
+                        }
+                    }
+                }
+            }
+        } else {
+            // ======================== COMPACT STACKED SEARCH VIEW ========================
+            v.col("hit_plate", ui.Box { style: st_plate, w: .Fill, h: .Fill }) { mut v =>
+                if res.hits.is_empty() {
+                    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.text("et", "无匹配会话", st_empty)
+                    }
+                } else {
+                    v.scroll("hit_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.5 }) { mut v =>
+                        let lim = std.num.min<u64>(res.hits.len(), 50u64)
+                        for i in 0u64..lim {
+                            let h = res.hits[i]
+                            let sel = h.session.conv_key == active_key
+                            draw_search_hit_row(mut v, i, h, sel, state.home_dir, state.now_sec, p, 34u64, 24u64)
+                        }
+                    }
+                }
+            }
+
+            if state.preview_open {
+                if active_opt is .Some(sess) {
+                    let st_prev = v.style(style_plate(p, ui.Insets.xy(10.0, 8.0), 13.0))
+                    let st_close = v.style(style_ghost_btn(p, false, 7.0, 2.0, 11.0))
+                    v.col("prev_drawer", ui.Box { style: st_prev, w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                        v.row("ph", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            v.text("pt", "对话预览", st_card_title)
+                            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                            v.button_box("cl", "收起", .Hug, .Fixed { pt: 22.0 }, st_close, AppMsg.ClosePreview)
+                        }
+                        draw_preview_body(state, mut v, sess, p, false, 40u64)
+                    }
+                }
+            }
+
+            if active_opt is .Some(sess) {
+                draw_action_dock(state, mut v, sess, p, false, 48u64)
+            }
+        }
+    }
+}
