@@ -544,12 +544,6 @@ pub fn parse_fts_query(query: str) -> ParsedFTSQuery {
     }
 }
 
-/// Builds a safe SQLite FTS5 MATCH expression supporting multi-term AND, quoted phrases,
-/// CJK bigrams + 1-char CJK prefix, CamelCase splitting, and ASCII prefix `*` matching.
-pub fn build_fts_query(query: str) -> str {
-    parse_fts_query(query).fts_expr
-}
-
 /// Truncates `s` to at most `max_bytes` bytes on a valid UTF-8 character boundary.
 pub fn trim_utf8_prefix(s: str, max_bytes: u64) -> str {
     if s.len() <= max_bytes { return s.clone() }
@@ -821,16 +815,6 @@ pub fn extract_snippet_window(text: str, byte_idx: u64, max_chars: u64) -> str {
     if snip.is_empty() { return "" }
     let out = if prefix_dots { "…$snip" } else { snip }
     if end_byte < text.len() { "$out…" } else { out }
-}
-
-/// Finds the best matching span in `text` for `query` and returns a compact excerpt.
-pub fn build_match_snippet(text: str, query: str, max_chars: u64) -> str {
-    if text.is_empty() || max_chars == 0u64 { return "" }
-    let parsed = parse_fts_query(query)
-    if find_earliest_term_byte(text, parsed.raw_terms.view_of()) is .Some(idx) {
-        return extract_snippet_window(text, idx, max_chars)
-    }
-    truncate_chars(collapse_whitespace(text), max_chars)
 }
 
 /// Grouped text fields of a search hit for prioritized snippet extraction.

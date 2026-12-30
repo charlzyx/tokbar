@@ -2,6 +2,7 @@
 dist/
 site/releases/
 /.mygo/
+/.blood/
 /.agents/
 .wrangler/
 .DS_Store

@@ -9,6 +9,26 @@ priv fn now_epoch_sec() -> i64 needs { std.sys.Clock } {
     std.time.wall_ns() / 1_000_000_000
 }
 
+priv fn local_tz_offset_sec(now_sec: i64) -> i64 needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: now_sec * 1_000_000_000 }
+    let u = std.time.utc(ts)
+    let l = match try std.time.local(ts) {
+        .Ok(dt) => dt
+        .Err(_) => return 0
+    }
+    let u_days = std.time.days_from_civil(u.date)
+    let l_days = std.time.days_from_civil(l.date)
+    let uh: u8 = u.time.hour
+    let um: u8 = u.time.minute
+    let us: u8 = u.time.second
+    let lh: u8 = l.time.hour
+    let lm: u8 = l.time.minute
+    let ls: u8 = l.time.second
+    let u_sec = u_days * 86400 + uh.to_i64() * 3600 + um.to_i64() * 60 + us.to_i64()
+    let l_sec = l_days * 86400 + lh.to_i64() * 3600 + lm.to_i64() * 60 + ls.to_i64()
+    l_sec - u_sec
+}
+
 priv fn resolve_home_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var("HOME") ?? ""
 }
@@ -205,20 +225,24 @@ priv fn run_screenshots(dir: str, live_data: bool, home: str) -> u8 needs { std.
     }
     let eff_home = if live_data { home } else { "/Users/dev" }
     let eff_now = if live_data { now_sec } else { snap.generated_at_sec }
+    let tz_off = if live_data { local_tz_offset_sec(now_sec) } else { 0 }
     let all_ok = true
 
     // 1. Compact Dark (Stats Heatmap)
     let s1 = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, eff_home, eff_now)
+    s1.local_tz_offset_sec = tz_off
     s1.comfy_mode = false
     all_ok = capture_one_screenshot(s1, false, "$dir/compact_dark.png") && all_ok
 
     // 2. Compact Light (Stats Heatmap)
     let s2 = AppState.new(snap, UserPrefs { theme_mode: 2, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Light, .Opaque, eff_home, eff_now)
+    s2.local_tz_offset_sec = tz_off
     s2.comfy_mode = false
     all_ok = capture_one_screenshot(s2, false, "$dir/compact_light.png") && all_ok
 
     // 3. Compact Dark (Trend Curve Mode)
     let s2b = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, eff_home, eff_now)
+    s2b.local_tz_offset_sec = tz_off
     s2b.comfy_mode = false
     s2b.compact_chart_tab = 1
     s2b.trend_mode = 1
@@ -227,42 +251,69 @@ priv fn run_screenshots(dir: str, live_data: bool, home: str) -> u8 needs { std.
 
     // 4. Comfy Dark (2-Column Stats: Heatmap + Curve Trend)
     let s3 = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, eff_home, eff_now)
+    s3.local_tz_offset_sec = tz_off
     s3.comfy_mode = true
     s3.trend_mode = 1
     all_ok = capture_one_screenshot(s3, true, "$dir/comfy_dark.png") && all_ok
 
     // 5. Comfy Light (2-Column Stats: Heatmap + Stacked Bars)
     let s4 = AppState.new(snap, UserPrefs { theme_mode: 2, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Light, .Opaque, eff_home, eff_now)
+    s4.local_tz_offset_sec = tz_off
     s4.comfy_mode = true
     s4.trend_mode = 0
     all_ok = capture_one_screenshot(s4, true, "$dir/comfy_light.png") && all_ok
 
+    let live_search_res = if live_data {
+        let out_r = SearchResult {}
+        let ok_r = false
+        match try open_search_index(default_search_index_path(home)) {
+            .Ok(idx) => {
+                let agy_dirs = default_agy_dirs(home)
+                match try idx.sync_snapshot(snap, agy_dirs.view_of()) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+                if (try idx.search("感觉蛮卡的", .All, .Relevance, SEARCH_HIT_LIMIT, 0u64)) is .Ok(r) {
+                    out_r = r
+                    ok_r = true
+                }
+                SearchIndex.close(move idx)
+            }
+            .Err(_) => ()
+        }
+        if ok_r { out_r } else { fallback_search_result(snap, .All, "感觉蛮卡的", .Relevance, SEARCH_HIT_LIMIT) }
+    } else {
+        fallback_search_result(snap, .All, "感觉蛮卡的", .Relevance, SEARCH_HIT_LIMIT)
+    }
+
     // 6. Compact Dark Search ("感觉蛮卡的" + preview drawer open)
     let s5 = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, eff_home, eff_now)
+    s5.local_tz_offset_sec = tz_off
     s5.comfy_mode = false
     s5.search_open = true
     s5.search_field.set("感觉蛮卡的")
-    s5.search_result = fallback_search_result(snap, .All, "感觉蛮卡的", .Relevance, SEARCH_HIT_LIMIT)
+    s5.search_result = live_search_res.clone()
     if s5.search_result.hits.len() > 0u64 {
         let top_sess = s5.search_result.hits[0u64].session.clone()
         s5.selected_sess_key = top_sess.conv_key.clone()
         s5.preview_conv_key = top_sess.conv_key.clone()
         s5.preview_open = true
-        s5.preview_turns = build_demo_preview(top_sess)
+        s5.preview_turns = if live_data { load_session_preview(top_sess, 6u64) } else { build_demo_preview(top_sess) }
     }
     all_ok = capture_one_screenshot(s5, false, "$dir/compact_search_dark.png") && all_ok
 
     // 7. Comfy Dark Search Master-Detail ("感觉蛮卡的")
     let s6 = AppState.new(snap, UserPrefs { theme_mode: 1, accent_idx: DEFAULT_ACCENT_IDX, tray_mode: 0, dock_visible: false }, .Dark, .Opaque, eff_home, eff_now)
+    s6.local_tz_offset_sec = tz_off
     s6.comfy_mode = true
     s6.search_open = true
     s6.search_field.set("感觉蛮卡的")
-    s6.search_result = fallback_search_result(snap, .All, "感觉蛮卡的", .Relevance, SEARCH_HIT_LIMIT)
+    s6.search_result = live_search_res
     if s6.search_result.hits.len() > 0u64 {
         let top_sess = s6.search_result.hits[0u64].session.clone()
         s6.selected_sess_key = top_sess.conv_key.clone()
         s6.preview_conv_key = top_sess.conv_key.clone()
-        s6.preview_turns = build_demo_preview(top_sess)
+        s6.preview_turns = if live_data { load_session_preview(top_sess, 8u64) } else { build_demo_preview(top_sess) }
     }
     all_ok = capture_one_screenshot(s6, true, "$dir/comfy_search_dark.png") && all_ok
 
@@ -321,15 +372,13 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
     let dock_light = resolve_resource("icon-dock-light.png")
     let dock_dark = resolve_resource("icon-dock-dark.png")
 
-    let wake_fd = tray_init(tray_icon)
-    defer tray_shutdown()
-
     let init_app = if sys_dark { Appearance.Dark } else { Appearance.Light }
     let state = AppState.new(Snapshot {}, prefs, init_app, .Glass, home, now_s)
+    state.local_tz_offset_sec = local_tz_offset_sec(now_s)
     state.scanning = true
     let init_dark = state.resolved_dark()
 
-    // Open borderless macOS 26 Liquid Glass Compact FloatingPanel (starts hidden).
+    // Open borderless macOS 26 Liquid Glass Compact FloatingPanel FIRST (initializes NSApp), hidden.
     let compact_mode = ui.SurfaceMode.FloatingPanel {
         start_hidden: true
         focus: .Activating
@@ -351,6 +400,9 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
     if prefs.dock_visible {
         set_app_dock_icon(init_dark, dock_light, dock_dark)
     }
+
+    let wake_fd = tray_init(tray_icon)
+    defer tray_shutdown()
     tray_sync_menu(prefs)
     tray_set_title(" …")
     tray_set_tooltip("TokBar — 正在扫描本地 AI 工具 Token 用量…")
@@ -372,6 +424,7 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
 
     let compact_visible = false
     let comfy_visible = false
+    let last_compact_open_ns: i64 = 0
     let last_scan_sec: i64 = 0
     let bg_in_flight: i64 = 1
     let search_seq: u64 = 0u64
@@ -564,6 +617,7 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                             compact_scene.invalidate()
                             compact_win.set_visible(true)
                             compact_visible = true
+                            last_compact_open_ns = std.time.wall_ns()
                             if last_scan_sec == 0 || (state.now_sec - last_scan_sec) >= 30 {
                                 state.scanning = true
                                 bg_in_flight += 1
@@ -590,6 +644,7 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                             compact_scene.invalidate()
                             compact_win.set_visible(true)
                             compact_visible = true
+                            last_compact_open_ns = std.time.wall_ns()
                         }
                     }
                     .Refresh => {
@@ -624,7 +679,8 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                     }
                     .OutsideClick => {
                         tray_drained = true
-                        if compact_visible {
+                        let open_elapsed = std.time.wall_ns() - last_compact_open_ns
+                        if compact_visible && open_elapsed >= 250_000_000 {
                             compact_win.set_visible(false)
                             compact_visible = false
                             state.preview_open = false

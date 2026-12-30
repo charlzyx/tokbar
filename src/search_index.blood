@@ -232,7 +232,7 @@ priv fn session_body_stamp(s: SessionInfo) -> str needs { std.sys.Fs } {
                 return "${s.source_mtime_nano}:${s.source_size}"
             }
             if !s.source_path.is_empty() {
-                if stat_plain_file(s.source_path) is .Some((mt, sz)) {
+                if stat_file_mtime_size(s.source_path) is .Some((mt, sz)) {
                     return "$mt:$sz"
                 }
             }
@@ -283,7 +283,7 @@ priv fn collect_agy_summary_dbs(agy_dirs: [str]) -> Vec<str> needs { std.sys.Fs 
         cands.push(std.path.join(dir, "conversation_summaries.db"))
         for db_path in cands {
             if seen.insert(db_path.clone()) {
-                if stat_plain_file(db_path) is .Some(_) {
+                if stat_file_mtime_size(db_path) is .Some(_) {
                     out.push(db_path.clone())
                 }
             }
@@ -802,7 +802,7 @@ pub fn SearchIndex.sync_snapshot(mut idx: SearchIndex, snap: Snapshot, agy_dirs:
                 || (!has_fts && (!s.title.is_empty() || !s.preview.is_empty() || now_unix - s.last_ts < 86400)))
         if check_tr {
             let cand_tr = agy_transcript_path(s.source_path, s.session_id)
-            if stat_plain_file(cand_tr) is .Some((mt, sz)) {
+            if stat_file_mtime_size(cand_tr) is .Some((mt, sz)) {
                 if sz > 0 {
                     tr_path = cand_tr
                     tr_mtime = mt

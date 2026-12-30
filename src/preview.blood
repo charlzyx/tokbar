@@ -8,12 +8,6 @@ priv const MAX_JSON_FILE_BYTES: u64 = 16_777_216u64
 priv const ZSTD_MAX_DECODE_WINDOW: u64 = 8_388_608u64
 priv const ZSTD_MAX_DECODE_OUT: u64 = 536_870_912u64
 
-fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
-    if needle.len == 0u64 { return true }
-    if hay.len < needle.len { return false }
-    std.bytes.find(hay, 0u64, hay.len, needle) < hay.len
-}
-
 fn hash64_str(s: str) -> u64 {
     let h = std.hash.Xxh64.new(0u64)
     let raw = std.bytes.of_str(s)
@@ -140,7 +134,7 @@ fn row_blob(row: view bsqlite.OutRow, col: u64) -> Vec<u8> {
     }
 }
 
-fn stat_plain_file(path: str) -> Option<(i64, i64)> needs { std.sys.Fs } {
+fn stat_file_mtime_size(path: str) -> Option<(i64, i64)> needs { std.sys.Fs } {
     if path.is_empty() { return .None }
     match (try std.sys.Fs.stat(path)).ok() {
         .Some(st) => {
@@ -152,10 +146,10 @@ fn stat_plain_file(path: str) -> Option<(i64, i64)> needs { std.sys.Fs } {
 }
 
 fn stat_db_stamp(db_path: str) -> Option<FileStamp> needs { std.sys.Fs } {
-    let .Some((mt, sz)) = stat_plain_file(db_path) else { return .None }
+    let .Some((mt, sz)) = stat_file_mtime_size(db_path) else { return .None }
     let wal_mt = 0
     let wal_sz = 0
-    if stat_plain_file("$db_path-wal") is .Some((wm, ws)) {
+    if stat_file_mtime_size("$db_path-wal") is .Some((wm, ws)) {
         wal_mt = wm
         wal_sz = ws
     }
@@ -165,42 +159,6 @@ fn stat_db_stamp(db_path: str) -> Option<FileStamp> needs { std.sys.Fs } {
         wal_mtime_nano: wal_mt
         wal_size: wal_sz
     })
-}
-
-/// Strips `<external_system_instructions>...</external_system_instructions>` blocks from Agy user turns.
-pub fn clean_agy_user_body(s: str) -> str {
-    let cur = s.clone()
-    let open_tag = "<external_system_instructions>"
-    let close_tag = "</external_system_instructions>"
-    while true {
-        let .Some(start) = (try cur.find(open_tag)).ok() else { break }
-        let .Some(end_pos) = (try cur.find_from(close_tag, start)).ok() else {
-            cur = cur[0u64..start].clone()
-            break
-        }
-        let before = cur[0u64..start]
-        let after = cur[end_pos + close_tag.len()..cur.len()]
-        cur = "$before\n$after"
-    }
-    cur.trim()
-}
-
-/// Unwraps `<USER_REQUEST>...</USER_REQUEST>` and strips `<ADDITIONAL_METADATA>` from live Agy transcripts.
-pub fn unwrap_agy_user_request(content: str) -> str {
-    let cleaned = clean_agy_user_body(content)
-    let open_req = "<USER_REQUEST>"
-    let close_req = "</USER_REQUEST>"
-    if (try cleaned.find(open_req)).ok() is .Some(start) {
-        let body_start = start + open_req.len()
-        if (try cleaned.find_from(close_req, body_start)).ok() is .Some(end_pos) {
-            return cleaned[body_start..end_pos].trim()
-        }
-        return cleaned[body_start..cleaned.len()].trim()
-    }
-    if (try cleaned.find("<ADDITIONAL_METADATA>")).ok() is .Some(meta_idx) {
-        return cleaned[0u64..meta_idx].trim()
-    }
-    cleaned.trim()
 }
 
 /// Computes `<agy_parent>/brain/<session_id>/.system_generated/logs/transcript.jsonl`.
@@ -222,27 +180,6 @@ pub fn is_codex_system_preamble(txt: str) -> bool {
         || txt.starts_with("<collaboration_mode>")
         || txt.starts_with("<skills_instructions>")
         || txt.starts_with("<turn_aborted>")
-}
-
-priv fn strip_cursor_user_tags(s: str) -> str {
-    let open_q = "<user_query>"
-    let close_q = "</user_query>"
-    if (try s.find(open_q)).ok() is .Some(idx) {
-        let body_start = idx + open_q.len()
-        if (try s.find_from(close_q, body_start)).ok() is .Some(end_pos) {
-            return s[body_start..end_pos].trim()
-        }
-        return s[body_start..s.len()].trim()
-    }
-    let open_i = "<user_info>"
-    let close_i = "</user_info>"
-    if s.starts_with(open_i) {
-        if (try s.find(close_i)).ok() is .Some(end_pos) {
-            return s[end_pos + close_i.len()..s.len()].trim()
-        }
-        return ""
-    }
-    s.trim()
 }
 
 /// Extracts text from a JSON `content` value (either a plain string or an array of `{type, text}` blocks).
@@ -868,7 +805,7 @@ pub fn extract_cursor_bodies(db_path: str, session_id: str) -> (str, str) needs 
     (user_b.to_str(), agent_b.to_str())
 }
 
-priv fn extract_copilot_response_text(c: std.json.Cursor) -> str {
+priv fn extract_copilot_response_text_cursor(c: std.json.Cursor) -> str {
     if !(json_kind_opt(c) is .Some(.Array)) { return "" }
     let arr = c
     let out = std.text.Builder.new()
@@ -908,7 +845,7 @@ priv fn append_copilot_requests_array(c: std.json.Cursor, mut reqs: Vec<CopilotT
         }
         let r_text = ""
         if json_opt_field(el, "response") is .Some(rc) {
-            r_text = extract_copilot_response_text(rc)
+            r_text = extract_copilot_response_text_cursor(rc)
         }
         reqs.push(CopilotTurnPair { user_text: u_text, resp_text: r_text })
     }
@@ -960,7 +897,7 @@ priv fn load_copilot_turns(path: str) -> Vec<CopilotTurnPair> needs { std.sys.Fs
                 } else if k_len >= 3u64 && k0 == "requests" && k2 == "response" && k1_idx >= 0 {
                     let ix = k1_idx.to_u64()
                     if ix < reqs.len() {
-                        let txt = extract_copilot_response_text(vc)
+                        let txt = extract_copilot_response_text_cursor(vc)
                         if !txt.is_empty() {
                             let prev = reqs[ix]
                             let combined = if prev.resp_text.is_empty() { txt } else { "${prev.resp_text}\n$txt" }
@@ -1263,7 +1200,7 @@ priv fn load_agy_preview(s: SessionInfo, max_turns: u64) -> Vec<PreviewTurn> nee
     }
 
     for sum_db in candidates {
-        if stat_plain_file(sum_db) is .None { continue }
+        if stat_file_mtime_size(sum_db) is .None { continue }
         let .Ok(db) = (try bsqlite.Database.open(sum_db)) else { continue }
         defer bsqlite.Database.close(move db)
         db.set_busy_timeout(std.time.millis(2000))

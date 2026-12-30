@@ -260,7 +260,7 @@ test "antigravity dedup, summaries + fts_content enrichment, cache hit, promotio
         cache_path: cache_path.clone()
         now_sec
     }
-    let snap1 = scan_with_options(opts.clone())
+    let snap1 = scan_with_options(opts)
     let want1: i64 = (1000 + 400 + 4000) + (2000 + 300 + 8000 + 100)
     let all1 = snap1.range_for(.Agy, .All)
     assert snap1.agy_db_count == 1
@@ -278,7 +278,7 @@ test "antigravity dedup, summaries + fts_content enrichment, cache hit, promotio
     assert snap1.sessions[0u64].cwd == "/Users/dev/my repo"
 
     // Scan 2: warm cache hit (monotonic data_version, identical totals)
-    let snap2 = scan_with_options(opts.clone())
+    let snap2 = scan_with_options(opts)
     assert snap2.data_version > snap1.data_version
     assert snap2.range_for(.Agy, .All).total == want1
     assert snap2.sessions[0u64].title == "FTS Enriched Title"
@@ -302,7 +302,7 @@ test "antigravity dedup, summaries + fts_content enrichment, cache hit, promotio
         },
     ])?
 
-    let snap3 = scan_with_options(opts.clone())
+    let snap3 = scan_with_options(opts)
     let want3 = want1 + (500 + 100 + 1500)
     assert snap3.agy_db_count == 2
     assert snap3.deduped_count == 1
@@ -403,7 +403,7 @@ test "codex plain jsonl, zst backfill, state_5 fallback, and sessions/archived d
     }
 
     // Scan 1: plain jsonl = 15500 (5000 in + 10000 cr + 500 out); uncached zst = 2100 total_only; dup archived skipped!
-    let snap1 = scan_with_options(opts.clone())
+    let snap1 = scan_with_options(opts)
     let c1 = snap1.range_for(.Codex, .All)
     assert c1.total == 17600
     assert c1.input == 5000
@@ -730,7 +730,7 @@ test "range windows, weekday x hour heatmap, streaks, and cache invalidation on 
         cache_path: cache_path.clone()
         now_sec
     }
-    let snap = scan_with_options(opts.clone())
+    let snap = scan_with_options(opts)
     assert snap.range_for(.All, .Today).total == 800
     assert snap.range_for(.All, .Days7).total == 800 + 600 + 500
     assert snap.range_for(.All, .Days30).total == 800 + 600 + 500 + 400
@@ -777,7 +777,7 @@ test "live_smoke_real_local_agents" {
     let opts = default_scan_options(home, 0)
     opts.cache_path = cache_path.clone()
 
-    let snap1 = scan_with_options(opts.clone())
+    let snap1 = scan_with_options(opts)
     let all1 = snap1.range_for(.All, .All)
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
         "COLD scan_ms=${snap1.scan_duration_ms} sessions=${snap1.sessions.len()} total=${format_tokens(all1.total)} (${all1.total}) responses=${all1.responses} dedup=${snap1.deduped_count} unrep=${snap1.unreported_count} decode_errs=${snap1.decode_errors} pending_zst=${snap1.pending_zst.len()}\n"
@@ -805,7 +805,7 @@ test "live_smoke_real_local_agents" {
     }
 
     // Warm scan 1 (right after cold) and Warm scan 2 (0-change warm)
-    let snap2 = scan_with_options(opts.clone())
+    let snap2 = scan_with_options(opts)
     let all2 = snap2.range_for(.All, .All)
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
         "WARM1 scan_ms=${snap2.scan_duration_ms} sessions=${snap2.sessions.len()} total=${format_tokens(all2.total)} (${all2.total}) data_v1=${snap1.data_version} data_v2=${snap2.data_version}\n"
@@ -818,7 +818,7 @@ test "live_smoke_real_local_agents" {
         "WARM_BREAKDOWN load_cache_ms=${load_ms} cached_files=${loaded_dbg.total_files} meta_rows=${loaded_dbg.meta.len()}\n"
     ).view_of())
 
-    let snap3 = scan_with_options(opts.clone())
+    let snap3 = scan_with_options(opts)
     let all3 = snap3.range_for(.All, .All)
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
         "WARM2 scan_ms=${snap3.scan_duration_ms} sessions=${snap3.sessions.len()} total=${format_tokens(all3.total)} (${all3.total})\n"

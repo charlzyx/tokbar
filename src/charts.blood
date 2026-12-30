@@ -21,7 +21,7 @@ priv fn pad2(n: i64) -> str {
 }
 
 /// Converts `std.time.Weekday` to 0=Mon..6=Sun.
-priv fn weekday_index(w: std.time.Weekday) -> i64 {
+priv fn chart_weekday_index(w: std.time.Weekday) -> i64 {
     match w {
         .Mon => 0
         .Tue => 1
@@ -177,7 +177,7 @@ pub fn draw_heatmap_chart(
             anchor
         }
         let end_days = std.time.days_from_civil(end_date)
-        let end_wday = weekday_index(std.time.weekday(end_date))
+        let end_wday = chart_weekday_index(std.time.weekday(end_date))
         let start_days = end_days - (cols_i - 1) * 7 - end_wday
         let start_date = std.time.add_days(end_date, start_days - end_days)
 

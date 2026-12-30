@@ -52,6 +52,7 @@ pub struct AppState {
     pub snap: Snapshot = Snapshot {}
     pub home_dir: str = ""
     pub now_sec: i64 = 0
+    pub local_tz_offset_sec: i64 = 0
     pub system_dark: bool = true
     pub glass_active: bool = true
     pub prefs: UserPrefs = default_user_prefs()
@@ -680,6 +681,7 @@ priv fn draw_source_pill_strip(
         let sel_in_vis = state.selected_source is .All
         // Reserve room for selected source if it isn't `.All`
         let sel_w = if sel_in_vis { 0.0 } else { estimate_source_pill_w(state.selected_source, comfy) + gap }
+        let overflowed = false
         for i in 1u64..all.len() {
             let sk = all[i]
             let w = estimate_source_pill_w(sk, comfy)
@@ -691,8 +693,10 @@ priv fn draw_source_pill_strip(
                 }
                 continue
             }
+            if overflowed { continue }
             let reserve = if sel_in_vis { 0.0 } else { sel_w }
             if vis.len() > 1u64 && used + gap + w + reserve > pill_budget {
+                overflowed = true
                 continue
             }
             vis.push(sk)
@@ -904,7 +908,7 @@ priv fn format_footer_status(state: AppState, comfy: bool) -> str {
     if !state.index_status.is_empty() { return state.index_status.clone() }
     let sess_raw = if state.snap.active_db_count > 0 { state.snap.active_db_count } else { state.snap.sessions.len().to_i64() }
     let sess_cnt = format_number(sess_raw)
-    let dt = std.time.utc(std.time.Timestamp { ns: state.snap.generated_at_sec * 1_000_000_000 })
+    let dt = std.time.at_offset(std.time.Timestamp { ns: state.snap.generated_at_sec * 1_000_000_000 }, state.local_tz_offset_sec)
     let hu: u8 = dt.time.hour
     let mu: u8 = dt.time.minute
     let hh = if hu < 10u8 { "0$hu" } else { "$hu" }
@@ -1213,8 +1217,9 @@ pub fn draw_tokbar(state: AppState, mut v: ui.View<AppMsg>, comfy: bool) {
 
                         draw_composition_bar(mut v, "comp_bar", sum, p, content_w - 22.0)
 
-                        let sub_line = "${format_number(sum.sessions)} 会话 · ${format_number(sum.responses)} 回复 · ${sum.active_days} 活跃天 · 连续 ${sum.longest_streak} 天"
-                        v.text_box("h_sub", truncate_display(sub_line, 48u64), .Fill, .Hug, st_muted)
+                        let resp_s = if sum.responses >= 10_000 { format_tokens(sum.responses) } else { format_number(sum.responses) }
+                        let sub_line = "${format_number(sum.sessions)} 会话 · $resp_s 回复 · ${sum.active_days} 天 · 连续 ${sum.longest_streak} 天"
+                        v.text_box("h_sub", truncate_display(sub_line, 52u64), .Fill, .Hug, st_muted)
                     }
 
                     // 2. Tabbed Chart Card (热力 | 趋势)
