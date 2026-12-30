@@ -817,9 +817,10 @@ void tokbar_tray_polish_glass(float compact_radius, float comfy_radius, int32_t 
             SEL setCornerSel = NSSelectorFromString(@"setCornerRadius:");
             SEL setTintSel = NSSelectorFromString(@"setTintColor:");
             SEL setStyleSel = NSSelectorFromString(@"setStyle:");
+            // System Settings-grade frosted glass tint (diffused & readable over busy terminal/code windows)
             NSColor *tint = (dark != 0)
-                ? [NSColor colorWithSRGBRed:(14.0 / 255.0) green:(15.0 / 255.0) blue:(21.0 / 255.0) alpha:0.16]
-                : [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.08];
+                ? [NSColor colorWithSRGBRed:(22.0 / 255.0) green:(23.0 / 255.0) blue:(30.0 / 255.0) alpha:0.30]
+                : [NSColor colorWithSRGBRed:(246.0 / 255.0) green:(247.0 / 255.0) blue:(251.0 / 255.0) alpha:0.22];
 
             for (NSWindow *win in [NSApp windows]) {
                 NSString *clsName = NSStringFromClass([win class]);
@@ -833,8 +834,8 @@ void tokbar_tray_polish_glass(float compact_radius, float comfy_radius, int32_t 
 
                 BOOL isPanel = [win isKindOfClass:[NSPanel class]];
 
-                // 1. Both Compact NSPanel and Comfy NSWindow must be non-opaque with clearColor
-                //    so NSGlassEffectView refracts what is behind the window (not opaque windowBackgroundColor).
+                // 1. Both Compact NSPanel and Comfy NSWindow stay non-opaque with clearColor
+                //    so behind-window frost + NSGlassEffectView blend cleanly over the desktop.
                 win.opaque = NO;
                 win.backgroundColor = [NSColor clearColor];
                 win.appearance = winAp;
@@ -849,33 +850,42 @@ void tokbar_tray_polish_glass(float compact_radius, float comfy_radius, int32_t 
                     }
                 }
 
-                // 3. Configure NSGlassEffectView cleanly: inherit window's Aqua/DarkAqua (matching Apple HIG & mygo),
-                //    apply Regular Liquid Glass style, whisper neutral tint, and exact continuous corner radius.
+                // 3. Configure System Settings-grade frost (NSVisualEffectView behind glass) + NSGlassEffectView:
+                //    Replace heavy dark HUDWindow material with clean Popover / UnderWindowBackground material
+                //    inheriting Aqua/DarkAqua so light & dark modes both look creamy, diffused, and legible.
                 CGFloat r = isPanel ? (CGFloat)compact_radius : (CGFloat)comfy_radius;
-                if (glassCls != Nil) {
-                    for (NSView *sub in root.subviews) {
-                        if ([sub isKindOfClass:glassCls]) {
-                            sub.appearance = nil;
-                            if (setStyleSel != NULL && [sub respondsToSelector:setStyleSel]) {
-                                @try {
-                                    [sub setValue:@(0) forKey:@"style"];
-                                } @catch (NSException *ex) {
-                                    (void)ex;
-                                }
+                for (NSView *sub in root.subviews) {
+                    if ([sub isKindOfClass:[NSVisualEffectView class]]) {
+                        NSVisualEffectView *vev = (NSVisualEffectView *)sub;
+                        if (!vev.hidden) {
+                            vev.material = isPanel
+                                ? NSVisualEffectMaterialPopover
+                                : NSVisualEffectMaterialUnderWindowBackground;
+                            vev.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+                            vev.state = NSVisualEffectStateActive;
+                            vev.appearance = nil;
+                        }
+                    } else if (glassCls != Nil && [sub isKindOfClass:glassCls]) {
+                        sub.appearance = nil;
+                        if (setStyleSel != NULL && [sub respondsToSelector:setStyleSel]) {
+                            @try {
+                                [sub setValue:@(0) forKey:@"style"];
+                            } @catch (NSException *ex) {
+                                (void)ex;
                             }
-                            if (r > 0.0 && setCornerSel != NULL && [sub respondsToSelector:setCornerSel]) {
-                                @try {
-                                    [sub setValue:@(r) forKey:@"cornerRadius"];
-                                } @catch (NSException *ex) {
-                                    (void)ex;
-                                }
+                        }
+                        if (r > 0.0 && setCornerSel != NULL && [sub respondsToSelector:setCornerSel]) {
+                            @try {
+                                [sub setValue:@(r) forKey:@"cornerRadius"];
+                            } @catch (NSException *ex) {
+                                (void)ex;
                             }
-                            if (setTintSel != NULL && [sub respondsToSelector:setTintSel]) {
-                                @try {
-                                    [sub setValue:tint forKey:@"tintColor"];
-                                } @catch (NSException *ex) {
-                                    (void)ex;
-                                }
+                        }
+                        if (setTintSel != NULL && [sub respondsToSelector:setTintSel]) {
+                            @try {
+                                [sub setValue:tint forKey:@"tintColor"];
+                            } @catch (NSException *ex) {
+                                (void)ex;
                             }
                         }
                     }

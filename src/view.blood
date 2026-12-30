@@ -61,6 +61,7 @@ pub enum AppMsg {
     ClearSearch
     SetSearchSort { mode: SearchSortMode }
     CycleSearchSort
+    CycleSearchSortRev
     SelectSession { conv_key: str }
     StepSession { delta: i64 }
     CopyResumeCmd
@@ -475,6 +476,18 @@ pub fn on_app_msg(mut state: AppState, move msg: AppMsg, move cmds: ui.Cmds<AppM
                 .Relevance => SearchSortMode.Recent
                 .Recent => SearchSortMode.Tokens
                 .Tokens => SearchSortMode.Relevance
+            }
+            state.search_sort = next
+            refresh_fallback_search(mut state)
+            state.pending_search_query = true
+            state.pending_scroll_hit_idx = 0
+            if state.comfy_mode { request_preview_for_selected(mut state) }
+        }
+        .CycleSearchSortRev => {
+            let next = match state.search_sort {
+                .Relevance => SearchSortMode.Tokens
+                .Recent => SearchSortMode.Relevance
+                .Tokens => SearchSortMode.Recent
             }
             state.search_sort = next
             refresh_fallback_search(mut state)
@@ -1048,8 +1061,8 @@ priv fn format_footer_status(state: AppState, comfy: bool) -> str {
 }
 
 /// Formats the Hero composition summary line ("缓存 108.4M · 输入 18.2M · 输出 11.4M").
-priv fn format_comp_summary(sum: RangeSummary) -> str {
-    if sum.total <= 0 { return "暂无数据" }
+priv fn format_comp_summary(sum: RangeSummary, loading: bool) -> str {
+    if sum.total <= 0 { return if loading { "正在扫描本地会话…" } else { "暂无数据" } }
     if sum.total_only > 0 && sum.input + sum.cache_read == 0 {
         return "归档 ${format_tokens(sum.total_only)} · 解包中…"
     }
@@ -1094,7 +1107,7 @@ pub fn draw_tokbar(state: AppState, mut v: ui.View<AppMsg>, comfy: bool) {
         v.key(.Char { ch: 119u32 }, ui.Mods { cmd: true }, AppMsg.HideWindow)
         v.key(.Char { ch: 113u32 }, ui.Mods { cmd: true }, AppMsg.Quit)
         if !state.search_open {
-            // Stats-mode keyboard navigation (1-5 ranges, ←/→ or [/] sources, / search, Tab/h/t/m charts, ↑/↓/j/k scroll)
+            // Standard macOS in-app shortcuts (1-5 ranges, ←/→ sources, / search, Tab charts, ↑↓ scroll, Esc hide)
             v.key(.Char { ch: 47u32 }, ui.Mods {}, AppMsg.OpenSearch)
             v.key(.Char { ch: 49u32 }, ui.Mods {}, AppMsg.SelectRange { range: .Today })
             v.key(.Char { ch: 50u32 }, ui.Mods {}, AppMsg.SelectRange { range: .Days7 })
@@ -1108,17 +1121,10 @@ pub fn draw_tokbar(state: AppState, mut v: ui.View<AppMsg>, comfy: bool) {
             v.key(.Char { ch: 53u32 }, ui.Mods { cmd: true }, AppMsg.SelectRange { range: .All })
             v.key(.Left, ui.Mods {}, AppMsg.StepSource { delta: -1 })
             v.key(.Right, ui.Mods {}, AppMsg.StepSource { delta: 1 })
-            v.key(.Char { ch: 91u32 }, ui.Mods {}, AppMsg.StepSource { delta: -1 })
-            v.key(.Char { ch: 93u32 }, ui.Mods {}, AppMsg.StepSource { delta: 1 })
             v.key(.Tab, ui.Mods {}, AppMsg.ToggleChartOrMode)
-            v.key(.Char { ch: 104u32 }, ui.Mods {}, AppMsg.ShortcutHeat)
-            v.key(.Char { ch: 116u32 }, ui.Mods {}, AppMsg.ShortcutTrend)
-            v.key(.Char { ch: 109u32 }, ui.Mods {}, AppMsg.ToggleHeatMetric)
-            v.key(.Char { ch: 114u32 }, ui.Mods {}, AppMsg.Refresh)
+            v.key(.Tab, ui.Mods { shift: true }, AppMsg.ToggleChartOrMode)
             v.key(.Down, ui.Mods {}, AppMsg.ScrollStats { dy: 72.0 })
             v.key(.Up, ui.Mods {}, AppMsg.ScrollStats { dy: -72.0 })
-            v.key(.Char { ch: 106u32 }, ui.Mods {}, AppMsg.ScrollStats { dy: 72.0 })
-            v.key(.Char { ch: 107u32 }, ui.Mods {}, AppMsg.ScrollStats { dy: -72.0 })
             v.key(.PageDown, ui.Mods {}, AppMsg.ScrollStats { dy: 240.0 })
             v.key(.PageUp, ui.Mods {}, AppMsg.ScrollStats { dy: -240.0 })
             v.key(.Escape, ui.Mods {}, AppMsg.EscapePressed)
@@ -1126,7 +1132,7 @@ pub fn draw_tokbar(state: AppState, mut v: ui.View<AppMsg>, comfy: bool) {
 
         // ======================== STICKY HEADER ========================
         let header_left: f32 = if comfy { 74.0 } else { 0.0 }
-        let header_top: f32 = if comfy { 11.0 } else { 11.0 }
+        let header_top: f32 = if comfy { 12.0 } else { 11.0 }
         v.col("header", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
             v.row("title_row", ui.Box {
                 w: .Fill
@@ -1150,9 +1156,9 @@ pub fn draw_tokbar(state: AppState, mut v: ui.View<AppMsg>, comfy: bool) {
                     draw_icon_btn(mut v, "theme_btn", theme_sym, false, p, AppMsg.CycleTheme)
                     draw_accent_dot_btn(mut v, p)
                     let ref_sym = if state.scanning { "arrow.trianglehead.2.clockwise.rotate.90" } else { "arrow.clockwise" }
-                    draw_icon_btn(mut v, "refresh_btn", ref_sym, state.scanning, p, AppMsg.Refresh)
+                    draw_icon_btn(mut v, "refresh_btn", ref_sym, false, p, AppMsg.Refresh)
                     let lay_sym = if comfy { "rectangle.compress.vertical" } else { "macwindow" }
-                    draw_icon_btn(mut v, "layout_btn", lay_sym, comfy, p, AppMsg.ToggleLayout)
+                    draw_icon_btn(mut v, "layout_btn", lay_sym, false, p, AppMsg.ToggleLayout)
                 }
             }
 
@@ -1195,7 +1201,8 @@ pub fn draw_tokbar(state: AppState, mut v: ui.View<AppMsg>, comfy: bool) {
                         }
 
                         v.row("h_kpi", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-                            v.text("big_tok", format_tokens(sum.total), st_hero_num)
+                            let hero_tok_s = if state.scanning && state.snap.sessions.is_empty() { "…" } else { format_tokens(sum.total) }
+                            v.text("big_tok", hero_tok_s, st_hero_num)
                             if sum.input + sum.cache_read > 0 {
                                 v.row("hit_badge", ui.Box { style: st_hit_pill, w: .Hug, h: .Hug, align: .Center }) { mut v =>
                                     v.text("ht", "命中 ${format_percent(sum.cache_hit_rate)}", st_hit_txt)
@@ -1233,7 +1240,8 @@ pub fn draw_tokbar(state: AppState, mut v: ui.View<AppMsg>, comfy: bool) {
                         draw_composition_bar(mut v, "comp_bar", sum, p, content_w - 28.0)
 
                         v.row("comp_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                            v.text_box("csum", format_comp_summary(sum), .Fill, .Hug, st_muted)
+                            let initial_loading = state.scanning && state.snap.sessions.is_empty()
+                            v.text_box("csum", format_comp_summary(sum, initial_loading), .Fill, .Hug, st_muted)
                             draw_legend_item(mut v, "cl_c", "缓存", col_cache_read(), p)
                             draw_legend_item(mut v, "cl_i", "输入", col_input(), p)
                             draw_legend_item(mut v, "cl_o", "输出", col_output(), p)
@@ -1362,7 +1370,8 @@ pub fn draw_tokbar(state: AppState, mut v: ui.View<AppMsg>, comfy: bool) {
                         }
 
                         v.row("h_kpi", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                            v.text("big_tok", format_tokens(sum.total), st_hero_num)
+                            let hero_tok_s = if state.scanning && state.snap.sessions.is_empty() { "…" } else { format_tokens(sum.total) }
+                            v.text("big_tok", hero_tok_s, st_hero_num)
                             v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
                             if sum.input + sum.cache_read > 0 {
                                 v.row("hit_badge", ui.Box { style: st_hit_pill, w: .Hug, h: .Hug, align: .Center }) { mut v =>

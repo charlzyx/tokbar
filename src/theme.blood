@@ -331,17 +331,17 @@ pub fn ThemePalette.resolve(appearance: Appearance, accent_idx: i64, backdrop: B
         let root_bg = if glass_active { ui.Color.clear() } else { ui.Color.from_rgb(0x13141Au32, 1.0) }
         let root_bg_bottom = if glass_active { ui.Color.clear() } else { ui.Color.from_rgb(0x1A1C26u32, 1.0) }
         let plate_bg = if glass_active {
-            glass_srgb(255u8, 255u8, 255u8, 0.085)
+            glass_srgb(255u8, 255u8, 255u8, 0.065)
         } else {
             ui.Color.srgb(34u8, 36u8, 46u8, 0.92)
         }
         let plate_border = if glass_active {
-            glass_srgb(255u8, 255u8, 255u8, 0.14)
+            glass_srgb(255u8, 255u8, 255u8, 0.105)
         } else {
             ui.Color.srgb(255u8, 255u8, 255u8, 0.11)
         }
         let search_bg = if glass_active {
-            glass_srgb(255u8, 255u8, 255u8, 0.11)
+            glass_srgb(255u8, 255u8, 255u8, 0.10)
         } else {
             ui.Color.srgb(38u8, 40u8, 52u8, 0.96)
         }
@@ -397,22 +397,22 @@ pub fn ThemePalette.resolve(appearance: Appearance, accent_idx: i64, backdrop: B
         let root_bg = if glass_active { ui.Color.clear() } else { ui.Color.from_rgb(0xECEFF5u32, 1.0) }
         let root_bg_bottom = if glass_active { ui.Color.clear() } else { ui.Color.from_rgb(0xF5F6FAu32, 1.0) }
         let plate_bg = if glass_active {
-            glass_srgb(255u8, 255u8, 255u8, 0.32)
+            glass_srgb(255u8, 255u8, 255u8, 0.22)
         } else {
             ui.Color.srgb(255u8, 255u8, 255u8, 0.88)
         }
         let plate_border = if glass_active {
-            glass_srgb(15u8, 23u8, 42u8, 0.09)
+            glass_srgb(15u8, 23u8, 42u8, 0.068)
         } else {
             ui.Color.srgb(15u8, 23u8, 42u8, 0.09)
         }
         let search_bg = if glass_active {
-            glass_srgb(255u8, 255u8, 255u8, 0.44)
+            glass_srgb(255u8, 255u8, 255u8, 0.36)
         } else {
             ui.Color.srgb(255u8, 255u8, 255u8, 0.96)
         }
-        let pill_track = if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.075) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.06) }
-        let pill_active = if glass_active { glass_srgb(255u8, 255u8, 255u8, 0.72) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.94) }
+        let pill_track = if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.06) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.06) }
+        let pill_active = if glass_active { glass_srgb(255u8, 255u8, 255u8, 0.68) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.94) }
         let pill_active_border = if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.10) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.08) }
         let ghost_hover = if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.075) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.065) }
         let ghost_pressed = if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.12) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.11) }
@@ -461,14 +461,16 @@ pub fn ThemePalette.resolve(appearance: Appearance, accent_idx: i64, backdrop: B
     }
 }
 
-/// Builds macOS 26 Liquid Glass `ui.GlassKnobs` matching `theme.go`'s neutral whisper tint.
+/// Builds macOS 26/27 System Settings-grade frosted Liquid Glass `ui.GlassKnobs`:
+/// keeps BOTH `frost_opacity` and `glass_opacity` at `1.0` (never `< 1.0`, which leaks sharp
+/// unblurred desktop text through `NSVisualEffectView`/`NSGlassEffectView` on WindowServer).
 pub fn liquid_glass_knobs(dark: bool, corner_radius: f32) -> ui.GlassKnobs {
     ui.GlassKnobs {
         glass_opacity: 1.0
-        frost_opacity: 0.0
-        tint_alpha: if dark { 0.16 } else { 0.08 }
+        frost_opacity: 1.0
+        tint_alpha: if dark { 0.30 } else { 0.22 }
         corner_radius
-        tint_rgb: if dark { 0x0E0F15u32 } else { 0xFFFFFFu32 }
+        tint_rgb: if dark { 0x16171Eu32 } else { 0xF6F7FBu32 }
         style: ui.GlassStyle.Regular
         appearance: if dark { ui.GlassAppearance.Dark } else { ui.GlassAppearance.Light }
     }

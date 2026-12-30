@@ -136,10 +136,16 @@ test "interactive state transitions update source, range, theme, accent, and sea
     assert scene.focused() == search_input_id()
     let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw_compact_view)
 
-    // Typing goes straight into search_field while focused, and Down/Up/Tab/Cmd+P/Enter/Esc all work while focused!
+    // Standard macOS TextField editing while focused: type, Cmd+A, Backspace, Cmd+Z undo, Cmd+Backspace clear!
     scene.input_with(mut state, ui.Input.Key { key: .Char { ch: 97u32 } }, draw_compact_view, on_app_msg)
-    assert state.search_field.value == "a"
+    scene.input_with(mut state, ui.Input.Key { key: .Char { ch: 103u32 } }, draw_compact_view, on_app_msg)
+    assert state.search_field.value == "ag"
+    scene.input_with(mut state, ui.Input.Key { key: .Char { ch: 97u32 }, mods: ui.Mods { cmd: true } }, draw_compact_view, on_app_msg)
     scene.input_with(mut state, ui.Input.Key { key: .Backspace }, draw_compact_view, on_app_msg)
+    assert state.search_field.value == ""
+    scene.input_with(mut state, ui.Input.Key { key: .Char { ch: 122u32 }, mods: ui.Mods { cmd: true } }, draw_compact_view, on_app_msg)
+    assert state.search_field.value == "ag"
+    scene.input_with(mut state, ui.Input.Key { key: .Backspace, mods: ui.Mods { cmd: true } }, draw_compact_view, on_app_msg)
     assert state.search_field.value == ""
 
     let _ = on_app_msg(mut state, .SelectSource { src: .All }, ui.Cmds.new<AppMsg>())
@@ -151,6 +157,8 @@ test "interactive state transitions update source, range, theme, accent, and sea
 
     scene.input_with(mut state, ui.Input.Key { key: .Tab }, draw_compact_view, on_app_msg)
     assert state.search_sort is .Recent
+    scene.input_with(mut state, ui.Input.Key { key: .Tab, mods: ui.Mods { shift: true } }, draw_compact_view, on_app_msg)
+    assert state.search_sort is .Relevance
 
     scene.input_with(mut state, ui.Input.Key { key: .Enter }, draw_compact_view, on_app_msg)
     assert state.pending_copy_text is .Some(_)

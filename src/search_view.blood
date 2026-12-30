@@ -139,7 +139,13 @@ priv fn draw_search_hit_row(
     let title = truncate_display(sess.display_title(home), title_cols)
     let tok_str = format_tokens(sess.total_tokens)
     let rel = format_rel_time(sess.last_ts, now_sec)
-    let sub_right = if rel.is_empty() { "${sess.responses}轮" } else { "${sess.responses}轮 · $rel" }
+    let sub_right = if title_cols <= 35u64 {
+        if !rel.is_empty() { rel } else { "${sess.responses}轮" }
+    } else if rel.is_empty() {
+        "${sess.responses}轮"
+    } else {
+        "${sess.responses}轮 · $rel"
+    }
 
     let row_bg = if selected { p.accent_soft } else { ui.Color.clear() }
     let row_bd = if selected { p.accent_soft_border } else { ui.Color.clear() }
@@ -340,13 +346,14 @@ pub fn draw_search_view(
     comfy: bool,
     content_w: f32,
 ) {
+    let bar_border = if p.dark { p.accent_text.with_alpha(0.36) } else { p.accent.with_alpha(0.32) }
     let st_bar = v.style(ui.Style {
         pad: ui.Insets.xy(10.0, 5.0)
         radius: 13.0
         corners: ui.CornerShape.Squircle
-        border_w: 1.0
+        border_w: 1.25
         bg: .Some(p.search_bg)
-        border: .Some(p.search_border)
+        border: .Some(bar_border)
     })
     let st_field = v.style(ui.Style {
         pad: ui.Insets.xy(4.0, 4.0)
@@ -399,15 +406,19 @@ pub fn draw_search_view(
         v.key(.Space, ui.Mods { opt: true }, AppMsg.TogglePreview)
         v.key(.Char { ch: 112u32 }, ui.Mods { cmd: true }, AppMsg.TogglePreview)
         v.key(.Tab, ui.Mods {}, AppMsg.CycleSearchSort)
+        v.key(.Tab, ui.Mods { shift: true }, AppMsg.CycleSearchSortRev)
         v.key(.Char { ch: 49u32 }, ui.Mods { cmd: true }, AppMsg.SetSearchSort { mode: .Relevance })
         v.key(.Char { ch: 50u32 }, ui.Mods { cmd: true }, AppMsg.SetSearchSort { mode: .Recent })
         v.key(.Char { ch: 51u32 }, ui.Mods { cmd: true }, AppMsg.SetSearchSort { mode: .Tokens })
         v.key(.Backspace, ui.Mods { cmd: true }, AppMsg.ClearSearch)
         v.key(.Escape, ui.Mods {}, AppMsg.EscapePressed)
 
-        // 1. Top Search Bar: Magnifying Glass + IME TextField + Clear + Sort Segmented Control
+        // 1. Top Search Bar: Magnifying Glass (click-to-focus) + IME TextField + Clear + Sort Segmented Control
         v.row("search_bar", ui.Box { style: st_bar, w: .Fill, h: .Fixed { pt: if comfy { 44.0 } else { 40.0 } }, gap: 7.0, align: .Center }) { mut v =>
-            v.system_symbol("mag", "magnifyingglass", 18.0, 14.0, ui.FACE_MEDIUM, mag_tint)
+            v.row("mag_hit", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.system_symbol("mag", "magnifyingglass", 18.0, 14.0, ui.FACE_MEDIUM, mag_tint)
+            }
+            v.on_click(AppMsg.FocusSearchInput)
 
             let fspec = ui.FieldSpec {
                 w: .Fill
@@ -430,6 +441,7 @@ pub fn draw_search_view(
             v.on_key(.Char { ch: 112u32 }, ui.Mods { cmd: true }, AppMsg.TogglePreview)
             v.on_key(.Space, ui.Mods { opt: true }, AppMsg.TogglePreview)
             v.on_key(.Tab, ui.Mods {}, AppMsg.CycleSearchSort)
+            v.on_key(.Tab, ui.Mods { shift: true }, AppMsg.CycleSearchSortRev)
             v.on_key(.Char { ch: 49u32 }, ui.Mods { cmd: true }, AppMsg.SetSearchSort { mode: .Relevance })
             v.on_key(.Char { ch: 50u32 }, ui.Mods { cmd: true }, AppMsg.SetSearchSort { mode: .Recent })
             v.on_key(.Char { ch: 51u32 }, ui.Mods { cmd: true }, AppMsg.SetSearchSort { mode: .Tokens })
@@ -559,7 +571,7 @@ pub fn draw_search_view(
                         for i in 0u64..lim {
                             let h = res.hits[i]
                             let sel = h.session.conv_key == active_key
-                            draw_search_hit_row(mut v, i, h, sel, state.home_dir, state.now_sec, p, 34u64, 24u64)
+                            draw_search_hit_row(mut v, i, h, sel, state.home_dir, state.now_sec, p, 34u64, 32u64)
                         }
                     }
                 }
