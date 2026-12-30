@@ -1,0 +1,1849 @@
+/// Core local AI agent scanners: Antigravity, Codex, OMP, Pi, Claude, and OpenCode,
+/// plus shared low-RSS streaming I/O, JSON, timestamp, and SQLite helpers.
+namespace tokbar
+
+/// Discovered file path paired with its stat stamp.
+@derive(Eq)
+pub struct FileEntry {
+    pub path: str = ""
+    pub stamp: FileStamp = FileStamp {}
+}
+
+/// Summary row from Codex `state_5.sqlite` threads table.
+@derive(Eq)
+pub struct CodexStateThread {
+    pub id: str = ""
+    pub rollout_path: str = ""
+    pub updated_at: i64 = 0
+    pub model: str = ""
+    pub tokens_used: i64 = 0
+    pub title: str = ""
+    pub first_user_message: str = ""
+    pub cwd: str = ""
+}
+
+/// Discovered Codex rollout file (`.jsonl` or `.jsonl.zst`).
+@derive(Eq)
+pub struct CodexRolloutFile {
+    pub path: str = ""
+    pub thread_id: str = ""
+    pub is_zst: bool = false
+    pub stamp: FileStamp = FileStamp {}
+}
+
+// ============================= General Helpers =============================
+
+pub fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+pub fn is_subagent_path(p: str) -> bool {
+    p.contains("/subagents/")
+}
+
+pub fn stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let .Ok(st) = (try std.sys.Fs.stat(path)) else { return .None }
+    if st.kind is .Symlink {
+        let .Ok(target) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) else { return .None }
+        return .Some(target)
+    }
+    .Some(st)
+}
+
+pub fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    match stat_follow(path) {
+        .Some(st) => st.kind is .Dir
+        .None => false
+    }
+}
+
+pub fn stat_plain_file(path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let .Some(st) = stat_follow(path) else { return .None }
+    if st.kind is .Dir { return .None }
+    .Some(FileStamp {
+        mtime_nano: st.modified.ns
+        size: st.len.to_i64()
+        wal_mtime_nano: 0
+        wal_size: 0
+    })
+}
+
+pub fn stat_db(db_path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let .Some(st) = stat_follow(db_path) else { return .None }
+    if st.kind is .Dir { return .None }
+    let wal_mtime: i64 = 0
+    let wal_sz: i64 = 0
+    if stat_follow("$db_path-wal") is .Some(wst) {
+        wal_mtime = wst.modified.ns
+        wal_sz = wst.len.to_i64()
+    }
+    .Some(FileStamp {
+        mtime_nano: st.modified.ns
+        size: st.len.to_i64()
+        wal_mtime_nano: wal_mtime
+        wal_size: wal_sz
+    })
+}
+
+pub fn file_mtime_sec(path: str) -> i64 needs { std.sys.Fs } {
+    match stat_follow(path) {
+        .Some(st) => st.modified.ns / 1_000_000_000
+        .None => 0
+    }
+}
+
+pub fn path_base(p: str) -> str {
+    match std.path.file_name_view(p) {
+        .Some(v) => v.to_owned()
+        .None => p.clone()
+    }
+}
+
+pub fn path_dir(p: str) -> str {
+    match std.path.parent_view(p) {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+}
+
+pub fn strip_suffix_or(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) && s.len() >= suffix.len() {
+        s[0u64..(s.len() - suffix.len())].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn strip_prefix_or(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) && s.len() >= prefix.len() {
+        s[prefix.len()..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// Recursively collects matching regular files under `dirs`, sorted by path.
+pub fn discover_files_matching(
+    dirs: [str],
+    require_non_empty: bool,
+    match_fn: |str, str| -> bool,
+) -> Vec<FileEntry> needs { std.sys.Fs } {
+    let out: Vec<FileEntry> = []
+    let seen: Set<str> = Set.new()
+    let stack: Vec<str> = []
+
+    for i in 0u64..dirs.len {
+        let root = dirs[i]
+        if !root.is_empty() && is_dir_path(root) {
+            stack.push(root.clone())
+        }
+    }
+
+    while !stack.is_empty() {
+        let .Ok(dir) = (try stack.pop()) else { break }
+        let .Ok(entries) = (try std.sys.Fs.list(dir)) else { continue }
+        for ei in 0u64..entries.len() {
+            let e = entries[ei]
+            let full = std.path.join(dir, e.name)
+            if e.kind is .Dir {
+                stack.push(full)
+                continue
+            }
+            if !match_fn(full, e.name) {
+                continue
+            }
+            if seen.contains(full) {
+                continue
+            }
+            seen.insert(full.clone())
+            let .Some(stamp) = stat_plain_file(full) else { continue }
+            if require_non_empty && stamp.size <= 0 {
+                continue
+            }
+            out.push(FileEntry { path: full, stamp })
+        }
+    }
+
+    let _ = std.sort.sort_by_key(mut out, { x => x.path.clone() })
+    out
+}
+
+pub fn discover_jsonl_recursive(dirs: [str]) -> Vec<FileEntry> needs { std.sys.Fs } {
+    discover_files_matching(dirs, false, { _p, name => name.ends_with(".jsonl") })
+}
+
+// ============================= Byte & Streaming Line Helpers =============================
+
+pub fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0u64 { return true }
+    if hay.len < needle.len { return false }
+    std.bytes.find(hay, 0u64, hay.len, needle) < hay.len
+}
+
+pub fn bytes_trim_ascii(b: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end = b.len
+    while start < end {
+        let c = b[start]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let c = b[end - 1u64]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    b[start..end]
+}
+
+priv fn flush_complete_lines(mut buf: std.bytes.Bytes, on_line: |[u8]| -> ()) {
+    let pos: u64 = 0u64
+    let total = buf.len()
+    let view = buf.view_of()
+    while pos < total {
+        let nl = std.bytes.find_byte(view, pos, total, 10u8)
+        if nl >= total {
+            break
+        }
+        let line_end = if nl > pos && view[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        if line_end > pos {
+            on_line(view[pos..line_end])
+        }
+        pos = nl + 1u64
+    }
+    if pos > 0u64 {
+        buf.consume(pos)
+    }
+    if buf.is_empty() && buf.cap() > 4_194_304u64 {
+        buf = std.bytes.Bytes.with_capacity(131_072u64)
+    }
+}
+
+priv fn emit_trailing_line(buf: std.bytes.Bytes, on_line: |[u8]| -> ()) {
+    if buf.is_empty() { return }
+    let view = buf.view_of()
+    let end = view.len
+    if end > 0u64 && view[end - 1u64] == 13u8 {
+        end -= 1u64
+    }
+    if end > 0u64 {
+        on_line(view[0u64..end])
+    }
+}
+
+/// Streams a plain file line-by-line with bounded memory. Returns true on clean read.
+pub fn stream_plain_lines(path: str, on_line: |[u8]| -> ()) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(path, .Read)) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let buf = std.bytes.Bytes.with_capacity(131_072u64)
+    while true {
+        let .Ok(n) = (try std.sys.Fs.read_some(fd, mut buf)) else { return false }
+        if n == 0u64 {
+            break
+        }
+        flush_complete_lines(mut buf, on_line)
+    }
+    emit_trailing_line(buf, on_line)
+    true
+}
+
+/// Streams a `.zst` compressed file line-by-line using bounded zstd decoding.
+pub fn stream_zst_lines(path: str, on_line: |[u8]| -> ()) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(path, .Read)) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let opts = std.compress.zstd.DecodeOptions {
+        max_out: 536_870_912u64
+        max_window: 33_554_432u64
+        reject_large_window: false
+    }
+    let dec = std.compress.zstd.Decoder.with_options(opts)
+    let in_buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let out_vec: Vec<u8> = Vec.with_capacity(262_144u64)
+    let line_buf = std.bytes.Bytes.with_capacity(131_072u64)
+
+    while true {
+        in_buf.clear()
+        let .Ok(n) = (try std.sys.Fs.read_some(fd, mut in_buf)) else { return false }
+        if n == 0u64 {
+            break
+        }
+        let in_slice = in_buf.view_of()
+        let off: u64 = 0u64
+        while true {
+            let rem = in_slice[off..in_slice.len]
+            out_vec.clear()
+            let .Ok((consumed, produced)) = (try dec.push_bounded(rem, 262_144u64, mut out_vec)) else {
+                return false
+            }
+            off += consumed
+            if produced > 0u64 {
+                line_buf.push_bytes(out_vec.view_of())
+                flush_complete_lines(mut line_buf, on_line)
+            }
+            if off >= in_slice.len && produced == 0u64 {
+                break
+            }
+            if consumed == 0u64 && produced == 0u64 {
+                break
+            }
+        }
+    }
+
+    out_vec.clear()
+    let .Ok(_) = (try dec.finish(mut out_vec)) else { return false }
+    if !out_vec.is_empty() {
+        line_buf.push_bytes(out_vec.view_of())
+        flush_complete_lines(mut line_buf, on_line)
+    }
+    emit_trailing_line(line_buf, on_line)
+    true
+}
+
+pub fn stream_lines_auto(path: str, on_line: |[u8]| -> ()) -> bool needs { std.sys.Fs } {
+    if path.ends_with(".zst") {
+        stream_zst_lines(path, on_line)
+    } else {
+        stream_plain_lines(path, on_line)
+    }
+}
+
+// ============================= JSON & Time & Text Helpers =============================
+
+pub fn doc_str(n: std.json.DocNode, key: str) -> str {
+    let .Some(child) = n.get(key) else { return "" }
+    child.as_str() ?? ""
+}
+
+pub fn doc_opt_i64(n: std.json.DocNode, key: str) -> Option<i64> {
+    let .Some(child) = n.get(key) else { return .None }
+    if child.as_i64() is .Some(v) {
+        return .Some(v)
+    }
+    if child.as_f64() is .Some(f) {
+        return .Some(f.to_i64())
+    }
+    .None
+}
+
+pub fn doc_i64(n: std.json.DocNode, key: str) -> i64 {
+    doc_opt_i64(n, key) ?? 0
+}
+
+pub fn doc_bool(n: std.json.DocNode, key: str) -> bool {
+    let .Some(child) = n.get(key) else { return false }
+    child.as_bool() ?? false
+}
+
+pub fn normalize_epoch_sec(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    if n > 1_000_000_000_000 { return n / 1000 }
+    n
+}
+
+pub fn parse_timestamp_sec(s: str) -> i64 {
+    let t = s.trim()
+    if t.is_empty() { return 0 }
+    if (try std.time.parse_rfc3339(t)) is .Ok(ts) {
+        return ts.ns / 1_000_000_000
+    }
+    // Fallback "YYYY-MM-DD HH:MM:SS"
+    if t.len() >= 19u64 && t.byte(4u64) == 45u8 && t.byte(7u64) == 45u8 && t.byte(10u64) == 32u8 {
+        let date_part = t[0u64..10u64]
+        let time_part = t[11u64..19u64]
+        let iso = "${date_part}T${time_part}Z"
+        if (try std.time.parse_rfc3339(iso)) is .Ok(ts2) {
+            return ts2.ns / 1_000_000_000
+        }
+    }
+    let parsed_int: Option<i64> = try std.num.parse_i64(t)
+    if parsed_int is .Some(n) {
+        if n > 0 { return normalize_epoch_sec(n) }
+    }
+    0
+}
+
+pub fn parse_flexible_ts_node(n: std.json.DocNode) -> Option<i64> {
+    match n.kind() {
+        .Str => {
+            let s = n.as_str() ?? ""
+            let ts = parse_timestamp_sec(s)
+            if ts > 0 { .Some(ts) } else { .None }
+        }
+        .Number => {
+            if n.as_i64() is .Some(v) {
+                if v > 0 { return .Some(normalize_epoch_sec(v)) }
+            } else if n.as_f64() is .Some(f) {
+                let v = f.to_i64()
+                if v > 0 { return .Some(normalize_epoch_sec(v)) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn extract_content_text_node(n: std.json.DocNode) -> str {
+    match n.kind() {
+        .Str => (n.as_str() ?? "").trim()
+        .Array => {
+            let parts: Vec<str> = []
+            let it = n.elems()
+            while it.next(n) is .Some(elem) {
+                let typ = doc_str(elem, "type")
+                if typ.is_empty() || typ == "text" || typ == "input_text" || typ == "output_text" {
+                    let txt = doc_str(elem, "text").trim()
+                    if !txt.is_empty() {
+                        parts.push(txt)
+                    }
+                }
+            }
+            std.text.join(parts, "\n")
+        }
+        _ => ""
+    }
+}
+
+/// Approximates token count when an IDE log does not persist server-side token usage.
+pub fn estimate_text_tokens(s: str) -> i64 {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return 0 }
+    let ascii_bytes: i64 = 0
+    let non_ascii_runes: i64 = 0
+    let pos: u64 = 0u64
+    while pos < trimmed.len() {
+        let b = trimmed.byte(pos)
+        if b < 128u8 {
+            ascii_bytes += 1
+            pos += 1u64
+        } else {
+            let dec = std.text.decode_char(trimmed, pos)
+            if dec.len == 0u64 {
+                pos += 1u64
+            } else {
+                non_ascii_runes += 1
+                pos += dec.len
+            }
+        }
+    }
+    let est = ascii_bytes / 4 + (non_ascii_runes * 3 + 1) / 2
+    if est < 1 { 1 } else { est }
+}
+
+priv fn percent_decode_path(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37u8 && i + 2u64 < s.len() {
+            if std.enc.hex_nibble(s.byte(i + 1u64)) is .Some(hi) {
+                if std.enc.hex_nibble(s.byte(i + 2u64)) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn file_uri_to_path(u: str) -> str {
+    let t = u.trim()
+    if t.is_empty() { return "" }
+    if t.starts_with("file://") {
+        let rest = strip_prefix_or(t, "file://")
+        return percent_decode_path(rest)
+    }
+    t
+}
+
+pub fn parse_workspace_uris(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() || t == "[]" { return "" }
+    if t.starts_with("[") {
+        if (try std.json.Doc.parse(t)) is .Ok(doc) {
+            let root = doc.root()
+            let it = root.elems()
+            while it.next(root) is .Some(elem) {
+                if elem.as_str() is .Some(u) {
+                    let p = file_uri_to_path(u)
+                    if !p.is_empty() { return p }
+                }
+            }
+            return ""
+        }
+    }
+    file_uri_to_path(t)
+}
+
+pub fn clean_agy_user_body(s: str) -> str {
+    let cur = s.clone()
+    let open_tag = "<external_system_instructions>"
+    let close_tag = "</external_system_instructions>"
+    while true {
+        let .Ok(start) = (try cur.find(open_tag)) else { break }
+        let .Ok(end_pos) = (try cur.find_from(close_tag, start)) else {
+            cur = cur[0u64..start].clone()
+            break
+        }
+        let after = end_pos + close_tag.len()
+        let left = cur[0u64..start]
+        let right = cur[after..cur.len()]
+        cur = "$left\n$right"
+    }
+    cur.trim()
+}
+
+pub fn unwrap_agy_user_request(content: str) -> str {
+    let cur = clean_agy_user_body(content)
+    let open_tag = "<USER_REQUEST>"
+    let close_tag = "</USER_REQUEST>"
+    if (try cur.find(open_tag)) is .Ok(start) {
+        let body_start = start + open_tag.len()
+        if (try cur.find_from(close_tag, body_start)) is .Ok(end_pos) {
+            return cur[body_start..end_pos].trim()
+        }
+        return cur[body_start..cur.len()].trim()
+    }
+    if (try cur.find("<ADDITIONAL_METADATA>")) is .Ok(meta_idx) {
+        return cur[0u64..meta_idx].trim()
+    }
+    cur.trim()
+}
+
+// ============================= bsqlite Value Helpers =============================
+
+pub fn ov_str(v: view bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(b) => std.text.from_utf8_lossy(b.view_of())
+        .Blob(b) => std.text.from_utf8_lossy(b.view_of())
+        .Int(x) => std.text.show(x)
+        _ => ""
+    }
+}
+
+pub fn ov_i64(v: view bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(x) => x
+        .Real(f) => f.to_i64()
+        .Text(b) => {
+            let s = std.text.from_utf8_lossy(b.view_of()).trim()
+            let parsed: Option<i64> = try std.num.parse_i64(s)
+            parsed ?? 0
+        }
+        _ => 0
+    }
+}
+
+pub fn ov_blob(v: view bsqlite.OwnedVal) -> Vec<u8> {
+    match v {
+        .Blob(b) => b.view_of().to_vec()
+        .Text(b) => b.view_of().to_vec()
+        _ => []
+    }
+}
+
+pub fn finish_stmt(move stmt: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match move bsqlite.Statement.finish(move stmt, mut db) {
+        .Closed | .Failed(_) => ()
+        .WrongOwner(s) => bsqlite.internal.release_statement(move s)
+    }
+}
+
+pub fn open_sqlite_ro(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    match (try bsqlite.Database.open(path)) {
+        .Ok(db) => {
+            db.set_busy_timeout(std.time.millis(2000))
+            .Some(move db)
+        }
+        .Err(_) => .None
+    }
+}
+
+// ============================= ANTIGRAVITY SCANNER =============================
+
+/// Collects non-recursive `.db` paths across Antigravity conversation directories, sorted.
+pub fn collect_agy_db_paths(sources: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..sources.len {
+        let dir = sources[i]
+        if dir.is_empty() { continue }
+        let .Ok(entries) = (try std.sys.Fs.list(dir)) else { continue }
+        for ei in 0u64..entries.len() {
+            let e = entries[ei]
+            if e.kind is .Dir { continue }
+            if !e.name.ends_with(".db") { continue }
+            let full = std.path.join(dir, e.name)
+            if seen.contains(full) { continue }
+            seen.insert(full.clone())
+            out.push(full)
+        }
+    }
+    let _ = std.sort.sort_by_key(mut out, { x => x.clone() })
+    out
+}
+
+priv fn query_agy_gen_rows(mut db: bsqlite.Database) -> (Vec<GenRow>, Set<i64>, i64) needs { std.sys.Fs } {
+    let parsed: Vec<GenRow> = []
+    let needed_steps: Set<i64> = Set.new()
+    let decode_errors: i64 = 0
+
+    let .Ok(stmt) = (try db.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")) else {
+        return (parsed, needed_steps, decode_errors)
+    }
+
+    while true {
+        match (try stmt.step(mut db)) {
+            .Ok(.Row) => {
+                let .Ok(col_val) = (try stmt.column(1u32)) else { continue }
+                let blob = ov_blob(col_val)
+                if blob.is_empty() { continue }
+                match (try parse_gen_metadata_row(blob.view_of())) {
+                    .Ok(.Some(r)) => {
+                        if r.has_step_idx {
+                            needed_steps.insert(r.step_idx)
+                        }
+                        parsed.push(r)
+                    }
+                    .Ok(.None) => ()
+                    .Err(_) => decode_errors += 1
+                }
+            }
+            .Ok(.Done) => break
+            .Err(_) => break
+        }
+    }
+    finish_stmt(move stmt, mut db)
+    (parsed, needed_steps, decode_errors)
+}
+
+priv fn query_agy_step_timestamps(mut db: bsqlite.Database, needed_steps: Set<i64>) -> Map<i64, i64> needs { std.sys.Fs } {
+    let step_ts: Map<i64, i64> = Map.new()
+    if needed_steps.len() == 0u64 { return step_ts }
+
+    let indices: Vec<i64> = needed_steps.items_view().to_vec()
+    let _ = std.sort.sort_by_key(mut indices, { x => x })
+
+    let chunk_size: u64 = 400u64
+    let i: u64 = 0u64
+    while i < indices.len() {
+        let end = min_u64(i + chunk_size, indices.len())
+        let sql_b = std.text.Builder.with_capacity(64u64 + (end - i) * 2u64)
+        sql_b.push_str("SELECT idx, metadata FROM steps WHERE idx IN (")
+        let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(end - i)
+        for j in i..end {
+            if j > i { sql_b.push_str(",") }
+            sql_b.push_str("?")
+            params.push(.Int(indices[j]))
+        }
+        sql_b.push_str(") AND metadata IS NOT NULL")
+        let sql = sql_b.finish()
+
+        if (try db.prepare(sql)) is .Ok(stmt) {
+            let bind_ok = for pi in 0u64..params.len() {
+                if (try stmt.bind((pi + 1u64).to_u32(), params[pi])) is .Err(_) {
+                    break false
+                }
+            } else { true }
+            if bind_ok {
+                while true {
+                    match (try stmt.step(mut db)) {
+                        .Ok(.Row) => {
+                            let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                            let .Ok(c1) = (try stmt.column(1u32)) else { continue }
+                            let sidx = ov_i64(c0)
+                            let smeta = ov_blob(c1)
+                            if extract_step_timestamp(smeta.view_of()) is .Some(ts) {
+                                step_ts.insert(sidx, ts)
+                            }
+                        }
+                        .Ok(.Done) => break
+                        .Err(_) => break
+                    }
+                }
+            }
+            finish_stmt(move stmt, mut db)
+        }
+        i = end
+    }
+    step_ts
+}
+
+priv fn query_agy_fallback_ts(mut db: bsqlite.Database, db_path: str) -> i64 needs { std.sys.Fs } {
+    if (try db.query("SELECT metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx LIMIT 1")) is .Ok(rs) {
+        if rs.cell(0u64, 0u64) is .Some(cell) {
+            let blob = ov_blob(cell)
+            if extract_step_timestamp(blob.view_of()) is .Some(ts) {
+                return ts
+            }
+        }
+    }
+    if (try db.query("SELECT data FROM trajectory_metadata_blob WHERE data IS NOT NULL LIMIT 1")) is .Ok(rs2) {
+        if rs2.cell(0u64, 0u64) is .Some(cell) {
+            let blob = ov_blob(cell)
+            if extract_traj_timestamp(blob.view_of()) is .Some(ts) {
+                return ts
+            }
+        }
+    }
+    file_mtime_sec(db_path)
+}
+
+/// Parses one Antigravity conversation `.db` file into cached events and decode error count.
+pub fn parse_agy_db(db_path: str) -> (Vec<CachedEvent>, i64) needs { std.sys.Fs } {
+    let .Some(db) = open_sqlite_ro(db_path) else { return ([], 0) }
+    defer bsqlite.Database.close(move db)
+
+    let (parsed, needed_steps, decode_errors) = query_agy_gen_rows(mut db)
+    if parsed.is_empty() {
+        return ([], decode_errors)
+    }
+
+    let step_ts = query_agy_step_timestamps(mut db, needed_steps)
+    let need_fallback = step_ts.len() < needed_steps.len()
+    if !need_fallback {
+        for i in 0u64..parsed.len() {
+            if !parsed[i].has_step_idx {
+                need_fallback = true
+                break
+            }
+        }
+    }
+    let fallback_ts: i64 = if need_fallback { query_agy_fallback_ts(mut db, db_path) } else { 0 }
+
+    let conv_key = "agy:$db_path"
+    let events: Vec<CachedEvent> = Vec.with_capacity(parsed.len())
+    for i in 0u64..parsed.len() {
+        let r = parsed[i]
+        let ts: i64 = 0
+        if r.has_step_idx {
+            ts = step_ts.get_view(r.step_idx) ?? 0
+        }
+        if ts == 0 {
+            ts = fallback_ts
+        }
+        let unreported = (r.input + r.output + r.cache_read + r.cache_write) == 0
+        events.push(CachedEvent {
+            source: .Agy
+            conv_key: conv_key.clone()
+            timestamp: ts
+            model: r.model.clone()
+            req_id: r.req_id.clone()
+            input: r.input
+            output: r.output
+            thinking: r.thinking
+            cache_read: r.cache_read
+            cache_write: r.cache_write
+            total_only: 0
+            duration_ms: r.duration_ms
+            unreported
+        })
+    }
+    (events, decode_errors)
+}
+
+/// Reads metadata from one Antigravity `conversation_summaries.db`, including fallback enrichment
+/// from the shadow table `conversations_fts_content` (bypassing FTS5 `prefix='1 2 3'` rejection).
+pub fn read_one_agy_summary_db(db_path: str) -> Vec<SessionMeta> needs { std.sys.Fs } {
+    let .Some(db) = open_sqlite_ro(db_path) else { return [] }
+    defer bsqlite.Database.close(move db)
+
+    let by_cid: Map<str, SessionMeta> = Map.new()
+
+    // 1. Primary summary table
+    if (try db.prepare("SELECT conversation_id, coalesce(title, ''), coalesce(preview, ''), coalesce(workspace_uris, '') FROM conversation_summaries")) is .Ok(stmt) {
+        while true {
+            match (try stmt.step(mut db)) {
+                .Ok(.Row) => {
+                    let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                    let .Ok(c1) = (try stmt.column(1u32)) else { continue }
+                    let .Ok(c2) = (try stmt.column(2u32)) else { continue }
+                    let .Ok(c3) = (try stmt.column(3u32)) else { continue }
+                    let cid = ov_str(c0).trim()
+                    if cid.is_empty() { continue }
+                    let title = truncate_chars(collapse_whitespace(ov_str(c1)), 160u64)
+                    let preview = truncate_chars(collapse_whitespace(ov_str(c2)), 240u64)
+                    let cwd = parse_workspace_uris(ov_str(c3))
+                    by_cid.insert(cid.clone(), SessionMeta {
+                        conv_key: "agy-id:$cid"
+                        session_id: cid
+                        title
+                        preview
+                        cwd
+                        source_path: ""
+                    })
+                }
+                .Ok(.Done) => break
+                .Err(_) => break
+            }
+        }
+        finish_stmt(move stmt, mut db)
+    }
+
+    // 2. Shadow table metadata rows (c1 = -1: c10 = title, c11 = workspace)
+    if (try db.prepare("SELECT c0, coalesce(c10, ''), coalesce(c11, '') FROM conversations_fts_content WHERE c1 = -1")) is .Ok(stmt) {
+        while true {
+            match (try stmt.step(mut db)) {
+                .Ok(.Row) => {
+                    let .Ok(v0) = (try stmt.column(0u32)) else { continue }
+                    let .Ok(v1) = (try stmt.column(1u32)) else { continue }
+                    let .Ok(v2) = (try stmt.column(2u32)) else { continue }
+                    let cid = ov_str(v0).trim()
+                    if cid.is_empty() { continue }
+                    let fts_title = truncate_chars(collapse_whitespace(ov_str(v1)), 160u64)
+                    let fts_ws = ov_str(v2).trim()
+                    let m = match by_cid.get_view(cid) {
+                        .Some(existing) => existing.to_owned()
+                        .None => SessionMeta {
+                            conv_key: "agy-id:$cid"
+                            session_id: cid.clone()
+                        }
+                    }
+                    let changed = false
+                    if m.title.is_empty() && !fts_title.is_empty() {
+                        m.title = fts_title
+                        changed = true
+                    }
+                    if m.cwd.is_empty() && !fts_ws.is_empty() && fts_ws.starts_with("/") {
+                        m.cwd = fts_ws
+                        changed = true
+                    }
+                    if changed || !by_cid.contains(cid) {
+                        by_cid.insert(cid, m)
+                    }
+                }
+                .Ok(.Done) => break
+                .Err(_) => break
+            }
+        }
+        finish_stmt(move stmt, mut db)
+    }
+
+    // 3. Shadow table content rows (c1 >= 0: c13 = user_body, c14 = agent_body)
+    // Stream linearly without ORDER BY to keep peak RSS tiny; track lowest c1 per cid.
+    let best_chunk: Map<str, i64> = Map.new()
+    if (try db.prepare("SELECT c0, c1, c3, coalesce(c13, ''), coalesce(c14, '') FROM conversations_fts_content WHERE c1 >= 0")) is .Ok(stmt) {
+        while true {
+            match (try stmt.step(mut db)) {
+                .Ok(.Row) => {
+                    let .Ok(v0) = (try stmt.column(0u32)) else { continue }
+                    let .Ok(v1) = (try stmt.column(1u32)) else { continue }
+                    let cid = ov_str(v0).trim()
+                    if cid.is_empty() { continue }
+                    let chunk_idx = ov_i64(v1)
+
+                    let already_has_preview = match by_cid.get_view(cid) {
+                        .Some(ex) => !ex.preview.is_empty()
+                        .None => false
+                    }
+                    let prev_chunk = best_chunk.get_view(cid)
+                    if already_has_preview && prev_chunk is .None {
+                        // Already had preview from conversation_summaries table; skip body decode.
+                        continue
+                    }
+                    if prev_chunk is .Some(pc) {
+                        if chunk_idx >= pc { continue }
+                    }
+
+                    let .Ok(v3) = (try stmt.column(3u32)) else { continue }
+                    let user_txt = collapse_whitespace(unwrap_agy_user_request(ov_str(v3)))
+                    let snippet = if !user_txt.is_empty() {
+                        truncate_chars(user_txt, 240u64)
+                    } else {
+                        let .Ok(v4) = (try stmt.column(4u32)) else { continue }
+                        truncate_chars(collapse_whitespace(ov_str(v4)), 240u64)
+                    }
+                    if snippet.is_empty() { continue }
+
+                    let m = match by_cid.get_view(cid) {
+                        .Some(existing) => existing.to_owned()
+                        .None => SessionMeta {
+                            conv_key: "agy-id:$cid"
+                            session_id: cid.clone()
+                        }
+                    }
+                    m.preview = snippet
+                    best_chunk.insert(cid.clone(), chunk_idx)
+                    by_cid.insert(cid, m)
+                }
+                .Ok(.Done) => break
+                .Err(_) => break
+            }
+        }
+        finish_stmt(move stmt, mut db)
+    }
+
+    let out: Vec<SessionMeta> = Vec.with_capacity(by_cid.len())
+    let keys = by_cid.keys_view()
+    for i in 0u64..keys.len {
+        if by_cid.get_view(keys[i]) is .Some(v) {
+            out.push(v.to_owned())
+        }
+    }
+    out
+}
+
+/// Discovers sibling and local `conversation_summaries.db` paths for Antigravity dirs.
+pub fn discover_agy_summary_dbs(agy_dirs: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..agy_dirs.len {
+        let dir = agy_dirs[i]
+        if dir.is_empty() { continue }
+        let parent = path_dir(dir)
+        let cands: Vec<str> = []
+        if !parent.is_empty() {
+            cands.push(std.path.join(parent, "conversation_summaries.db"))
+        }
+        cands.push(std.path.join(dir, "conversation_summaries.db"))
+        for ci in 0u64..cands.len() {
+            let p = cands[ci].clone()
+            if seen.contains(p) { continue }
+            seen.insert(p.clone())
+            if stat_db(p) is .Some(_) {
+                out.push(p)
+            }
+        }
+    }
+    out
+}
+
+// ============================= CODEX SCANNER =============================
+
+/// Extracts a 36-char UUID thread ID suffix from a Codex rollout filename.
+pub fn extract_codex_thread_id(name: str) -> str {
+    let base = strip_suffix_or(strip_suffix_or(name, ".zst"), ".jsonl")
+    if base.len() >= 36u64 {
+        let cand = base[(base.len() - 36u64)..base.len()]
+        if std.text.count(cand, "-") == 4u64 {
+            return cand.clone()
+        }
+    }
+    ""
+}
+
+/// Reads active threads from Codex `state_5.sqlite`.
+pub fn read_codex_state_threads(state_db: str) -> Vec<CodexStateThread> needs { std.sys.Fs } {
+    let .Some(db) = open_sqlite_ro(state_db) else { return [] }
+    defer bsqlite.Database.close(move db)
+
+    let out: Vec<CodexStateThread> = []
+    let ext_sql = "SELECT id, rollout_path, updated_at, coalesce(model, ''), tokens_used, coalesce(title, ''), coalesce(first_user_message, ''), coalesce(cwd, '') FROM threads WHERE tokens_used > 0"
+    if (try db.prepare(ext_sql)) is .Ok(stmt) {
+        while true {
+            match (try stmt.step(mut db)) {
+                .Ok(.Row) => {
+                    let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                    let .Ok(c1) = (try stmt.column(1u32)) else { continue }
+                    let .Ok(c2) = (try stmt.column(2u32)) else { continue }
+                    let .Ok(c3) = (try stmt.column(3u32)) else { continue }
+                    let .Ok(c4) = (try stmt.column(4u32)) else { continue }
+                    let .Ok(c5) = (try stmt.column(5u32)) else { continue }
+                    let .Ok(c6) = (try stmt.column(6u32)) else { continue }
+                    let .Ok(c7) = (try stmt.column(7u32)) else { continue }
+                    out.push(CodexStateThread {
+                        id: ov_str(c0)
+                        rollout_path: ov_str(c1)
+                        updated_at: ov_i64(c2)
+                        model: ov_str(c3).trim()
+                        tokens_used: ov_i64(c4)
+                        title: truncate_chars(ov_str(c5).trim(), 160u64)
+                        first_user_message: truncate_chars(collapse_whitespace(ov_str(c6)), 240u64)
+                        cwd: ov_str(c7).trim()
+                    })
+                }
+                .Ok(.Done) => break
+                .Err(_) => break
+            }
+        }
+        finish_stmt(move stmt, mut db)
+        return out
+    }
+
+    let basic_sql = "SELECT id, rollout_path, updated_at, coalesce(model, ''), tokens_used FROM threads WHERE tokens_used > 0"
+    if (try db.prepare(basic_sql)) is .Ok(stmt) {
+        while true {
+            match (try stmt.step(mut db)) {
+                .Ok(.Row) => {
+                    let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                    let .Ok(c1) = (try stmt.column(1u32)) else { continue }
+                    let .Ok(c2) = (try stmt.column(2u32)) else { continue }
+                    let .Ok(c3) = (try stmt.column(3u32)) else { continue }
+                    let .Ok(c4) = (try stmt.column(4u32)) else { continue }
+                    out.push(CodexStateThread {
+                        id: ov_str(c0)
+                        rollout_path: ov_str(c1)
+                        updated_at: ov_i64(c2)
+                        model: ov_str(c3).trim()
+                        tokens_used: ov_i64(c4)
+                    })
+                }
+                .Ok(.Done) => break
+                .Err(_) => break
+            }
+        }
+        finish_stmt(move stmt, mut db)
+    }
+    out
+}
+
+/// Discovers Codex `.jsonl` and `.jsonl.zst` rollouts under `sessions/` and `archived_sessions/`,
+/// deduplicating any thread UUID present in both active and archived directories (preferring `sessions/`).
+pub fn discover_codex_rollouts(codex_dir: str) -> Vec<CodexRolloutFile> needs { std.sys.Fs } {
+    let sessions_root = std.path.join(codex_dir, "sessions")
+    let archived_root = std.path.join(codex_dir, "archived_sessions")
+    let active_files = discover_files_matching([sessions_root], false, { _p, name =>
+        name.ends_with(".jsonl.zst") || name.ends_with(".jsonl")
+    })
+    let archived_files = discover_files_matching([archived_root], false, { _p, name =>
+        name.ends_with(".jsonl.zst") || name.ends_with(".jsonl")
+    })
+
+    let out: Vec<CodexRolloutFile> = Vec.with_capacity(active_files.len() + archived_files.len())
+    let seen_paths: Set<str> = Set.new()
+    let seen_active_tids: Set<str> = Set.new()
+
+    for i in 0u64..active_files.len() {
+        let f_path = active_files[i].path.clone()
+        let f_stamp = active_files[i].stamp
+        if seen_paths.contains(f_path) { continue }
+        seen_paths.insert(f_path.clone())
+        let name = path_base(f_path)
+        let is_zst = name.ends_with(".jsonl.zst")
+        let tid = extract_codex_thread_id(name)
+        if !tid.is_empty() {
+            seen_active_tids.insert(tid.clone())
+        }
+        out.push(CodexRolloutFile { path: f_path, thread_id: tid, is_zst, stamp: f_stamp })
+    }
+
+    for i in 0u64..archived_files.len() {
+        let f_path = archived_files[i].path.clone()
+        let f_stamp = archived_files[i].stamp
+        if seen_paths.contains(f_path) { continue }
+        let name = path_base(f_path)
+        let tid = extract_codex_thread_id(name)
+        if !tid.is_empty() && seen_active_tids.contains(tid) {
+            // Active copy already exists in sessions/; avoid double-counting archived duplicate.
+            continue
+        }
+        seen_paths.insert(f_path.clone())
+        let is_zst = name.ends_with(".jsonl.zst")
+        out.push(CodexRolloutFile { path: f_path, thread_id: tid, is_zst, stamp: f_stamp })
+    }
+
+    let _ = std.sort.sort_by_key(mut out, { x => x.path.clone() })
+    out
+}
+
+@derive(Copy, Eq)
+priv struct CodexUsage {
+    input_tokens: i64 = 0
+    cached_input_tokens: i64 = 0
+    cache_write_input_tokens: i64 = 0
+    output_tokens: i64 = 0
+    reasoning_output_tokens: i64 = 0
+    total_tokens: i64 = 0
+}
+
+priv fn parse_codex_usage(n: std.json.DocNode) -> CodexUsage {
+    CodexUsage {
+        input_tokens: doc_i64(n, "input_tokens")
+        cached_input_tokens: doc_i64(n, "cached_input_tokens")
+        cache_write_input_tokens: doc_i64(n, "cache_write_input_tokens")
+        output_tokens: doc_i64(n, "output_tokens")
+        reasoning_output_tokens: doc_i64(n, "reasoning_output_tokens")
+        total_tokens: doc_i64(n, "total_tokens")
+    }
+}
+
+priv struct CodexEventCtx {
+    conv_id: str = ""
+    path: str = ""
+    model: str = ""
+    ts_str: str = ""
+    fallback_ts: i64 = 0
+}
+
+priv fn normalize_codex_token_event(
+    ctx: CodexEventCtx,
+    has_tot: bool,
+    tot: CodexUsage,
+    has_last: bool,
+    last: CodexUsage,
+    prev_in: CodexUsage,
+    has_prev_in: bool,
+) -> (Option<CachedEvent>, CodexUsage, bool) {
+    let prev = prev_in
+    let has_prev = has_prev_in
+    let d_in: i64 = 0
+    let d_cached: i64 = 0
+    let d_cw: i64 = 0
+    let d_out: i64 = 0
+    let d_reason: i64 = 0
+
+    if has_tot && tot.total_tokens > 0 {
+        if has_prev
+            && tot.total_tokens == prev.total_tokens
+            && tot.input_tokens == prev.input_tokens
+            && tot.cached_input_tokens == prev.cached_input_tokens
+            && tot.output_tokens == prev.output_tokens {
+            return (.None, prev, true)
+        }
+        if !has_prev {
+            d_in = tot.input_tokens
+            d_cached = tot.cached_input_tokens
+            d_cw = tot.cache_write_input_tokens
+            d_out = tot.output_tokens
+            d_reason = tot.reasoning_output_tokens
+        } else if tot.total_tokens > prev.total_tokens && tot.input_tokens >= prev.input_tokens {
+            d_in = tot.input_tokens - prev.input_tokens
+            d_cached = max_i64(0, tot.cached_input_tokens - prev.cached_input_tokens)
+            d_cw = max_i64(0, tot.cache_write_input_tokens - prev.cache_write_input_tokens)
+            d_out = max_i64(0, tot.output_tokens - prev.output_tokens)
+            d_reason = max_i64(0, tot.reasoning_output_tokens - prev.reasoning_output_tokens)
+        } else if has_last {
+            d_in = last.input_tokens
+            d_cached = last.cached_input_tokens
+            d_cw = last.cache_write_input_tokens
+            d_out = last.output_tokens
+            d_reason = last.reasoning_output_tokens
+        }
+        prev = tot
+        has_prev = true
+    } else if has_last {
+        d_in = last.input_tokens
+        d_cached = last.cached_input_tokens
+        d_cw = last.cache_write_input_tokens
+        d_out = last.output_tokens
+        d_reason = last.reasoning_output_tokens
+    } else {
+        return (.None, prev, has_prev)
+    }
+
+    let cache_read = max_i64(0, d_cached)
+    let cache_write = max_i64(0, d_cw)
+    let uncached_input = max_i64(0, d_in - cache_read)
+    let output = max_i64(0, d_out)
+    let thinking = max_i64(0, d_reason)
+
+    if uncached_input + output + cache_read + cache_write == 0 {
+        return (.None, prev, has_prev)
+    }
+
+    let ts = ctx.fallback_ts
+    if !ctx.ts_str.is_empty() {
+        let parsed = parse_timestamp_sec(ctx.ts_str)
+        if parsed > 0 { ts = parsed }
+    }
+    let ck = if ctx.conv_id.is_empty() { ctx.path.clone() } else { ctx.conv_id.clone() }
+    let ev = CachedEvent {
+        source: .Codex
+        conv_key: "codex:$ck"
+        timestamp: ts
+        model: ctx.model.clone()
+        req_id: ""
+        input: uncached_input
+        output
+        thinking
+        cache_read
+        cache_write
+        total_only: 0
+        duration_ms: 0
+        unreported: false
+    }
+    (.Some(ev), prev, has_prev)
+}
+
+/// Parses one Codex `.jsonl` or `.jsonl.zst` rollout file using streaming decompression.
+/// Returns `(events, ok)` where `ok == false` signals a read/decompress error.
+pub fn parse_codex_rollout(path: str, thread_id: str, fallback_model: str) -> (Vec<CachedEvent>, bool) needs { std.sys.Fs } {
+    let fallback_ts = file_mtime_sec(path)
+    let conv_id = thread_id.clone()
+    let current_model = fallback_model.trim()
+    if current_model.is_empty() {
+        current_model = "codex"
+    }
+
+    let prev = CodexUsage {}
+    let has_prev = false
+    let events: Vec<CachedEvent> = []
+    let record_events: Vec<CachedEvent> = []
+    let seen_records: Set<str> = Set.new()
+    let doc = std.json.Doc.new()
+
+    let tag_meta = std.bytes.of_str("\"session_meta\"")
+    let tag_turn = std.bytes.of_str("\"turn_context\"")
+    let tag_tc = std.bytes.of_str("\"token_count\"")
+    let tag_tur = std.bytes.of_str("\"token_usage_record\"")
+
+    let ok = stream_lines_auto(path, { line =>
+        let has_meta = bytes_contains(line, tag_meta.view_of())
+        let has_turn = bytes_contains(line, tag_turn.view_of())
+        let has_tc = bytes_contains(line, tag_tc.view_of())
+        let has_tur = bytes_contains(line, tag_tur.view_of())
+        if !(has_meta || has_turn || has_tc || has_tur) {
+            return
+        }
+        if (try doc.parse_bytes_into(line)) is .Err(_) {
+            return
+        }
+        let root = doc.root()
+        let typ = doc_str(root, "type")
+        let .Some(payload) = root.get("payload") else { return }
+
+        if typ == "session_meta" {
+            if conv_id.is_empty() {
+                let id = doc_str(payload, "id").trim()
+                if !id.is_empty() { conv_id = id }
+            }
+        } else if typ == "turn_context" {
+            let m = doc_str(payload, "model").trim()
+            if !m.is_empty() { current_model = m }
+        } else if typ == "event_msg" && has_tc {
+            if doc_str(payload, "type") == "token_count" {
+                if payload.get("info") is .Some(info) {
+                    let has_tot = false
+                    let tot = CodexUsage {}
+                    if info.get("total_token_usage") is .Some(tn) {
+                        if tn.is_object() {
+                            has_tot = true
+                            tot = parse_codex_usage(tn)
+                        }
+                    }
+                    let has_last = false
+                    let last = CodexUsage {}
+                    if info.get("last_token_usage") is .Some(ln) {
+                        if ln.is_object() {
+                            has_last = true
+                            last = parse_codex_usage(ln)
+                        }
+                    }
+                    let ts_str = doc_str(root, "timestamp")
+                    let ctx = CodexEventCtx {
+                        conv_id: conv_id.clone()
+                        path: path.clone()
+                        model: current_model.clone()
+                        ts_str
+                        fallback_ts
+                    }
+                    let (opt_ev, next_prev, next_has_prev) = normalize_codex_token_event(
+                        ctx, has_tot, tot, has_last, last, prev, has_prev,
+                    )
+                    prev = next_prev
+                    has_prev = next_has_prev
+                    if opt_ev is .Some(ev) {
+                        events.push(ev)
+                    }
+                }
+            }
+        } else if typ == "token_usage_record" {
+            if payload.get("usage") is .Some(un) {
+                if un.is_object() {
+                    let rec_key = doc_str(payload, "response_id").trim()
+                    if rec_key.is_empty() {
+                        if doc_opt_i64(root, "ordinal") is .Some(ord) {
+                            rec_key = "ord:$ord"
+                        }
+                    }
+                    if !rec_key.is_empty() {
+                        if seen_records.contains(rec_key) { return }
+                        seen_records.insert(rec_key)
+                    }
+                    let u = parse_codex_usage(un)
+                    let ts_str = doc_str(root, "timestamp")
+                    let ctx = CodexEventCtx {
+                        conv_id: conv_id.clone()
+                        path: path.clone()
+                        model: current_model.clone()
+                        ts_str
+                        fallback_ts
+                    }
+                    let (opt_ev, _, _) = normalize_codex_token_event(
+                        ctx, false, CodexUsage {}, true, u, CodexUsage {}, false,
+                    )
+                    if opt_ev is .Some(ev) {
+                        record_events.push(ev)
+                    }
+                }
+            }
+        }
+    })
+
+    let final_events = if events.is_empty() && !record_events.is_empty() {
+        move record_events
+    } else {
+        move events
+    }
+
+    let final_id = if conv_id.is_empty() { path.clone() } else { conv_id }
+    let conv_key = "codex:$final_id"
+    for i in 0u64..final_events.len() {
+        final_events[i].conv_key = conv_key.clone()
+    }
+    (final_events, ok)
+}
+
+// ============================= OMP & PI SCANNER =============================
+
+priv struct PiEventCtx {
+    src: SourceKey = .Pi
+    session_id: str = ""
+    path: str = ""
+    entry_id: str = ""
+    model: str = ""
+    req_id: str = ""
+    ts: i64 = 0
+    is_model_usage: bool = false
+}
+
+priv fn build_pi_event(ctx: PiEventCtx, usage_node: std.json.DocNode) -> Option<CachedEvent> {
+    let inp = max_i64(0, doc_i64(usage_node, "input"))
+    let out = max_i64(0, doc_i64(usage_node, "output"))
+    let cr = max_i64(0, doc_i64(usage_node, "cacheRead"))
+    let cw = max_i64(0, doc_i64(usage_node, "cacheWrite"))
+    let think = max_i64(0, doc_i64(usage_node, "reasoning"))
+    let tot_tokens = doc_i64(usage_node, "totalTokens")
+    let total_only: i64 = if inp + out + cr + cw == 0 && tot_tokens > 0 { tot_tokens } else { 0 }
+    if inp + out + cr + cw + total_only == 0 {
+        return .None
+    }
+
+    let src = if ctx.src is .All { SourceKey.Pi } else { ctx.src }
+    let src_code = src.code()
+    let m = ctx.model.trim()
+    if m.is_empty() { m = src_code.clone() }
+    let ck = if ctx.session_id.is_empty() { ctx.path.clone() } else { ctx.session_id.clone() }
+    let eid = ctx.entry_id.trim()
+    let final_req = if ctx.is_model_usage && !ctx.session_id.is_empty() && !eid.is_empty() {
+        "${src_code}:model_usage:${ctx.session_id}:${eid}"
+    } else {
+        ctx.req_id.clone()
+    }
+
+    .Some(CachedEvent {
+        source: src
+        conv_key: "${src_code}:${ck}"
+        timestamp: ctx.ts
+        model: m
+        req_id: final_req
+        input: inp
+        output: out
+        thinking: think
+        cache_read: cr
+        cache_write: cw
+        total_only
+        duration_ms: 0
+        unreported: false
+    })
+}
+
+/// Parses one OMP or Pi `.jsonl` session file, respecting fork `inheritedThroughEntryId` boundaries.
+pub fn parse_pi_session(path: str, src: SourceKey) -> (Vec<CachedEvent>, SessionMeta, bool) needs { std.sys.Fs } {
+    let fallback_ts = file_mtime_sec(path)
+    let is_subagent = path.contains("/run-")
+
+    let session_id = ""
+    let cwd = ""
+    let title = ""
+    let first_user = ""
+    let header_ts: i64 = 0
+    let has_header_ts = false
+    let parent_session = ""
+    let inherited_id = ""
+    let inherited_bytes: Vec<u8> = []
+    let inherited_hit = false
+    let skipping = false
+    let line_idx: u64 = 0u64
+    let events: Vec<CachedEvent> = []
+    let doc = std.json.Doc.new()
+
+    let tag_usage = std.bytes.of_str("\"usage\"")
+    let tag_title = std.bytes.of_str("\"title\"")
+    let tag_info = std.bytes.of_str("\"session_info\"")
+    let tag_user = std.bytes.of_str("\"user\"")
+
+    let ok = stream_plain_lines(path, { line =>
+        line_idx += 1u64
+        if line_idx <= 2u64 && session_id.is_empty() {
+            if (try doc.parse_bytes_into(line)) is .Ok(_) {
+                let root = doc.root()
+                if doc_str(root, "type") == "session" {
+                    session_id = doc_str(root, "id").trim()
+                    parent_session = doc_str(root, "parentSession").trim()
+                    inherited_id = doc_str(root, "inheritedThroughEntryId").trim()
+                    if root.get("timestamp") is .Some(tn) {
+                        if parse_flexible_ts_node(tn) is .Some(hts) {
+                            header_ts = hts
+                            has_header_ts = true
+                        }
+                    }
+                    if cwd.is_empty() { cwd = doc_str(root, "cwd").trim() }
+                    if title.is_empty() { title = doc_str(root, "title").trim() }
+                    if !inherited_id.is_empty() {
+                        skipping = true
+                        inherited_bytes = std.bytes.of_str(inherited_id)
+                    }
+                    return
+                }
+            }
+        }
+
+        if skipping {
+            if bytes_contains(line, inherited_bytes.view_of()) {
+                if (try doc.parse_bytes_into(line)) is .Ok(_) {
+                    let root = doc.root()
+                    if doc_str(root, "id").trim() == inherited_id {
+                        skipping = false
+                        inherited_hit = true
+                    }
+                }
+            }
+            return
+        }
+
+        if bytes_contains(line, tag_usage.view_of()) {
+            if (try doc.parse_bytes_into(line)) is .Err(_) { return }
+            let root = doc.root()
+            let ts: i64 = 0
+            let has_ts = false
+            if root.get("timestamp") is .Some(tn) {
+                if parse_flexible_ts_node(tn) is .Some(v) {
+                    ts = v
+                    has_ts = true
+                }
+            }
+            if !has_ts {
+                if root.get("message") is .Some(mn) {
+                    if mn.get("timestamp") is .Some(mtn) {
+                        if parse_flexible_ts_node(mtn) is .Some(v) {
+                            ts = v
+                            has_ts = true
+                        }
+                    }
+                }
+            }
+            if inherited_id.is_empty() && !parent_session.is_empty() && !is_subagent {
+                if !has_header_ts || !has_ts || ts <= header_ts {
+                    return
+                }
+            }
+            if !has_ts { ts = fallback_ts }
+
+            let typ = doc_str(root, "type")
+            let entry_id = doc_str(root, "id")
+            if typ == "model_usage" {
+                if root.get("usage") is .Some(un) {
+                    if un.is_object() {
+                        let ctx = PiEventCtx {
+                            src
+                            session_id: session_id.clone()
+                            path: path.clone()
+                            entry_id
+                            model: doc_str(root, "model")
+                            req_id: ""
+                            ts
+                            is_model_usage: true
+                        }
+                        if build_pi_event(ctx, un) is .Some(ev) {
+                            events.push(ev)
+                        }
+                    }
+                }
+            } else if typ == "message" {
+                if root.get("message") is .Some(mn) {
+                    if doc_str(mn, "role") == "assistant" {
+                        if mn.get("usage") is .Some(un) {
+                            if un.is_object() {
+                                let req_id = doc_str(mn, "responseId").trim()
+                                if req_id.is_empty() {
+                                    req_id = doc_str(mn, "requestId").trim()
+                                }
+                                let ctx = PiEventCtx {
+                                    src
+                                    session_id: session_id.clone()
+                                    path: path.clone()
+                                    entry_id
+                                    model: doc_str(mn, "model")
+                                    req_id
+                                    ts
+                                    is_model_usage: false
+                                }
+                                if build_pi_event(ctx, un) is .Some(ev) {
+                                    events.push(ev)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        let need_title = title.is_empty() && (bytes_contains(line, tag_title.view_of()) || bytes_contains(line, tag_info.view_of()))
+        let need_user = first_user.is_empty() && bytes_contains(line, tag_user.view_of())
+        if need_title || need_user {
+            if (try doc.parse_bytes_into(line)) is .Err(_) { return }
+            let root = doc.root()
+            let typ = doc_str(root, "type")
+            if typ == "title" {
+                let t = doc_str(root, "title").trim()
+                if !t.is_empty() { title = t }
+            } else if typ == "session_info" {
+                let nm = doc_str(root, "name").trim()
+                if !nm.is_empty() {
+                    title = nm
+                } else {
+                    let t = doc_str(root, "title").trim()
+                    if !t.is_empty() { title = t }
+                }
+            } else if first_user.is_empty() && typ == "message" {
+                if root.get("message") is .Some(mn) {
+                    if doc_str(mn, "role") == "user" {
+                        if mn.get("content") is .Some(cn) {
+                            let txt = collapse_whitespace(extract_content_text_node(cn))
+                            if !txt.is_empty() {
+                                first_user = truncate_chars(txt, 220u64)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+
+    if !inherited_id.is_empty() && !inherited_hit {
+        return ([], SessionMeta {}, ok)
+    }
+    let ck = if session_id.is_empty() { path.clone() } else { session_id.clone() }
+    let src_code = src.code()
+    let meta = SessionMeta {
+        conv_key: "${src_code}:${ck}"
+        session_id: ck
+        title
+        preview: first_user
+        cwd
+        source_path: path.clone()
+    }
+    (events, meta, ok)
+}
+
+// ============================= CLAUDE CODE SCANNER =============================
+
+/// Parses one Claude Code `.jsonl` session file (or subagent file), keeping the final
+/// usage row per `message.id` to avoid double-counting multi-block streaming chunks.
+pub fn parse_claude_session(path: str) -> (Vec<CachedEvent>, SessionMeta, bool) needs { std.sys.Fs } {
+    let fallback_ts = file_mtime_sec(path)
+    let tag_asst = std.bytes.of_str("\"assistant\"")
+    let tag_user = std.bytes.of_str("\"user\"")
+    let tag_usage = std.bytes.of_str("\"usage\"")
+    let tag_title = std.bytes.of_str("\"summary\"")
+
+    let by_msg_id: Map<str, u64> = Map.new()
+    let events: Vec<CachedEvent> = []
+    let session_id = ""
+    let cwd = ""
+    let title = ""
+    let first_user = ""
+    let doc = std.json.Doc.new()
+
+    let ok = stream_plain_lines(path, { line =>
+        let is_asst = bytes_contains(line, tag_asst.view_of()) && bytes_contains(line, tag_usage.view_of())
+        let is_user = (first_user.is_empty() || cwd.is_empty() || session_id.is_empty()) && bytes_contains(line, tag_user.view_of())
+        let is_sum = title.is_empty() && bytes_contains(line, tag_title.view_of())
+        if !(is_asst || is_user || is_sum) { return }
+
+        if (try doc.parse_bytes_into(line)) is .Err(_) { return }
+        let root = doc.root()
+
+        if session_id.is_empty() {
+            let sid = doc_str(root, "sessionId").trim()
+            if !sid.is_empty() { session_id = sid }
+        }
+        if cwd.is_empty() {
+            let c = doc_str(root, "cwd").trim()
+            if !c.is_empty() { cwd = c }
+        }
+
+        let typ = doc_str(root, "type")
+        if title.is_empty() && typ == "summary" {
+            let sum_txt = collapse_whitespace(doc_str(root, "summary"))
+            if !sum_txt.is_empty() {
+                title = truncate_chars(sum_txt, 160u64)
+            }
+        }
+
+        if first_user.is_empty() && typ == "user" && !doc_bool(root, "isMeta") && !doc_bool(root, "isSidechain") {
+            if root.get("message") is .Some(mn) {
+                if mn.get("content") is .Some(cn) {
+                    let txt = collapse_whitespace(extract_content_text_node(cn))
+                    if !txt.is_empty() {
+                        first_user = truncate_chars(txt, 220u64)
+                    }
+                }
+            }
+        }
+
+        if typ == "assistant" {
+            let .Some(mn) = root.get("message") else { return }
+            let .Some(un) = mn.get("usage") else { return }
+            if !un.is_object() { return }
+
+            let inp = max_i64(0, doc_i64(un, "input_tokens"))
+            let cr = max_i64(0, doc_i64(un, "cache_read_input_tokens"))
+            let cw = max_i64(0, doc_i64(un, "cache_creation_input_tokens"))
+            let out = max_i64(0, doc_i64(un, "output_tokens"))
+            let think: i64 = 0
+            if un.get("output_tokens_details") is .Some(det) {
+                think = max_i64(0, doc_i64(det, "thinking_tokens"))
+            }
+            if inp + cr + cw + out <= 0 { return }
+
+            let ts = fallback_ts
+            if root.get("timestamp") is .Some(tn) {
+                if parse_flexible_ts_node(tn) is .Some(v) { ts = v }
+            }
+            let sid = doc_str(root, "sessionId").trim()
+            if sid.is_empty() { sid = session_id.clone() }
+            if sid.is_empty() { sid = path.clone() }
+            let model = doc_str(mn, "model").trim()
+            if model.is_empty() { model = "claude" }
+            let msg_id = doc_str(mn, "id").trim()
+            let req_id = if msg_id.is_empty() { "" } else { "claude:$msg_id" }
+
+            let ev = CachedEvent {
+                source: .Claude
+                conv_key: "claude:$sid"
+                timestamp: ts
+                model
+                req_id
+                input: inp
+                output: out
+                thinking: think
+                cache_read: cr
+                cache_write: cw
+                total_only: 0
+                duration_ms: 0
+                unreported: false
+            }
+            if !msg_id.is_empty() {
+                if by_msg_id.get_view(msg_id) is .Some(pos) {
+                    events[pos] = ev
+                } else {
+                    by_msg_id.insert(msg_id, events.len())
+                    events.push(ev)
+                }
+            } else {
+                events.push(ev)
+            }
+        }
+    })
+
+    if session_id.is_empty() {
+        session_id = strip_suffix_or(path_base(path), ".jsonl")
+    }
+    let meta = SessionMeta {
+        conv_key: "claude:$session_id"
+        session_id
+        title
+        preview: first_user
+        cwd
+        source_path: path.clone()
+    }
+    (events, meta, ok)
+}
+
+// ============================= OPENCODE SCANNER (v1 & v2) =============================
+
+priv fn parse_opencode_msg_row(
+    id: str,
+    session_id: str,
+    time_created_raw: i64,
+    data_str: str,
+    mut doc: std.json.Doc,
+) -> (Option<CachedEvent>, bool) {
+    if (try doc.parse_into(data_str)) is .Err(_) {
+        return (.None, true)
+    }
+    let root = doc.root()
+    let .Some(toks) = root.get("tokens") else { return (.None, false) }
+    if !toks.is_object() { return (.None, false) }
+
+    let inp = max_i64(0, doc_i64(toks, "input"))
+    let out = max_i64(0, doc_i64(toks, "output"))
+    let reason = max_i64(0, doc_i64(toks, "reasoning"))
+    let cr: i64 = 0
+    let cw: i64 = 0
+    if toks.get("cache") is .Some(cn) {
+        cr = max_i64(0, doc_i64(cn, "read"))
+        cw = max_i64(0, doc_i64(cn, "write"))
+    }
+    let total_out = out + reason
+    if inp + total_out + cr + cw == 0 {
+        return (.None, false)
+    }
+
+    let model = doc_str(root, "modelID").trim()
+    if model.is_empty() {
+        if root.get("model") is .Some(mn) {
+            if mn.as_str() is .Some(ms) {
+                model = ms.trim()
+            } else if mn.is_object() {
+                model = doc_str(mn, "id").trim()
+                if model.is_empty() {
+                    model = doc_str(mn, "modelID").trim()
+                }
+            }
+        }
+    }
+    if model.is_empty() { model = "opencode" }
+
+    let ts = normalize_epoch_sec(time_created_raw)
+    (.Some(CachedEvent {
+        source: .OpenCode
+        conv_key: "opencode:$session_id"
+        timestamp: ts
+        model
+        req_id: "opencode:$id"
+        input: inp
+        output: total_out
+        thinking: reason
+        cache_read: cr
+        cache_write: cw
+        total_only: 0
+        duration_ms: 0
+        unreported: false
+    }), false)
+}
+
+/// Parses OpenCode `opencode.db` supporting both v2 (`session_message`/`session_v2`)
+/// and v1 (`message`/`session`) schemas.
+pub fn parse_opencode_db(db_path: str) -> (Vec<CachedEvent>, Vec<SessionMeta>, i64) needs { std.sys.Fs } {
+    let .Some(db) = open_sqlite_ro(db_path) else { return ([], [], 0) }
+    defer bsqlite.Database.close(move db)
+
+    let events: Vec<CachedEvent> = []
+    let metas: Vec<SessionMeta> = []
+    let decode_errs: i64 = 0
+    let doc = std.json.Doc.new()
+    let got_v2_msgs = false
+
+    // Try v2 schema first: session_message
+    if (try db.prepare("SELECT id, session_id, time_created, data FROM session_message WHERE type = 'assistant' AND data LIKE '%\"tokens\"%'")) is .Ok(stmt) {
+        got_v2_msgs = true
+        while true {
+            match (try stmt.step(mut db)) {
+                .Ok(.Row) => {
+                    let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                    let .Ok(c1) = (try stmt.column(1u32)) else { continue }
+                    let .Ok(c2) = (try stmt.column(2u32)) else { continue }
+                    let .Ok(c3) = (try stmt.column(3u32)) else { continue }
+                    let (opt_ev, is_err) = parse_opencode_msg_row(ov_str(c0), ov_str(c1), ov_i64(c2), ov_str(c3), mut doc)
+                    if is_err { decode_errs += 1 }
+                    if opt_ev is .Some(ev) { events.push(ev) }
+                }
+                .Ok(.Done) => break
+                .Err(_) => break
+            }
+        }
+        finish_stmt(move stmt, mut db)
+    }
+
+    // Fallback to v1 / legacy `message` table if session_message didn't exist or yielded 0 events
+    if !got_v2_msgs || events.is_empty() {
+        if (try db.prepare("SELECT id, session_id, time_created, data FROM message WHERE data LIKE '%\"tokens\"%'")) is .Ok(stmt) {
+            while true {
+                match (try stmt.step(mut db)) {
+                    .Ok(.Row) => {
+                        let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                        let .Ok(c1) = (try stmt.column(1u32)) else { continue }
+                        let .Ok(c2) = (try stmt.column(2u32)) else { continue }
+                        let .Ok(c3) = (try stmt.column(3u32)) else { continue }
+                        let (opt_ev, is_err) = parse_opencode_msg_row(ov_str(c0), ov_str(c1), ov_i64(c2), ov_str(c3), mut doc)
+                        if is_err { decode_errs += 1 }
+                        if opt_ev is .Some(ev) { events.push(ev) }
+                    }
+                    .Ok(.Done) => break
+                    .Err(_) => break
+                }
+            }
+            finish_stmt(move stmt, mut db)
+        }
+    }
+
+    // Metadata: try session_v2 then fallback session
+    let meta_seen: Set<str> = Set.new()
+    if (try db.prepare("SELECT id, coalesce(title, ''), coalesce(directory, '') FROM session_v2")) is .Ok(stmt) {
+        while true {
+            match (try stmt.step(mut db)) {
+                .Ok(.Row) => {
+                    let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                    let .Ok(c1) = (try stmt.column(1u32)) else { continue }
+                    let .Ok(c2) = (try stmt.column(2u32)) else { continue }
+                    let sid = ov_str(c0).trim()
+                    if sid.is_empty() || meta_seen.contains(sid) { continue }
+                    meta_seen.insert(sid.clone())
+                    metas.push(SessionMeta {
+                        conv_key: "opencode:$sid"
+                        session_id: sid
+                        title: ov_str(c1).trim()
+                        preview: ""
+                        cwd: ov_str(c2).trim()
+                        source_path: db_path.clone()
+                    })
+                }
+                .Ok(.Done) => break
+                .Err(_) => break
+            }
+        }
+        finish_stmt(move stmt, mut db)
+    }
+
+    if metas.is_empty() {
+        if (try db.prepare("SELECT id, coalesce(title, ''), coalesce(directory, '') FROM session")) is .Ok(stmt) {
+            while true {
+                match (try stmt.step(mut db)) {
+                    .Ok(.Row) => {
+                        let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                        let .Ok(c1) = (try stmt.column(1u32)) else { continue }
+                        let .Ok(c2) = (try stmt.column(2u32)) else { continue }
+                        let sid = ov_str(c0).trim()
+                        if sid.is_empty() || meta_seen.contains(sid) { continue }
+                        meta_seen.insert(sid.clone())
+                        metas.push(SessionMeta {
+                            conv_key: "opencode:$sid"
+                            session_id: sid
+                            title: ov_str(c1).trim()
+                            preview: ""
+                            cwd: ov_str(c2).trim()
+                            source_path: db_path.clone()
+                        })
+                    }
+                    .Ok(.Done) => break
+                    .Err(_) => break
+                }
+            }
+            finish_stmt(move stmt, mut db)
+        }
+    }
+
+    (events, metas, decode_errs)
+}

@@ -1,0 +1,845 @@
+/// Comprehensive unit tests for protobuf decoding, all 15 AI agent scanners,
+/// incremental SQLite scan cache, cross-file deduplication, streaks, heatmaps, and ranges.
+namespace tokbar
+
+// ============================= Protobuf Test Builders =============================
+
+priv fn pb_push_varint(mut b: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    while v >= 0x80u64 {
+        b.push_byte(((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    b.push_byte(v.to_u8())
+}
+
+priv fn pb_push_field_varint(mut b: std.bytes.Bytes, field_num: u64, v: u64) {
+    pb_push_varint(mut b, (field_num << 3u64) | 0u64)
+    pb_push_varint(mut b, v)
+}
+
+priv fn pb_push_field_bytes(mut b: std.bytes.Bytes, field_num: u64, payload: [u8]) {
+    pb_push_varint(mut b, (field_num << 3u64) | 2u64)
+    pb_push_varint(mut b, payload.len)
+    b.push_bytes(payload)
+}
+
+priv fn pb_push_field_str(mut b: std.bytes.Bytes, field_num: u64, s: str) {
+    let raw = std.bytes.of_str(s)
+    pb_push_field_bytes(mut b, field_num, raw.view_of())
+}
+
+priv fn make_step_meta_blob(ts: i64) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+    pb_push_field_varint(mut inner, 1u64, ts.to_u64())
+    let outer = std.bytes.Bytes.new()
+    pb_push_field_bytes(mut outer, 1u64, inner.view_of())
+    std.bytes.Bytes.into_vec(move outer)
+}
+
+priv fn make_traj_meta_blob(ts: i64) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+    pb_push_field_varint(mut inner, 1u64, ts.to_u64())
+    let outer = std.bytes.Bytes.new()
+    pb_push_field_bytes(mut outer, 2u64, inner.view_of())
+    std.bytes.Bytes.into_vec(move outer)
+}
+
+priv struct GenBlobSpec {
+    model_display: str = ""
+    model_slug: str = "gemini-4-neon"
+    req_id: str = ""
+    step_idx: i64 = 1
+    input: u64 = 0u64
+    output: u64 = 0u64
+    thinking: u64 = 0u64
+    cache_read: u64 = 0u64
+    cache_write: u64 = 0u64
+    dur_sec: u64 = 0u64
+    dur_nanos: u64 = 0u64
+}
+
+priv fn make_gen_meta_blob(spec: GenBlobSpec) -> Vec<u8> {
+    let usage = std.bytes.Bytes.new()
+    pb_push_field_varint(mut usage, 1u64, 1532u64)
+    pb_push_field_varint(mut usage, 2u64, spec.input)
+    pb_push_field_varint(mut usage, 3u64, spec.output)
+    if spec.cache_write > 0u64 {
+        pb_push_field_varint(mut usage, 4u64, spec.cache_write)
+    }
+    if spec.cache_read > 0u64 {
+        pb_push_field_varint(mut usage, 5u64, spec.cache_read)
+    }
+    if spec.thinking > 0u64 {
+        pb_push_field_varint(mut usage, 9u64, spec.thinking)
+    }
+    if !spec.req_id.is_empty() {
+        pb_push_field_str(mut usage, 11u64, spec.req_id)
+    }
+
+    let dur = std.bytes.Bytes.new()
+    pb_push_field_varint(mut dur, 1u64, spec.dur_sec)
+    if spec.dur_nanos > 0u64 {
+        pb_push_field_varint(mut dur, 2u64, spec.dur_nanos)
+    }
+
+    let kv = std.bytes.Bytes.new()
+    pb_push_field_str(mut kv, 1u64, "last_step_index")
+    pb_push_field_str(mut kv, 2u64, std.text.show(spec.step_idx))
+
+    let m1 = std.bytes.Bytes.new()
+    pb_push_field_bytes(mut m1, 4u64, usage.view_of())
+    pb_push_field_bytes(mut m1, 11u64, dur.view_of())
+    if !spec.model_slug.is_empty() {
+        pb_push_field_str(mut m1, 19u64, spec.model_slug)
+    }
+    pb_push_field_bytes(mut m1, 20u64, kv.view_of())
+    if !spec.model_display.is_empty() {
+        pb_push_field_str(mut m1, 21u64, spec.model_display)
+    }
+
+    let outer = std.bytes.Bytes.new()
+    pb_push_field_bytes(mut outer, 1u64, m1.view_of())
+    std.bytes.Bytes.into_vec(move outer)
+}
+
+priv struct AgyRowSpec {
+    idx: i64
+    step_idx: i64
+    ts: i64
+    blob: Vec<u8>
+}
+
+priv fn create_test_agy_db(path: str, rows: [AgyRowSpec]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(
+        "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+         CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+         CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);"
+    )?
+    for i in 0u64..rows.len {
+        let r = rows[i]
+        let sblob = make_step_meta_blob(r.ts)
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO steps(idx, metadata) VALUES (?, ?)",
+            [.Int(r.step_idx), bsqlite.OwnedVal.blob(sblob.view_of())],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO gen_metadata(idx, data) VALUES (?, ?)",
+            [.Int(r.idx), bsqlite.OwnedVal.blob(r.blob.view_of())],
+        )?
+    }
+}
+
+priv fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = path_dir(path)
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+// ============================= Unit Tests =============================
+
+test "proto decode gen_metadata, timestamps, fallbacks, and errors" {
+    let blob = make_gen_meta_blob(GenBlobSpec {
+        model_display: "Gemini 4 Neon (High)"
+        req_id: "req-123"
+        step_idx: 7
+        input: 1000u64
+        output: 500u64
+        thinking: 200u64
+        cache_read: 9000u64
+        cache_write: 50u64
+        dur_sec: 12u64
+        dur_nanos: 345_000_000u64
+    })
+    let row_opt = parse_gen_metadata_row(blob.view_of())?
+    let .Some(row) = row_opt else { assert false }
+    assert row.model == "Gemini 4 Neon (High)"
+    assert row.req_id == "req-123"
+    assert row.input == 1000
+    assert row.output == 500
+    assert row.thinking == 200
+    assert row.cache_read == 9000
+    assert row.cache_write == 50
+    assert row.duration_ms == 12345
+    assert row.has_step_idx && row.step_idx == 7
+
+    // Fallback to model_slug when display name absent
+    let slug_blob = make_gen_meta_blob(GenBlobSpec {
+        model_display: ""
+        model_slug: "claude-opus-4"
+        input: 100u64
+    })
+    let .Some(srow) = parse_gen_metadata_row(slug_blob.view_of())? else { assert false }
+    assert srow.model == "claude-opus-4"
+
+    // Fallback to Model #ID when both display and slug absent
+    let id_blob = make_gen_meta_blob(GenBlobSpec {
+        model_display: ""
+        model_slug: ""
+        input: 100u64
+    })
+    let .Some(irow) = parse_gen_metadata_row(id_blob.view_of())? else { assert false }
+    assert irow.model == "Model #1532"
+
+    // Step & Trajectory timestamps
+    let step_blob = make_step_meta_blob(1_796_900_000)
+    assert extract_step_timestamp(step_blob.view_of()) == .Some(1_796_900_000)
+    let traj_blob = make_traj_meta_blob(1_796_900_500)
+    assert extract_traj_timestamp(traj_blob.view_of()) == .Some(1_796_900_500)
+    let bad_ts_blob = make_step_meta_blob(12345)
+    assert extract_step_timestamp(bad_ts_blob.view_of()) is .None
+
+    // Malformed blobs fail cleanly
+    let bad_wire: Vec<u8> = [0x0bu8] // wire type 3 (unsupported)
+    assert (try parse_gen_metadata_row(bad_wire.view_of())) is .Err(.WireType)
+    let trunc_varint: Vec<u8> = [0x80u8, 0x80u8]
+    assert (try parse_gen_metadata_row(trunc_varint.view_of())) is .Err(.Truncated)
+}
+
+test "antigravity dedup, summaries + fts_content enrichment, cache hit, promotion, and deletion" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let tmp = std.r#test.TempDir.with_prefix("tokbar-agy-")?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+    let root = tmp.path().clone()
+    let conv_dir = std.path.join(root, "conversations")
+    std.sys.Fs.make_dir_all(conv_dir)?
+    let cache_path = std.path.join(root, "scan_cache.sqlite")
+
+    // Fixed timestamp: 2026-12-10 15:00:00 UTC
+    let now_sec: i64 = 1_796_914_800
+    let ts_today = now_sec - 3600
+    let ts_yesterday = now_sec - 25 * 3600
+
+    let db1 = std.path.join(conv_dir, "conv-a.db")
+    create_test_agy_db(db1, [
+        AgyRowSpec {
+            idx: 0, step_idx: 1, ts: ts_yesterday,
+            blob: make_gen_meta_blob(GenBlobSpec {
+                model_display: "Gemini 4 Neon (High)", req_id: "req-1", step_idx: 1,
+                input: 1000u64, output: 400u64, thinking: 150u64, cache_read: 4000u64, dur_sec: 5u64
+            })
+        },
+        AgyRowSpec {
+            idx: 1, step_idx: 2, ts: ts_today,
+            blob: make_gen_meta_blob(GenBlobSpec {
+                model_display: "Claude Opus 5.5 (Medium)", req_id: "req-2", step_idx: 2,
+                input: 2000u64, output: 300u64, cache_read: 8000u64, cache_write: 100u64, dur_sec: 8u64
+            })
+        },
+        AgyRowSpec {
+            idx: 2, step_idx: 3, ts: ts_today,
+            blob: make_gen_meta_blob(GenBlobSpec {
+                model_display: "Gemini 4 Neon (High)", req_id: "req-empty", step_idx: 3,
+                input: 0u64, output: 0u64, dur_sec: 1u64
+            })
+        },
+    ])?
+
+    // Create sibling conversation_summaries.db with conversation_summaries + conversations_fts_content
+    let sum_db_path = std.path.join(root, "conversation_summaries.db")
+    {
+        let sdb = bsqlite.Database.open_rw(sum_db_path)?
+        defer bsqlite.Database.close(move sdb)
+        let _ = sdb.exec(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, workspace_uris TEXT);
+             CREATE TABLE conversations_fts_content (id INTEGER PRIMARY KEY, c0 TEXT, c1 INTEGER, c2 INTEGER, c3 INTEGER, c10 TEXT, c11 TEXT, c13 TEXT, c14 TEXT);
+             INSERT INTO conversation_summaries VALUES ('conv-a', '', '', '[\"file:///Users/dev/my%20repo\"]');
+             INSERT INTO conversations_fts_content VALUES (1, 'conv-a', -1, 0, 0, 'FTS Enriched Title', '/Users/dev/fallback', '', '');
+             INSERT INTO conversations_fts_content VALUES (2, 'conv-a', 0, 0, 5, '', '', '<USER_REQUEST>Build TokBar in Blood</USER_REQUEST>', 'Sure!');"
+        )?
+    }
+
+    // Scan 1: single DB
+    let opts = ScanOptions {
+        agy_dirs: [conv_dir.clone()]
+        cache_path: cache_path.clone()
+        now_sec
+    }
+    let snap1 = scan_with_options(opts.clone())
+    let want1: i64 = (1000 + 400 + 4000) + (2000 + 300 + 8000 + 100)
+    let all1 = snap1.range_for(.Agy, .All)
+    assert snap1.agy_db_count == 1
+    assert snap1.agy_active_count == 1
+    assert snap1.deduped_count == 0
+    assert snap1.unreported_count == 1
+    assert all1.total == want1
+    assert all1.responses == 2
+    assert all1.longest_streak == 2
+    assert all1.current_streak == 2
+    assert all1.weekday_hour.len() == 168u64
+    assert snap1.sessions.len() == 1
+    assert snap1.sessions[0u64].title == "FTS Enriched Title"
+    assert snap1.sessions[0u64].preview == "Build TokBar in Blood"
+    assert snap1.sessions[0u64].cwd == "/Users/dev/my repo"
+
+    // Scan 2: warm cache hit (monotonic data_version, identical totals)
+    let snap2 = scan_with_options(opts.clone())
+    assert snap2.data_version > snap1.data_version
+    assert snap2.range_for(.Agy, .All).total == want1
+    assert snap2.sessions[0u64].title == "FTS Enriched Title"
+
+    // Scan 3: add forked conv-b.db sharing req-2 -> cross-scan promotion deduplicates req-2!
+    let db2 = std.path.join(conv_dir, "conv-b.db")
+    create_test_agy_db(db2, [
+        AgyRowSpec {
+            idx: 0, step_idx: 1, ts: ts_today,
+            blob: make_gen_meta_blob(GenBlobSpec {
+                model_display: "Claude Opus 5.5 (Medium)", req_id: "req-2", step_idx: 1,
+                input: 2000u64, output: 300u64, cache_read: 8000u64, cache_write: 100u64, dur_sec: 8u64
+            })
+        },
+        AgyRowSpec {
+            idx: 1, step_idx: 2, ts: ts_today,
+            blob: make_gen_meta_blob(GenBlobSpec {
+                model_display: "Gemini 4 Carbon (High)", req_id: "req-3", step_idx: 2,
+                input: 500u64, output: 100u64, thinking: 40u64, cache_read: 1500u64, dur_sec: 15u64
+            })
+        },
+    ])?
+
+    let snap3 = scan_with_options(opts.clone())
+    let want3 = want1 + (500 + 100 + 1500)
+    assert snap3.agy_db_count == 2
+    assert snap3.deduped_count == 1
+    assert snap3.range_for(.Agy, .All).total == want3
+    assert snap3.range_for(.Agy, .All).responses == 3
+    assert snap3.range_for(.Agy, .Today).responses == 2
+
+    // Scan 4: delete conv-a.db -> conv-b.db's req-2 must still be counted with 0 dedups!
+    std.sys.Fs.remove(db1)?
+    let snap4 = scan_with_options(opts)
+    let want4: i64 = (2000 + 300 + 8000 + 100) + (500 + 100 + 1500)
+    assert snap4.agy_db_count == 1
+    assert snap4.deduped_count == 0
+    assert snap4.range_for(.Agy, .All).total == want4
+  }
+}
+
+test "codex plain jsonl, zst backfill, state_5 fallback, and sessions/archived dedup" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let tmp = std.r#test.TempDir.with_prefix("tokbar-codex-")?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+    let root = tmp.path().clone()
+    let codex_dir = std.path.join(root, ".codex")
+    let sess_dir = std.path.join(codex_dir, "sessions/2026/12/10")
+    let arch_dir = std.path.join(codex_dir, "archived_sessions")
+    std.sys.Fs.make_dir_all(sess_dir)?
+    std.sys.Fs.make_dir_all(arch_dir)?
+
+    let tid_plain = "01a23ffa-67d2-75a1-8934-a38c65067427"
+    let plain_path = std.path.join(sess_dir, "rollout-2026-12-10T10-00-00-${tid_plain}.jsonl")
+    let plain_lines = std.text.join([
+        "{\"timestamp\":\"2026-12-10T02:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"${tid_plain}\"}}",
+        "{\"timestamp\":\"2026-12-10T02:00:01.000Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.2-sol\"}}",
+        "{\"timestamp\":\"2026-12-10T02:00:05.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":10000,\"cached_input_tokens\":6000,\"cache_write_input_tokens\":0,\"output_tokens\":300,\"reasoning_output_tokens\":100,\"total_tokens\":10300}}}}",
+        // Duplicate heartbeat ignored
+        "{\"timestamp\":\"2026-12-10T02:00:06.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":10000,\"cached_input_tokens\":6000,\"cache_write_input_tokens\":0,\"output_tokens\":300,\"reasoning_output_tokens\":100,\"total_tokens\":10300}}}}",
+        // Cumulative delta (+5000 input with +4000 cached => +1000 uncached, +200 output)
+        "{\"timestamp\":\"2026-12-10T02:01:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":15000,\"cached_input_tokens\":10000,\"cache_write_input_tokens\":0,\"output_tokens\":500,\"reasoning_output_tokens\":150,\"total_tokens\":15500}}}}",
+    ], "\n")
+    write_text_file(plain_path, "$plain_lines\n")?
+
+    // Put a duplicate archived copy of tid_plain in archived_sessions to ensure dedup!
+    let dup_arch_path = std.path.join(arch_dir, "rollout-2026-12-10T10-00-00-${tid_plain}.jsonl")
+    write_text_file(dup_arch_path, "$plain_lines\n")?
+
+    // Compressed .jsonl.zst rollout for tid_zst
+    let tid_zst = "01a23ffa-67d2-75a1-8934-111111111111"
+    let zst_path = std.path.join(arch_dir, "rollout-2026-12-09T10-00-00-${tid_zst}.jsonl.zst")
+    let zst_content = std.text.join([
+        "{\"timestamp\":\"2026-12-09T02:00:00.000Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"codex-auto-review\"}}",
+        "{\"timestamp\":\"2026-12-09T02:00:02.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":2000,\"cached_input_tokens\":1000,\"cache_write_input_tokens\":0,\"output_tokens\":100,\"reasoning_output_tokens\":20,\"total_tokens\":2100}}}}",
+    ], "\n")
+    let raw_zst = std.bytes.of_str("$zst_content\n")
+    let compressed = std.compress.zstd.compress(raw_zst.view_of())
+    std.sys.Fs.write(zst_path, compressed)?
+
+    // state_5.sqlite containing both threads
+    let now_sec: i64 = 1_796_904_000
+    let state_db_path = std.path.join(codex_dir, "state_5.sqlite")
+    {
+        let sdb = bsqlite.Database.open_rw(state_db_path)?
+        defer bsqlite.Database.close(move sdb)
+        let _ = sdb.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, updated_at INTEGER, model TEXT, tokens_used INTEGER, title TEXT, first_user_message TEXT, cwd TEXT);")?
+        let _ = sdb.exec_params(
+            "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(tid_plain),
+                bsqlite.OwnedVal.text(plain_path),
+                .Int(now_sec),
+                bsqlite.OwnedVal.text("gpt-6.2-sol"),
+                .Int(15500),
+                bsqlite.OwnedVal.text("Plain Codex Thread"),
+                bsqlite.OwnedVal.text("Fix tokenizer"),
+                bsqlite.OwnedVal.text("/Users/dev/codex"),
+            ],
+        )?
+        let _ = sdb.exec_params(
+            "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(tid_zst),
+                bsqlite.OwnedVal.text(zst_path),
+                .Int(now_sec - 86400),
+                bsqlite.OwnedVal.text("codex-auto-review"),
+                .Int(2100),
+                bsqlite.OwnedVal.text("Archived Zst Thread"),
+                bsqlite.OwnedVal.text("Review PR"),
+                bsqlite.OwnedVal.text("/Users/dev/codex"),
+            ],
+        )?
+    }
+
+    let cache_path = std.path.join(root, "codex_cache.sqlite")
+    let opts = ScanOptions {
+        codex_dir: codex_dir.clone()
+        cache_path: cache_path.clone()
+        now_sec
+    }
+
+    // Scan 1: plain jsonl = 15500 (5000 in + 10000 cr + 500 out); uncached zst = 2100 total_only; dup archived skipped!
+    let snap1 = scan_with_options(opts.clone())
+    let c1 = snap1.range_for(.Codex, .All)
+    assert c1.total == 17600
+    assert c1.input == 5000
+    assert c1.cache_read == 10000
+    assert c1.output == 500
+    assert c1.total_only == 2100
+    assert snap1.pending_zst.len() == 1u64
+    assert snap1.codex_cached_zst == 0
+    assert snap1.codex_total_zst == 1
+
+    // Backfill zst batch and rescan
+    let processed = enrich_codex_zst_batch(snap1.pending_zst.view_of(), cache_path, 10u64)
+    assert processed == 1u64
+
+    let snap2 = scan_with_options(opts)
+    let c2 = snap2.range_for(.Codex, .All)
+    assert c2.total == 17600
+    assert c2.total_only == 0
+    assert c2.input == 6000
+    assert c2.cache_read == 11000
+    assert c2.output == 600
+    assert snap2.pending_zst.len() == 0u64
+    assert snap2.codex_cached_zst == 1
+  }
+}
+
+test "omp, pi fork boundary, claude streaming + subagent merge, and opencode v1/v2" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let tmp = std.r#test.TempDir.with_prefix("tokbar-core-")?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+    let root = tmp.path().clone()
+    let now_sec: i64 = 1_796_925_600
+    let t1_iso = "2026-12-10T16:00:00Z"
+    let t2_iso = "2026-12-10T17:00:00Z"
+    let t3_ms: i64 = (now_sec - 1800) * 1000
+
+    // 1. Pi main + forked session inheriting up to e1
+    let pi_dir = std.path.join(root, "pi/proj")
+    let main_pi = std.path.join(pi_dir, "main.jsonl")
+    write_text_file(main_pi, std.text.join([
+        "{\"type\":\"session\",\"id\":\"sess-main\",\"timestamp\":\"${t1_iso}\",\"cwd\":\"/Users/dev/pi\"}",
+        "{\"id\":\"e1\",\"type\":\"message\",\"timestamp\":\"${t1_iso}\",\"message\":{\"role\":\"assistant\",\"model\":\"coder\",\"responseId\":\"resp-1\",\"usage\":{\"input\":1000,\"output\":200,\"cacheRead\":4000,\"cacheWrite\":0,\"reasoning\":50,\"totalTokens\":5200}}}",
+        "{\"id\":\"e1b\",\"type\":\"message\",\"timestamp\":\"${t1_iso}\",\"message\":{\"role\":\"assistant\",\"model\":\"coder\",\"responseId\":\"resp-1\",\"usage\":{\"input\":1000,\"output\":200,\"cacheRead\":4000,\"cacheWrite\":0,\"reasoning\":50,\"totalTokens\":5200}}}",
+        "{\"id\":\"e2\",\"type\":\"model_usage\",\"timestamp\":\"${t2_iso}\",\"model\":\"group/pro\",\"usage\":{\"input\":500,\"output\":100,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":600}}",
+    ], "\n"))?
+    let fork_pi = std.path.join(pi_dir, "fork.jsonl")
+    write_text_file(fork_pi, std.text.join([
+        "{\"type\":\"title\",\"title\":\"Forked Pi Session\"}",
+        "{\"type\":\"session\",\"id\":\"sess-fork\",\"parentSession\":\"${main_pi}\",\"inheritedThroughEntryId\":\"e1\",\"timestamp\":\"${t2_iso}\"}",
+        "{\"id\":\"e1\",\"type\":\"message\",\"timestamp\":\"${t1_iso}\",\"message\":{\"role\":\"assistant\",\"model\":\"coder\",\"usage\":{\"input\":1000,\"output\":200,\"cacheRead\":4000,\"cacheWrite\":0,\"totalTokens\":5200}}}",
+        "{\"id\":\"e3\",\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"model\":\"deepseek-v4-flash\",\"timestamp\":${t3_ms},\"usage\":{\"input\":300,\"output\":50,\"cacheRead\":700,\"cacheWrite\":0,\"totalTokens\":1050}}}",
+    ], "\n"))?
+
+    // 2. Separate OMP session
+    let omp_dir = std.path.join(root, "omp")
+    write_text_file(std.path.join(omp_dir, "omp1.jsonl"), std.text.join([
+        "{\"type\":\"title\",\"title\":\"Build search palette\"}",
+        "{\"type\":\"session\",\"id\":\"omp-1\",\"timestamp\":\"${t1_iso}\",\"cwd\":\"/Users/dev/omp\"}",
+        "{\"id\":\"o1\",\"type\":\"message\",\"timestamp\":\"${t1_iso}\",\"message\":{\"role\":\"assistant\",\"model\":\"glm-5.2\",\"usage\":{\"input\":500,\"output\":100,\"cacheRead\":400,\"cacheWrite\":0,\"totalTokens\":1000}}}",
+    ], "\n"))?
+
+    // 3. Claude main + subagent merging into one session (main metadata beats subagent!)
+    let claude_dir = std.path.join(root, "claude/proj-a")
+    let main_claude = std.path.join(claude_dir, "cs-1.jsonl")
+    let sub_claude = std.path.join(claude_dir, "cs-1/subagents/agent-1.jsonl")
+    write_text_file(main_claude, std.text.join([
+        "{\"type\":\"user\",\"sessionId\":\"cs-1\",\"cwd\":\"/Users/dev/main-app\",\"timestamp\":\"${t1_iso}\",\"message\":{\"role\":\"user\",\"content\":\"Main user prompt\"}}",
+        // Streaming multi-block same message.id => keep last (output 150, not 50+150)
+        "{\"type\":\"assistant\",\"sessionId\":\"cs-1\",\"timestamp\":\"${t1_iso}\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-4\",\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":200,\"cache_read_input_tokens\":3000,\"output_tokens\":50,\"output_tokens_details\":{\"thinking_tokens\":20}}}}",
+        "{\"type\":\"assistant\",\"sessionId\":\"cs-1\",\"timestamp\":\"${t1_iso}\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-4\",\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":200,\"cache_read_input_tokens\":3000,\"output_tokens\":150,\"output_tokens_details\":{\"thinking_tokens\":80}}}}",
+    ], "\n"))?
+    write_text_file(sub_claude, std.text.join([
+        "{\"type\":\"user\",\"sessionId\":\"cs-1\",\"cwd\":\"/Users/dev/sub-dir\",\"timestamp\":\"${t2_iso}\",\"message\":{\"role\":\"user\",\"content\":\"Subagent internal task\"}}",
+        "{\"type\":\"assistant\",\"sessionId\":\"cs-1\",\"timestamp\":\"${t2_iso}\",\"message\":{\"id\":\"m2\",\"model\":\"claude-haiku-4\",\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":400,\"output_tokens\":50}}}",
+    ], "\n"))?
+
+    // 4. OpenCode v2 DB
+    let oc_v2_path = std.path.join(root, "opencode_v2.db")
+    {
+        let ocdb = bsqlite.Database.open_rw(oc_v2_path)?
+        defer bsqlite.Database.close(move ocdb)
+        let _ = ocdb.exec(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+             INSERT INTO session_v2 VALUES ('os-1', 'OpenCode V2 Session', '/Users/dev/oc2');"
+        )?
+        let _ = ocdb.exec_params(
+            "INSERT INTO session_message VALUES ('om1', 'os-1', 'assistant', 1, ?, ?, ?)",
+            [
+                .Int(t3_ms),
+                .Int(t3_ms),
+                bsqlite.OwnedVal.text("{\"model\":{\"id\":\"tokenhub/hy4-flash\"},\"tokens\":{\"input\":400,\"output\":60,\"reasoning\":40,\"cache\":{\"read\":1500,\"write\":0}}}"),
+            ],
+        )?
+    }
+
+    let snap = scan_with_options(ScanOptions {
+        omp_dirs: [omp_dir]
+        pi_dirs: [pi_dir]
+        claude_dirs: [claude_dir]
+        opencode_db: oc_v2_path
+        cache_path: std.path.join(root, "core_cache.sqlite")
+        now_sec
+    })
+
+    // Pi: 5200 + 600 + 1050 = 6850 (e1b deduped, inherited e1 skipped)
+    assert snap.range_for(.Pi, .All).total == 6850
+    assert snap.deduped_count == 1
+    assert snap.range_for(.OMP, .All).total == 1000
+    // Claude: main (1000+200+3000+150=4350) + subagent (100+400+50=550) = 4900 in 1 merged session
+    assert snap.range_for(.Claude, .All).total == 4900
+    assert snap.range_for(.Claude, .All).sessions == 1
+    // OpenCode v2: 400 + 60 + 40 + 1500 = 2000
+    assert snap.range_for(.OpenCode, .All).total == 2000
+    assert snap.range_for(.All, .All).total == 6850 + 1000 + 4900 + 2000
+
+    // Verify Claude merged session uses main preview/cwd/source_path (not subagent!)
+    let found_claude = for i in 0u64..snap.sessions.len() {
+        let s = snap.sessions[i]
+        if s.conv_key == "claude:cs-1" {
+            assert s.preview == "Main user prompt"
+            assert s.cwd == "/Users/dev/main-app"
+            assert !is_subagent_path(s.source_path)
+            assert s.total_tokens == 4900
+            break true
+        }
+    } else { false }
+    assert found_claude
+
+    // 5. Also verify OpenCode v1 (`message` + `session`) fallback schema
+    let oc_v1_path = std.path.join(root, "opencode_v1.db")
+    {
+        let db1 = bsqlite.Database.open_rw(oc_v1_path)?
+        defer bsqlite.Database.close(move db1)
+        let _ = db1.exec(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+             INSERT INTO session VALUES ('oc-v1-s1', 'Legacy V1', '/Users/dev/oc1');"
+        )?
+        let _ = db1.exec_params(
+            "INSERT INTO message VALUES ('m1', 'oc-v1-s1', ?, ?)",
+            [
+                .Int(t3_ms),
+                bsqlite.OwnedVal.text("{\"modelID\":\"claude-sonnet\",\"tokens\":{\"input\":300,\"output\":100,\"reasoning\":0,\"cache\":{\"read\":600,\"write\":0}}}"),
+            ],
+        )?
+    }
+
+    let snap_v1 = scan_with_options(ScanOptions {
+        opencode_db: oc_v1_path
+        now_sec
+    })
+    assert snap_v1.range_for(.OpenCode, .All).total == 1000
+    assert snap_v1.sessions.len() == 1u64
+    assert snap_v1.sessions[0u64].title == "Legacy V1"
+    assert snap_v1.sessions[0u64].cwd == "/Users/dev/oc1"
+  }
+}
+
+test "all 9 extra agents: cursor, copilot, zed, gemini, cline, roo, qwen, droid, amp" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let tmp = std.r#test.TempDir.with_prefix("tokbar-extra-")?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+    let root = tmp.path().clone()
+    let now_sec: i64 = 1_796_925_600
+    let ts_iso = "2026-12-10T17:00:00Z"
+    let ts_ms: i64 = (now_sec - 2700) * 1000
+
+    // 1. Cursor state.vscdb + store.db
+    let cursor_db_path = std.path.join(root, "state.vscdb")
+    {
+        let cdb = bsqlite.Database.open_rw(cursor_db_path)?
+        defer bsqlite.Database.close(move cdb)
+        let _ = cdb.exec("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);")?
+        let _ = cdb.exec_params("INSERT INTO cursorDiskKV VALUES (?, ?)", [
+            bsqlite.OwnedVal.text("composerData:comp-1"),
+            bsqlite.OwnedVal.text("{\"composerId\":\"comp-1\",\"name\":\"Cursor refactor\",\"createdAt\":${ts_ms},\"modelConfig\":{\"modelName\":\"claude-sonnet-4\"}}"),
+        ])?
+        let _ = cdb.exec_params("INSERT INTO cursorDiskKV VALUES (?, ?)", [
+            bsqlite.OwnedVal.text("bubbleId:comp-1:b1"),
+            bsqlite.OwnedVal.text("{\"type\":1,\"text\":\"Optimize Cursor index\",\"createdAt\":\"${ts_iso}\",\"tokenCount\":{\"inputTokens\":0,\"outputTokens\":0}}"),
+        ])?
+        let _ = cdb.exec_params("INSERT INTO cursorDiskKV VALUES (?, ?)", [
+            bsqlite.OwnedVal.text("bubbleId:comp-1:b2"),
+            bsqlite.OwnedVal.text("{\"type\":2,\"text\":\"Done!\",\"createdAt\":\"${ts_iso}\",\"modelInfo\":{\"modelName\":\"claude-sonnet-4\"},\"tokenCount\":{\"inputTokens\":400,\"outputTokens\":120}}"),
+        ])?
+    }
+
+    let cursor_chat_root = std.path.join(root, "cursor-chats")
+    let store_dir = std.path.join(cursor_chat_root, "ws1/agent-99")
+    write_text_file(std.path.join(store_dir, "meta.json"), "{\"createdAtMs\":${ts_ms},\"cwd\":\"/Users/dev/cursor-cli\"}")?
+    {
+        let sdb = bsqlite.Database.open_rw(std.path.join(store_dir, "store.db"))?
+        defer bsqlite.Database.close(move sdb)
+        let _ = sdb.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);")?
+        let meta_hex = std.enc.hex_str(std.bytes.of_str("{\"agentId\":\"agent-99\",\"name\":\"CLI Chat\",\"createdAt\":${ts_ms}}").view_of())
+        let _ = sdb.exec_params("INSERT INTO meta VALUES ('0', ?)", [bsqlite.OwnedVal.text(meta_hex)])?
+        let _ = sdb.exec_params("INSERT INTO blobs VALUES ('u1', ?)", [bsqlite.OwnedVal.blob(std.bytes.of_str("{\"role\":\"user\",\"content\":\"<user_query>Fix cursor CLI flags</user_query>\"}").view_of())])?
+        let _ = sdb.exec_params("INSERT INTO blobs VALUES ('a1', ?)", [bsqlite.OwnedVal.blob(std.bytes.of_str("{\"role\":\"assistant\",\"content\":\"Fixed the CLI flags cleanly.\"}").view_of())])?
+    }
+
+    // 2. Copilot Chat JSONL
+    let copilot_root = std.path.join(root, "vscode-ws")
+    write_text_file(std.path.join(copilot_root, "hash1/workspace.json"), "{\"folder\":\"file:///Users/dev/copilot-proj\"}")?
+    write_text_file(std.path.join(copilot_root, "hash1/chatSessions/cp-1.jsonl"), std.text.join([
+        "{\"kind\":0,\"v\":{\"sessionId\":\"cp-1\",\"customTitle\":\"Copilot patch\",\"creationDate\":${ts_ms},\"requests\":[{\"requestId\":\"r1\",\"timestamp\":${ts_ms},\"modelId\":\"copilot/auto\",\"message\":{\"text\":\"Explain Copilot JSONL\"},\"response\":[]}]}}",
+        "{\"kind\":2,\"k\":[\"requests\",0,\"response\"],\"v\":[{\"value\":\"Copilot stores incremental JSONL patches.\"}]}",
+        "{\"kind\":1,\"k\":[\"requests\",0,\"result\"],\"v\":{\"details\":\"GPT-5.3-Codex • 0.9x\",\"timings\":{\"totalElapsed\":1500},\"usage\":{\"promptTokens\":600,\"completionTokens\":200}}}",
+    ], "\n"))?
+
+    // 3. Zed threads.db (zstd compressed JSON)
+    let zed_db_path = std.path.join(root, "threads.db")
+    {
+        let zdb = bsqlite.Database.open_rw(zed_db_path)?
+        defer bsqlite.Database.close(move zdb)
+        let _ = zdb.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, summary TEXT, updated_at TEXT, created_at TEXT, folder_paths TEXT, data_type TEXT, data BLOB);")?
+        let zed_json = "{\"title\":\"Zed GPU thread\",\"model\":{\"provider\":\"anthropic\",\"model\":\"claude-3.7-sonnet\"},\"request_token_usage\":{\"rq1\":{\"input_tokens\":800,\"output_tokens\":150,\"cache_read_input_tokens\":300,\"cache_creation_input_tokens\":50}},\"messages\":[{\"User\":{\"content\":[{\"Text\":\"Hello Zed agent\"}]}},{\"Agent\":{\"content\":[{\"Text\":\"Hi from Zed!\"}]}}]}"
+        let zed_blob = std.compress.zstd.compress(std.bytes.of_str(zed_json).view_of())
+        let _ = zdb.exec_params("INSERT INTO threads VALUES ('zed-1', 'Zed GPU thread', ?, ?, '/Users/dev/zed-app', 'zstd', ?)", [
+            bsqlite.OwnedVal.text(ts_iso),
+            bsqlite.OwnedVal.text(ts_iso),
+            bsqlite.OwnedVal.blob(zed_blob.view_of()),
+        ])?
+    }
+
+    // 4. Gemini CLI (500 input with 200 cached => 300 uncached + 200 cache + 100 out + 50 thoughts = 650)
+    let gemini_root = std.path.join(root, "gemini-tmp")
+    write_text_file(std.path.join(gemini_root, "hash/chats/session-g1.json"),
+        "{\"sessionId\":\"g-1\",\"startTime\":\"${ts_iso}\",\"lastUpdated\":\"${ts_iso}\",\"messages\":[{\"id\":\"u1\",\"type\":\"user\",\"content\":\"Check Gemini CLI\"},{\"id\":\"m1\",\"type\":\"gemini\",\"model\":\"gemini-2.5-pro\",\"timestamp\":\"${ts_iso}\",\"content\":\"Checked!\",\"tokens\":{\"input\":500,\"output\":100,\"cached\":200,\"thoughts\":50,\"tool\":0,\"total\":650}}]}")?
+
+    // 5. Cline & Roo Code
+    let cline_root = std.path.join(root, "cline-tasks")
+    write_text_file(std.path.join(cline_root, "task-c1/ui_messages.json"),
+        "[{\"ts\":${ts_ms},\"type\":\"say\",\"say\":\"text\",\"text\":\"Build Cline integration\"},{\"ts\":${ts_ms},\"type\":\"say\",\"say\":\"api_req_started\",\"text\":\"{\\\"tokensIn\\\":300,\\\"tokensOut\\\":100,\\\"cacheWrites\\\":50,\\\"cacheReads\\\":200,\\\"model\\\":\\\"claude-3.5-sonnet\\\"}\"}]")?
+    let roo_root = std.path.join(root, "roo-tasks")
+    write_text_file(std.path.join(roo_root, "task-r1/ui_messages.json"),
+        "[{\"ts\":${ts_ms},\"type\":\"say\",\"say\":\"text\",\"text\":\"Build Roo parser\"},{\"ts\":${ts_ms},\"type\":\"say\",\"say\":\"api_req_started\",\"text\":\"{\\\"tokensIn\\\":200,\\\"tokensOut\\\":80,\\\"cacheWrites\\\":0,\\\"cacheReads\\\":120,\\\"model\\\":\\\"deepseek-r1\\\"}\"}]")?
+
+    // 6. Qwen JSONL
+    let qwen_root = std.path.join(root, "qwen")
+    write_text_file(std.path.join(qwen_root, "q1.jsonl"), std.text.join([
+        "{\"type\":\"user\",\"sessionId\":\"qw-1\",\"cwd\":\"/Users/dev/qwen\",\"timestamp\":\"${ts_iso}\",\"message\":{\"role\":\"user\",\"content\":\"Write Qwen parser\"}}",
+        "{\"type\":\"assistant\",\"sessionId\":\"qw-1\",\"timestamp\":\"${ts_iso}\",\"message\":{\"id\":\"qa1\",\"role\":\"assistant\",\"model\":\"qwen3-coder\",\"content\":\"Done.\",\"usage\":{\"prompt_tokens\":450,\"completion_tokens\":150,\"cache_read_input_tokens\":100}}}",
+    ], "\n"))?
+
+    // 7. Droid JSONL
+    let droid_root = std.path.join(root, "droid")
+    write_text_file(std.path.join(droid_root, "d1.jsonl"), std.text.join([
+        "{\"type\":\"session_start\",\"id\":\"dr-1\",\"title\":\"Droid session\",\"cwd\":\"/Users/dev/droid\",\"timestamp\":\"${ts_iso}\"}",
+        "{\"type\":\"message\",\"id\":\"dm1\",\"timestamp\":\"${ts_iso}\",\"message\":{\"role\":\"user\",\"content\":\"Run Droid check\"}}",
+        "{\"type\":\"message\",\"id\":\"dm2\",\"timestamp\":\"${ts_iso}\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-4\",\"content\":\"Passed.\",\"usage\":{\"inputTokens\":250,\"outputTokens\":75,\"cacheReadTokens\":175}}}",
+    ], "\n"))?
+
+    // 8. Amp JSON
+    let amp_root = std.path.join(root, "amp")
+    write_text_file(std.path.join(amp_root, "amp-1.json"),
+        "{\"id\":\"amp-1\",\"title\":\"Amp refactor\",\"created\":${ts_ms},\"cwd\":\"/Users/dev/amp\",\"messages\":[{\"role\":\"user\",\"content\":\"Refactor Amp reader\"},{\"role\":\"assistant\",\"model\":\"claude-opus-4\",\"content\":\"Refactored.\",\"usage\":{\"inputTokens\":500,\"outputTokens\":200,\"cacheReadInputTokens\":300,\"cacheCreationInputTokens\":100}}]}")?
+
+    let snap = scan_with_options(ScanOptions {
+        cursor_state_db: cursor_db_path
+        cursor_chat_dirs: [cursor_chat_root]
+        copilot_dirs: [copilot_root]
+        zed_db: zed_db_path
+        gemini_dirs: [gemini_root]
+        cline_dirs: [cline_root]
+        roo_dirs: [roo_root]
+        qwen_dirs: [qwen_root]
+        droid_dirs: [droid_root]
+        amp_dirs: [amp_root]
+        cache_path: std.path.join(root, "extra_cache.sqlite")
+        now_sec
+    })
+
+    assert snap.range_for(.Cursor, .All).total > 520
+    assert snap.range_for(.Copilot, .All).total == 800
+    assert snap.range_for(.Copilot, .All).models[0u64].model == "GPT-5.3-Codex"
+    assert snap.range_for(.Zed, .All).total == 1300
+    assert snap.range_for(.Gemini, .All).total == 650
+    assert snap.range_for(.Cline, .All).total == 650
+    assert snap.range_for(.Roo, .All).total == 400
+    assert snap.range_for(.Qwen, .All).total == 700
+    assert snap.range_for(.Droid, .All).total == 500
+    assert snap.range_for(.Amp, .All).total == 1100
+    assert snap.source_count(.Cursor) == 2
+    assert snap.source_count(.Zed) == 1
+    assert snap.source_count(.Amp) == 1
+  }
+}
+
+test "range windows, weekday x hour heatmap, streaks, and cache invalidation on edit" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let tmp = std.r#test.TempDir.with_prefix("tokbar-ranges-")?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+    let root = tmp.path().clone()
+    let omp_dir = std.path.join(root, "omp")
+    let cache_path = std.path.join(root, "range_cache.sqlite")
+
+    // Fixed now: 2026-12-10 12:00:00 UTC
+    let now_sec: i64 = 1_796_904_000
+    let ts_today = now_sec - 600
+    let ts_d2 = now_sec - 1 * 86400
+    let ts_d3 = now_sec - 2 * 86400
+    let ts_d10 = now_sec - 10 * 86400
+    let ts_d45 = now_sec - 45 * 86400
+    let ts_d120 = now_sec - 120 * 86400
+
+    let sess_file = std.path.join(omp_dir, "history.jsonl")
+    let base_lines: Vec<str> = [
+        "{\"type\":\"session\",\"id\":\"hist-1\",\"timestamp\":${ts_d120 * 1000}}",
+        "{\"id\":\"m1\",\"type\":\"message\",\"timestamp\":${ts_d120 * 1000},\"message\":{\"role\":\"assistant\",\"model\":\"m-old\",\"usage\":{\"input\":100,\"output\":50}}}",
+        "{\"id\":\"m2\",\"type\":\"message\",\"timestamp\":${ts_d45 * 1000},\"message\":{\"role\":\"assistant\",\"model\":\"m-mid\",\"usage\":{\"input\":200,\"output\":50}}}",
+        "{\"id\":\"m3\",\"type\":\"message\",\"timestamp\":${ts_d10 * 1000},\"message\":{\"role\":\"assistant\",\"model\":\"m-recent\",\"usage\":{\"input\":300,\"output\":100}}}",
+        "{\"id\":\"m4\",\"type\":\"message\",\"timestamp\":${ts_d3 * 1000},\"message\":{\"role\":\"assistant\",\"model\":\"m-top\",\"usage\":{\"input\":400,\"output\":100}}}",
+        "{\"id\":\"m5\",\"type\":\"message\",\"timestamp\":${ts_d2 * 1000},\"message\":{\"role\":\"assistant\",\"model\":\"m-top\",\"usage\":{\"input\":500,\"output\":100}}}",
+        "{\"id\":\"m6\",\"type\":\"message\",\"timestamp\":${ts_today * 1000},\"message\":{\"role\":\"assistant\",\"model\":\"m-top\",\"usage\":{\"input\":600,\"output\":200}}}",
+    ]
+    write_text_file(sess_file, std.text.join(base_lines, "\n"))?
+
+    let opts = ScanOptions {
+        omp_dirs: [omp_dir.clone()]
+        cache_path: cache_path.clone()
+        now_sec
+    }
+    let snap = scan_with_options(opts.clone())
+    assert snap.range_for(.All, .Today).total == 800
+    assert snap.range_for(.All, .Days7).total == 800 + 600 + 500
+    assert snap.range_for(.All, .Days30).total == 800 + 600 + 500 + 400
+    assert snap.range_for(.All, .Days90).total == 800 + 600 + 500 + 400 + 250
+    assert snap.range_for(.All, .All).total == 800 + 600 + 500 + 400 + 250 + 150
+
+    let all_r = snap.range_for(.All, .All)
+    assert all_r.longest_streak == 3
+    assert all_r.current_streak == 3
+    assert all_r.active_days == 6
+    assert all_r.models[0u64].model == "m-top"
+    assert all_r.models[0u64].total() == 1900
+
+    // Verify weekday_hour cell for ts_today
+    let dt_today = resolve_local_dt(ts_today)
+    let wd_today = weekday_index(std.time.weekday(dt_today.date))
+    let hr_today = dt_today.time.hour.to_u64()
+    let cell = snap.range_for(.All, .Today).heat_at(wd_today, hr_today)
+    assert cell.tokens == 800
+    assert cell.responses == 1
+
+    // Modify file (append new event) -> cache invalidates and picks up new tokens!
+    let base_text = std.text.join(base_lines, "\n")
+    let extra_line = "{\"id\":\"m7\",\"type\":\"message\",\"timestamp\":${ts_today * 1000},\"message\":{\"role\":\"assistant\",\"model\":\"m-top\",\"usage\":{\"input\":1000,\"output\":0}}}"
+    write_text_file(sess_file, "$base_text\n$extra_line\n")?
+
+    let snap2 = scan_with_options(opts)
+    assert snap2.range_for(.All, .Today).total == 1800
+    assert snap2.range_for(.All, .All).total == 800 + 600 + 500 + 400 + 250 + 150 + 1000
+  }
+}
+
+test "live_smoke_real_local_agents" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let run_flag = std.sys.Env.var("TOKBAR_LIVE_SMOKE") ?? ""
+    if run_flag != "1" { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    assert !home.is_empty()
+
+    let tmp = std.r#test.TempDir.with_prefix("tokbar-live-")?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let cache_path = std.path.join(tmp.path(), "live_cache.sqlite")
+
+    let opts = default_scan_options(home, 0)
+    opts.cache_path = cache_path.clone()
+
+    let snap1 = scan_with_options(opts.clone())
+    let all1 = snap1.range_for(.All, .All)
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+        "COLD scan_ms=${snap1.scan_duration_ms} sessions=${snap1.sessions.len()} total=${format_tokens(all1.total)} (${all1.total}) responses=${all1.responses} dedup=${snap1.deduped_count} unrep=${snap1.unreported_count} decode_errs=${snap1.decode_errors} pending_zst=${snap1.pending_zst.len()}\n"
+    ).view_of())
+
+    let srcs = concrete_source_keys()
+    for i in 0u64..srcs.len() {
+        let sk = srcs[i]
+        let cnt = snap1.source_count(sk)
+        let r = snap1.range_for(sk, .All)
+        if cnt > 0 || r.total > 0 {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+                "  source=${sk.label()} sessions=${cnt} total=${format_tokens(r.total)} (${r.total}) responses=${r.responses} cache_hit=${format_percent(r.cache_hit_rate)}\n"
+            ).view_of())
+        }
+    }
+
+    // Print top 5 sessions to verify title/preview/cwd enrichment
+    let top_n = min_u64(5u64, snap1.sessions.len())
+    for i in 0u64..top_n {
+        let s = snap1.sessions[i]
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+            "  top[$i] [${s.source.label()}] title=${s.display_title(home)} | cwd=${s.short_cwd(home)} | tok=${format_tokens(s.total_tokens)}\n"
+        ).view_of())
+    }
+
+    // Warm scan 1 (right after cold) and Warm scan 2 (0-change warm)
+    let snap2 = scan_with_options(opts.clone())
+    let all2 = snap2.range_for(.All, .All)
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+        "WARM1 scan_ms=${snap2.scan_duration_ms} sessions=${snap2.sessions.len()} total=${format_tokens(all2.total)} (${all2.total}) data_v1=${snap1.data_version} data_v2=${snap2.data_version}\n"
+    ).view_of())
+
+    let t_load = std.time.Timer.start()
+    let loaded_dbg = load_cache_from_disk(cache_path)
+    let load_ms = t_load.elapsed_ms()
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+        "WARM_BREAKDOWN load_cache_ms=${load_ms} cached_files=${loaded_dbg.total_files} meta_rows=${loaded_dbg.meta.len()}\n"
+    ).view_of())
+
+    let snap3 = scan_with_options(opts.clone())
+    let all3 = snap3.range_for(.All, .All)
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+        "WARM2 scan_ms=${snap3.scan_duration_ms} sessions=${snap3.sessions.len()} total=${format_tokens(all3.total)} (${all3.total})\n"
+    ).view_of())
+
+    assert snap1.sessions.len() > 0u64
+    assert all1.total > 0
+    assert snap2.sessions.len() >= snap1.sessions.len()
+    assert all2.total >= all1.total
+    assert snap2.data_version > snap1.data_version
+    assert snap3.data_version > snap2.data_version
+
+    // Test zst backfill batch on real pending_zst if any exist
+    if !snap1.pending_zst.is_empty() {
+        let zt = std.time.Timer.start()
+        let n = enrich_codex_zst_batch(snap1.pending_zst.view_of(), cache_path, 10u64)
+        let zms = zt.elapsed_ms()
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+            "ZST_BATCH enriched=${n} elapsed_ms=${zms}\n"
+        ).view_of())
+        assert n > 0u64
+    }
+  }
+}

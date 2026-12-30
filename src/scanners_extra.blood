@@ -1,0 +1,1491 @@
+/// Extra local AI agent scanners: Cursor, GitHub Copilot, Zed, Gemini CLI,
+/// Cline, Roo Code, Qwen Code, Factory Droid, and Amp.
+namespace tokbar
+
+// ============================= CURSOR =============================
+
+priv struct CursorComposerInfo {
+    id: str = ""
+    name: str = ""
+    model: str = ""
+    cwd: str = ""
+    created_ts: i64 = 0
+}
+
+priv struct CursorBubble {
+    ts: i64 = 0
+    seq: u64 = 0
+    req_key: str = ""
+    btype: i64 = 0
+    text: str = ""
+    started_at_ms: i64 = 0
+    completed_at_ms: i64 = 0
+    in_tokens: i64 = 0
+    out_tokens: i64 = 0
+    model_name: str = ""
+    first_ws_uri: str = ""
+}
+
+/// Discovers Cursor CLI `store.db` files under `~/.cursor/chats`.
+pub fn discover_cursor_chat_stores(chat_dirs: [str]) -> Vec<FileEntry> needs { std.sys.Fs } {
+    let raw = discover_files_matching(chat_dirs, false, { _p, name => name == "store.db" })
+    let out: Vec<FileEntry> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let p = raw[i].path.clone()
+        if stat_db(p) is .Some(st) {
+            out.push(FileEntry { path: p, stamp: st })
+        }
+    }
+    out
+}
+
+/// Parses Cursor Desktop `state.vscdb` (`cursorDiskKV` table).
+pub fn parse_cursor_state_db(db_path: str) -> (Vec<CachedEvent>, Vec<SessionMeta>, i64) needs { std.sys.Fs } {
+    let .Some(db) = open_sqlite_ro(db_path) else { return ([], [], 0) }
+    defer bsqlite.Database.close(move db)
+
+    let composers: Map<str, CursorComposerInfo> = Map.new()
+    let doc = std.json.Doc.new()
+
+    if (try db.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'")) is .Ok(stmt) {
+        while true {
+            match (try stmt.step(mut db)) {
+                .Ok(.Row) => {
+                    let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                    let .Ok(c1) = (try stmt.column(1u32)) else { continue }
+                    let k = ov_str(c0)
+                    let cid = strip_prefix_or(k, "composerData:")
+                    if cid.is_empty() || cid.starts_with("empty-state") { continue }
+                    let raw = ov_blob(c1)
+                    if (try doc.parse_bytes_into(raw.view_of())) is .Err(_) { continue }
+                    let root = doc.root()
+                    let cid_field = doc_str(root, "composerId")
+                    if !cid_field.is_empty() { cid = cid_field }
+                    let cwd = ""
+                    if root.get("allAttachedFileCodeChunksUris") is .Some(arr) {
+                        let it = arr.elems()
+                        while it.next(arr) is .Some(el) {
+                            if el.as_str() is .Some(u) {
+                                let p = file_uri_to_path(u)
+                                if !p.is_empty() {
+                                    cwd = path_dir(p)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    let ts = normalize_epoch_sec(doc_i64(root, "lastUpdatedAt"))
+                    if ts == 0 { ts = normalize_epoch_sec(doc_i64(root, "createdAt")) }
+                    let model = ""
+                    if root.get("modelConfig") is .Some(mc) {
+                        model = doc_str(mc, "modelName").trim()
+                        if model == "default" { model = "" }
+                    }
+                    composers.insert(cid.clone(), CursorComposerInfo {
+                        id: cid
+                        name: doc_str(root, "name").trim()
+                        model
+                        cwd
+                        created_ts: ts
+                    })
+                }
+                .Ok(.Done) => break
+                .Err(_) => break
+            }
+        }
+        finish_stmt(move stmt, mut db)
+    }
+
+    let by_comp: Map<str, Vec<CursorBubble>> = Map.new()
+    let decode_errs: i64 = 0
+    let seq: u64 = 0u64
+
+    let .Ok(bstmt) = (try db.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'bubbleId:%'")) else {
+        return ([], [], 0)
+    }
+    while true {
+        match (try bstmt.step(mut db)) {
+            .Ok(.Row) => {
+                let .Ok(c0) = (try bstmt.column(0u32)) else { continue }
+                let .Ok(c1) = (try bstmt.column(1u32)) else { continue }
+                let k = ov_str(c0)
+                let rest = strip_prefix_or(k, "bubbleId:")
+                if rest.contains("/") { continue }
+                let .Ok(colon) = (try rest.find(":")) else { continue }
+                if colon == 0u64 || colon + 1u64 >= rest.len() { continue }
+                let cid = rest[0u64..colon].clone()
+                let bid = rest[(colon + 1u64)..rest.len()].clone()
+
+                let raw = ov_blob(c1)
+                if (try doc.parse_bytes_into(raw.view_of())) is .Err(_) {
+                    decode_errs += 1
+                    continue
+                }
+                let root = doc.root()
+                let btype = doc_i64(root, "type")
+                let text = doc_str(root, "text")
+                let started_at_ms = doc_i64(root, "startedAtMs")
+                let completed_at_ms = doc_i64(root, "completedAtMs")
+                let created_at = doc_str(root, "createdAt")
+                let in_tokens: i64 = 0
+                let out_tokens: i64 = 0
+                if root.get("tokenCount") is .Some(tc) {
+                    in_tokens = doc_i64(tc, "inputTokens")
+                    out_tokens = doc_i64(tc, "outputTokens")
+                }
+                let model_name = ""
+                if root.get("modelInfo") is .Some(mi) {
+                    model_name = doc_str(mi, "modelName").trim()
+                }
+                let first_ws_uri = ""
+                if root.get("workspaceUris") is .Some(wu) {
+                    let it = wu.elems()
+                    if it.next(wu) is .Some(el) {
+                        first_ws_uri = el.as_str() ?? ""
+                    }
+                }
+                let ts = normalize_epoch_sec(completed_at_ms)
+                if ts == 0 { ts = normalize_epoch_sec(started_at_ms) }
+                if ts == 0 { ts = parse_timestamp_sec(created_at) }
+                seq += 1u64
+
+                let bubble = CursorBubble {
+                    ts
+                    seq
+                    req_key: bid
+                    btype
+                    text
+                    started_at_ms
+                    completed_at_ms
+                    in_tokens
+                    out_tokens
+                    model_name
+                    first_ws_uri
+                }
+                let list = match by_comp.remove(cid.clone()) {
+                    .Some(existing) => existing
+                    .None => []
+                }
+                list.push(bubble)
+                by_comp.insert(cid, list)
+            }
+            .Ok(.Done) => break
+            .Err(_) => break
+        }
+    }
+    finish_stmt(move bstmt, mut db)
+
+    let events: Vec<CachedEvent> = []
+    let metas: Vec<SessionMeta> = []
+    let comp_keys = by_comp.keys_view().to_vec()
+    let _ = std.sort.sort_by_key(mut comp_keys, { x => x.clone() })
+
+    for ki in 0u64..comp_keys.len() {
+        let cid = comp_keys[ki].clone()
+        let .Some(list) = by_comp.remove(cid.clone()) else { continue }
+        list.sort_by({ a, b =>
+            if a.ts != b.ts {
+                if a.ts < b.ts { .Less } else { .Greater }
+            } else if a.seq < b.seq {
+                .Less
+            } else if a.seq > b.seq {
+                .Greater
+            } else {
+                .Equal
+            }
+        })
+
+        let ci = match composers.get_view(cid) {
+            .Some(v) => v.to_owned()
+            .None => CursorComposerInfo {}
+        }
+        let conv_key = "cursor:$cid"
+        let first_user = ""
+        let cwd = ci.cwd.clone()
+        let model = ci.model.clone()
+        let pending_user_tok: i64 = 0
+        let emitted: i64 = 0
+
+        for bi in 0u64..list.len() {
+            let gb = list[bi]
+            let txt = gb.text.trim()
+            if cwd.is_empty() && !gb.first_ws_uri.is_empty() {
+                cwd = file_uri_to_path(gb.first_ws_uri)
+            }
+            if !gb.model_name.is_empty() && gb.model_name != "default" {
+                model = gb.model_name.clone()
+            }
+            if gb.btype == 1 {
+                if first_user.is_empty() && !txt.is_empty() {
+                    first_user = truncate_chars(collapse_whitespace(txt), 240u64)
+                }
+                if gb.in_tokens > 0 {
+                    pending_user_tok += gb.in_tokens
+                } else if !txt.is_empty() {
+                    pending_user_tok += estimate_text_tokens(txt)
+                }
+                continue
+            }
+
+            let in_tok = gb.in_tokens
+            let out_tok = gb.out_tokens
+            if in_tok == 0 && out_tok == 0 {
+                in_tok = pending_user_tok
+                out_tok = estimate_text_tokens(txt)
+            }
+            pending_user_tok = 0
+            if in_tok == 0 && out_tok == 0 { continue }
+
+            let ts = if gb.ts > 0 { gb.ts } else { ci.created_ts }
+            if ts == 0 { continue }
+
+            let m_name = gb.model_name.clone()
+            if m_name.is_empty() || m_name == "default" { m_name = model.clone() }
+            if m_name.is_empty() { m_name = "cursor-agent" }
+            let dur_ms: i64 = if gb.started_at_ms > 0 && gb.completed_at_ms > gb.started_at_ms {
+                gb.completed_at_ms - gb.started_at_ms
+            } else {
+                0
+            }
+            events.push(CachedEvent {
+                source: .Cursor
+                conv_key: conv_key.clone()
+                timestamp: ts
+                model: m_name
+                req_id: gb.req_key.clone()
+                input: in_tok
+                output: out_tok
+                thinking: 0
+                cache_read: 0
+                cache_write: 0
+                total_only: 0
+                duration_ms: dur_ms
+                unreported: false
+            })
+            emitted += 1
+        }
+
+        if emitted == 0 && pending_user_tok > 0 {
+            let ts = ci.created_ts
+            if ts == 0 {
+                for bi in 0u64..list.len() {
+                    if list[bi].ts > 0 {
+                        ts = list[bi].ts
+                        break
+                    }
+                }
+            }
+            if ts > 0 {
+                let m_name = if model.is_empty() { "cursor-agent" } else { model.clone() }
+                events.push(CachedEvent {
+                    source: .Cursor
+                    conv_key: conv_key.clone()
+                    timestamp: ts
+                    model: m_name
+                    req_id: ""
+                    input: pending_user_tok
+                    output: 0
+                    thinking: 0
+                    cache_read: 0
+                    cache_write: 0
+                    total_only: 0
+                    duration_ms: 0
+                    unreported: false
+                })
+                emitted += 1
+            }
+        }
+
+        if emitted > 0 {
+            let title = if !ci.name.is_empty() { ci.name } else { truncate_chars(first_user, 80u64) }
+            metas.push(SessionMeta {
+                conv_key
+                session_id: cid
+                title
+                preview: first_user
+                cwd
+                source_path: db_path.clone()
+            })
+        }
+    }
+
+    (events, metas, decode_errs)
+}
+
+pub fn strip_cursor_user_tags(s: str) -> str {
+    let uq_open = "<user_query>"
+    let uq_close = "</user_query>"
+    if (try s.find(uq_open)) is .Ok(idx) {
+        let start = idx + uq_open.len()
+        if (try s.find_from(uq_close, start)) is .Ok(end_idx) {
+            return s[start..end_idx].trim()
+        }
+        return s[start..s.len()].trim()
+    }
+    if s.starts_with("<user_info>") {
+        let ui_close = "</user_info>"
+        if (try s.find(ui_close)) is .Ok(end_idx) {
+            return s[(end_idx + ui_close.len())..s.len()].trim()
+        }
+        return ""
+    }
+    s.trim()
+}
+
+/// Parses one Cursor CLI `~/.cursor/chats/*/*/store.db`.
+pub fn parse_cursor_chat_store_db(db_path: str) -> (Vec<CachedEvent>, Vec<SessionMeta>, i64) needs { std.sys.Fs } {
+    let .Some(db) = open_sqlite_ro(db_path) else { return ([], [], 0) }
+    defer bsqlite.Database.close(move db)
+
+    let agent_id = ""
+    let title = ""
+    let cwd = ""
+    let created_ts: i64 = 0
+    let doc = std.json.Doc.new()
+
+    // Check sibling meta.json
+    let meta_json_path = std.path.join(path_dir(db_path), "meta.json")
+    if (try std.sys.Fs.read(meta_json_path)) is .Ok(raw) {
+        if (try doc.parse_bytes_into(raw.view_of())) is .Ok(_) {
+            let root = doc.root()
+            cwd = doc_str(root, "cwd").trim()
+            created_ts = normalize_epoch_sec(doc_i64(root, "updatedAtMs"))
+            if created_ts == 0 {
+                created_ts = normalize_epoch_sec(doc_i64(root, "createdAtMs"))
+            }
+        }
+    }
+
+    // Read meta table (hex-encoded JSON)
+    if (try db.prepare("SELECT value FROM meta LIMIT 4")) is .Ok(stmt) {
+        while true {
+            match (try stmt.step(mut db)) {
+                .Ok(.Row) => {
+                    let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                    let hex_val = ov_str(c0).trim()
+                    if (try std.enc.hex_decode_vec(hex_val)) is .Ok(dec) {
+                        if (try doc.parse_bytes_into(dec.view_of())) is .Ok(_) {
+                            let root = doc.root()
+                            let aid = doc_str(root, "agentId")
+                            if !aid.is_empty() { agent_id = aid }
+                            let nm = doc_str(root, "name")
+                            if !nm.is_empty() && nm != "New Agent" { title = nm }
+                            if created_ts == 0 {
+                                created_ts = normalize_epoch_sec(doc_i64(root, "createdAt"))
+                            }
+                        }
+                    }
+                }
+                .Ok(.Done) => break
+                .Err(_) => break
+            }
+        }
+        finish_stmt(move stmt, mut db)
+    }
+
+    if agent_id.is_empty() {
+        agent_id = path_base(path_dir(db_path))
+    }
+    if created_ts == 0 {
+        created_ts = file_mtime_sec(db_path)
+    }
+
+    let user_tok: i64 = 0
+    let asst_tok: i64 = 0
+    let first_user = ""
+    let turns: i64 = 0
+
+    let .Ok(bstmt) = (try db.prepare("SELECT data FROM blobs")) else {
+        return ([], [], 0)
+    }
+    while true {
+        match (try bstmt.step(mut db)) {
+            .Ok(.Row) => {
+                let .Ok(c0) = (try bstmt.column(0u32)) else { continue }
+                let raw = ov_blob(c0)
+                let trimmed = bytes_trim_ascii(raw.view_of())
+                if trimmed.len == 0u64 || trimmed[0u64] != 123u8 { continue }
+                if (try doc.parse_bytes_into(trimmed)) is .Err(_) { continue }
+                let root = doc.root()
+                let role = doc_str(root, "role")
+                let .Some(cn) = root.get("content") else { continue }
+                let txt = extract_content_text_node(cn)
+                if txt.is_empty() { continue }
+                if role == "user" {
+                    if cwd.is_empty() {
+                        let wp = "Workspace Path: "
+                        if (try txt.find(wp)) is .Ok(idx) {
+                            let start = idx + wp.len()
+                            if (try txt.find_from("\n", start)) is .Ok(nl) {
+                                cwd = txt[start..nl].trim()
+                            } else {
+                                cwd = txt[start..txt.len()].trim()
+                            }
+                        }
+                    }
+                    let clean = strip_cursor_user_tags(txt)
+                    if first_user.is_empty() && !clean.is_empty() {
+                        first_user = truncate_chars(collapse_whitespace(clean), 240u64)
+                    }
+                    user_tok += estimate_text_tokens(clean)
+                    turns += 1
+                } else if role == "assistant" {
+                    asst_tok += estimate_text_tokens(txt)
+                    turns += 1
+                }
+            }
+            .Ok(.Done) => break
+            .Err(_) => break
+        }
+    }
+    finish_stmt(move bstmt, mut db)
+
+    if turns == 0 || (user_tok == 0 && asst_tok == 0) {
+        return ([], [], 0)
+    }
+    let conv_key = "cursor:chat-$agent_id"
+    if title.is_empty() {
+        title = truncate_chars(first_user, 80u64)
+    }
+    let evts: Vec<CachedEvent> = [CachedEvent {
+        source: .Cursor
+        conv_key: conv_key.clone()
+        timestamp: created_ts
+        model: "cursor-cli"
+        req_id: ""
+        input: user_tok
+        output: asst_tok
+        thinking: 0
+        cache_read: 0
+        cache_write: 0
+        total_only: 0
+        duration_ms: 0
+        unreported: false
+    }]
+    let metas: Vec<SessionMeta> = [SessionMeta {
+        conv_key
+        session_id: agent_id
+        title
+        preview: first_user
+        cwd
+        source_path: db_path.clone()
+    }]
+    (evts, metas, 0)
+}
+
+// ============================= GITHUB COPILOT CHAT =============================
+
+priv fn scan_copilot_chat_dir(chat_dir: str, mut seen: Set<str>, mut out: Vec<FileEntry>) needs { std.sys.Fs } {
+    let .Ok(c_ents) = (try std.sys.Fs.list(chat_dir)) else { return }
+    for ci in 0u64..c_ents.len() {
+        let ce = c_ents[ci]
+        if ce.kind is .Dir { continue }
+        if !ce.name.ends_with(".jsonl") && !ce.name.ends_with(".json") { continue }
+        let p = std.path.join(chat_dir, ce.name)
+        if seen.contains(p) { continue }
+        seen.insert(p.clone())
+        let .Some(stamp) = stat_plain_file(p) else { continue }
+        if stamp.size <= 0 { continue }
+        out.push(FileEntry { path: p, stamp })
+    }
+}
+
+/// Discovers GitHub Copilot Chat `.jsonl` / `.json` files under VS Code workspaceStorage
+/// and globalStorage roots.
+pub fn discover_copilot_files(ws_roots: [str]) -> Vec<FileEntry> needs { std.sys.Fs } {
+    let out: Vec<FileEntry> = []
+    let seen: Set<str> = Set.new()
+
+    for ri in 0u64..ws_roots.len {
+        let root = ws_roots[ri]
+        if root.is_empty() || !is_dir_path(root) { continue }
+        scan_copilot_chat_dir(std.path.join(root, "chatSessions"), mut seen, mut out)
+        let .Ok(entries) = (try std.sys.Fs.list(root)) else { continue }
+        for ei in 0u64..entries.len() {
+            let e = entries[ei]
+            if !(e.kind is .Dir) { continue }
+            scan_copilot_chat_dir(std.path.join(std.path.join(root, e.name), "chatSessions"), mut seen, mut out)
+        }
+    }
+
+    let _ = std.sort.sort_by_key(mut out, { x => x.path.clone() })
+    out
+}
+
+priv struct CopilotReq {
+    request_id: str = ""
+    timestamp: i64 = 0
+    model: str = ""
+    user_text: str = ""
+    resp_text: str = ""
+    duration_ms: i64 = 0
+    input_tok: i64 = 0
+    output_tok: i64 = 0
+}
+
+priv fn read_copilot_workspace_cwd(chat_file_path: str) -> str needs { std.sys.Fs } {
+    let ws_json = std.path.join(path_dir(path_dir(chat_file_path)), "workspace.json")
+    let .Ok(raw) = (try std.sys.Fs.read(ws_json)) else { return "" }
+    let .Ok(doc) = (try std.json.Doc.parse_bytes(raw.view_of())) else { return "" }
+    file_uri_to_path(doc_str(doc.root(), "folder"))
+}
+
+priv fn parse_copilot_model(details_in: str, model_id: str) -> str {
+    let details = details_in.trim()
+    if !details.is_empty() {
+        if (try details.find("•")) is .Ok(idx) {
+            if idx > 0u64 {
+                details = details[0u64..idx].trim()
+            }
+        }
+        if !details.is_empty() && !std.text.eq_ignore_ascii_case(details, "GitHub Copilot") {
+            return details
+        }
+    }
+    let m = strip_prefix_or(model_id.trim(), "copilot/")
+    if m.is_empty() || m == "auto" { return "copilot" }
+    m
+}
+
+priv fn extract_copilot_response_text(n: std.json.DocNode) -> str {
+    if !n.is_array() { return "" }
+    let parts: Vec<str> = []
+    let it = n.elems()
+    while it.next(n) is .Some(el) {
+        if doc_str(el, "kind") == "toolInvocationSerialized" { continue }
+        if el.get("value") is .Some(vn) {
+            if vn.as_str() is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() { parts.push(t) }
+            }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn apply_copilot_result(mut req: CopilotReq, res: std.json.DocNode) {
+    let details = doc_str(res, "details")
+    if !details.is_empty() {
+        req.model = parse_copilot_model(details, req.model)
+    }
+    if res.get("timings") is .Some(tn) {
+        let elapsed = doc_i64(tn, "totalElapsed")
+        if elapsed > 0 { req.duration_ms = elapsed }
+    }
+    if res.get("usage") is .Some(un) {
+        if un.is_object() {
+            let pt = doc_i64(un, "promptTokens")
+            let it = doc_i64(un, "inputTokens")
+            if pt > 0 { req.input_tok = pt } else if it > 0 { req.input_tok = it }
+            let ct = doc_i64(un, "completionTokens")
+            let ot = doc_i64(un, "outputTokens")
+            if ct > 0 { req.output_tok = ct } else if ot > 0 { req.output_tok = ot }
+        }
+    }
+    if res.get("metadata") is .Some(md) {
+        if md.get("usage") is .Some(mu) {
+            if mu.is_object() {
+                if req.input_tok == 0 {
+                    req.input_tok = max_i64(doc_i64(mu, "promptTokens"), doc_i64(mu, "inputTokens"))
+                }
+                if req.output_tok == 0 {
+                    req.output_tok = max_i64(doc_i64(mu, "completionTokens"), doc_i64(mu, "outputTokens"))
+                }
+            }
+        }
+        if req.input_tok == 0 {
+            let pt = doc_i64(md, "promptTokens")
+            if pt > 0 { req.input_tok = pt }
+        }
+        if req.output_tok == 0 {
+            let ot = doc_i64(md, "outputTokens")
+            if ot > 0 { req.output_tok = ot }
+        }
+    }
+}
+
+priv fn build_copilot_req(rr: std.json.DocNode, fallback_ts: i64) -> CopilotReq {
+    let ts: i64 = 0
+    if rr.get("modelState") is .Some(ms) {
+        ts = normalize_epoch_sec(doc_i64(ms, "completedAt"))
+    }
+    if ts == 0 { ts = normalize_epoch_sec(doc_i64(rr, "timestamp")) }
+    if ts == 0 { ts = fallback_ts }
+
+    let user_text = ""
+    if rr.get("message") is .Some(mn) {
+        user_text = doc_str(mn, "text").trim()
+    }
+    let resp_text = match rr.get("response") {
+        .Some(rn) => extract_copilot_response_text(rn)
+        .None => ""
+    }
+    let req = CopilotReq {
+        request_id: doc_str(rr, "requestId")
+        timestamp: ts
+        model: parse_copilot_model("", doc_str(rr, "modelId"))
+        user_text
+        resp_text
+    }
+    if rr.get("result") is .Some(res) {
+        if res.is_object() {
+            apply_copilot_result(mut req, res)
+        }
+    }
+    req
+}
+
+priv fn parse_copilot_root(
+    root: std.json.DocNode,
+    mut session_id: str,
+    mut title: str,
+    mut creation_date: i64,
+    mut requests: Vec<CopilotReq>,
+) {
+    let sid = doc_str(root, "sessionId")
+    if !sid.is_empty() { session_id = sid }
+    let ct = doc_str(root, "customTitle").trim()
+    if !ct.is_empty() { title = ct }
+    let cd = normalize_epoch_sec(doc_i64(root, "creationDate"))
+    if cd > 0 { creation_date = cd }
+    if root.get("requests") is .Some(rarr) {
+        let it = rarr.elems()
+        while it.next(rarr) is .Some(el) {
+            requests.push(build_copilot_req(el, creation_date))
+        }
+    }
+}
+
+/// Parses one GitHub Copilot Chat `.jsonl` or `.json` file.
+pub fn parse_copilot_session(path: str) -> (Vec<CachedEvent>, SessionMeta, bool) needs { std.sys.Fs } {
+    let cwd = read_copilot_workspace_cwd(path)
+    let session_id = ""
+    let title = ""
+    let creation_date: i64 = 0
+    let requests: Vec<CopilotReq> = []
+
+    let ok = true
+    if path.ends_with(".json") {
+        match (try std.sys.Fs.read(path)) {
+            .Ok(raw) => {
+                if (try std.json.Doc.parse_bytes(raw.view_of())) is .Ok(doc) {
+                    parse_copilot_root(doc.root(), mut session_id, mut title, mut creation_date, mut requests)
+                }
+            }
+            .Err(_) => ok = false
+        }
+    } else {
+        let doc = std.json.Doc.new()
+        ok = stream_plain_lines(path, { line =>
+            let trimmed = bytes_trim_ascii(line)
+            if trimmed.len == 0u64 { return }
+            if (try doc.parse_bytes_into(trimmed)) is .Err(_) { return }
+            let env = doc.root()
+            let kind = doc_i64(env, "kind")
+            let .Some(vnode) = env.get("v") else { return }
+
+            let k_len: u64 = 0u64
+            let k0 = ""
+            let k1_idx: i64 = -1
+            let k2 = ""
+            if env.get("k") is .Some(kn) {
+                if kn.is_array() {
+                    k_len = kn.len()
+                    if kn.at(0u64) is .Some(e0) { k0 = e0.as_str() ?? "" }
+                    if kn.at(1u64) is .Some(e1) {
+                        if e1.as_i64() is .Some(iv) {
+                            k1_idx = iv
+                        } else if e1.as_f64() is .Some(fv) {
+                            k1_idx = fv.to_i64()
+                        }
+                    }
+                    if kn.at(2u64) is .Some(e2) { k2 = e2.as_str() ?? "" }
+                }
+            }
+
+            if kind == 0 && k_len == 0u64 {
+                parse_copilot_root(vnode, mut session_id, mut title, mut creation_date, mut requests)
+                return
+            }
+            if k_len == 1u64 {
+                if k0 == "customTitle" {
+                    let t = (vnode.as_str() ?? "").trim()
+                    if !t.is_empty() { title = t }
+                } else if k0 == "requests" {
+                    if vnode.is_array() {
+                        let it = vnode.elems()
+                        while it.next(vnode) is .Some(el) {
+                            requests.push(build_copilot_req(el, creation_date))
+                        }
+                    }
+                }
+                return
+            }
+            if k_len >= 3u64 && k0 == "requests" && k1_idx >= 0 {
+                let idx = k1_idx.to_u64()
+                if idx < requests.len() {
+                    let req = requests[idx].clone()
+                    if k2 == "response" {
+                        let txt = extract_copilot_response_text(vnode)
+                        if !txt.is_empty() {
+                            if !req.resp_text.is_empty() { req.resp_text.push("\n") }
+                            req.resp_text.push(txt)
+                        }
+                    } else if k2 == "result" {
+                        if vnode.is_object() {
+                            apply_copilot_result(mut req, vnode)
+                        }
+                    } else if k2 == "modelState" {
+                        let comp = normalize_epoch_sec(doc_i64(vnode, "completedAt"))
+                        if comp > 0 { req.timestamp = comp }
+                    }
+                    requests[idx] = req
+                }
+            }
+        })
+    }
+
+    if session_id.is_empty() {
+        let base = path_base(path)
+        session_id = strip_suffix_or(strip_suffix_or(base, ".jsonl"), ".json")
+    }
+    if !ok && requests.is_empty() {
+        return ([], SessionMeta {}, false)
+    }
+
+    let conv_key = "copilot:$session_id"
+    let events: Vec<CachedEvent> = []
+    let first_user = ""
+    for i in 0u64..requests.len() {
+        let r = requests[i]
+        if first_user.is_empty() && !r.user_text.is_empty() {
+            first_user = truncate_chars(collapse_whitespace(r.user_text), 240u64)
+        }
+        let in_tok = r.input_tok
+        let out_tok = r.output_tok
+        if in_tok == 0 && out_tok == 0 {
+            in_tok = estimate_text_tokens(r.user_text)
+            out_tok = estimate_text_tokens(r.resp_text)
+        }
+        if in_tok == 0 && out_tok == 0 { continue }
+        let ts = if r.timestamp > 0 { r.timestamp } else { creation_date }
+        if ts == 0 { continue }
+        events.push(CachedEvent {
+            source: .Copilot
+            conv_key: conv_key.clone()
+            timestamp: ts
+            model: r.model.clone()
+            req_id: r.request_id.clone()
+            input: in_tok
+            output: out_tok
+            thinking: 0
+            cache_read: 0
+            cache_write: 0
+            total_only: 0
+            duration_ms: r.duration_ms
+            unreported: false
+        })
+    }
+
+    if events.is_empty() {
+        return ([], SessionMeta {}, true)
+    }
+    let final_title = if !title.is_empty() { title } else { truncate_chars(first_user, 80u64) }
+    let meta = SessionMeta {
+        conv_key
+        session_id
+        title: final_title
+        preview: first_user
+        cwd
+        source_path: path.clone()
+    }
+    (events, meta, true)
+}
+
+// ============================= ZED AGENT =============================
+
+priv fn extract_zed_turns(msgs_node: std.json.DocNode) -> (str, i64, i64) {
+    let first_user = ""
+    let est_in: i64 = 0
+    let est_out: i64 = 0
+    if !msgs_node.is_array() { return (first_user, est_in, est_out) }
+
+    let it = msgs_node.elems()
+    while it.next(msgs_node) is .Some(raw) {
+        if raw.get("User") is .Some(u) {
+            if u.get("content") is .Some(carr) {
+                let parts: Vec<str> = []
+                let cit = carr.elems()
+                while cit.next(carr) is .Some(c) {
+                    let t = doc_str(c, "Text").trim()
+                    if !t.is_empty() { parts.push(t) }
+                }
+                if !parts.is_empty() {
+                    let joined = std.text.join(parts, "\n")
+                    if first_user.is_empty() {
+                        first_user = truncate_chars(collapse_whitespace(joined), 240u64)
+                    }
+                    est_in += estimate_text_tokens(joined)
+                }
+            }
+        } else if raw.get("Agent") is .Some(a) {
+            if a.get("content") is .Some(carr) {
+                let parts: Vec<str> = []
+                let cit = carr.elems()
+                while cit.next(carr) is .Some(c) {
+                    let t = doc_str(c, "Text").trim()
+                    if !t.is_empty() { parts.push(t) }
+                }
+                if !parts.is_empty() {
+                    est_out += estimate_text_tokens(std.text.join(parts, "\n"))
+                }
+            }
+        }
+    }
+    (first_user, est_in, est_out)
+}
+
+/// Parses Zed `threads.db` (decompressing zstd blobs on the fly).
+pub fn parse_zed_db(db_path: str) -> (Vec<CachedEvent>, Vec<SessionMeta>, i64) needs { std.sys.Fs } {
+    let .Some(db) = open_sqlite_ro(db_path) else { return ([], [], 0) }
+    defer bsqlite.Database.close(move db)
+
+    let sql = "SELECT id, coalesce(summary, ''), coalesce(updated_at, ''), coalesce(created_at, ''), coalesce(folder_paths, ''), coalesce(data_type, ''), data FROM threads"
+    let .Ok(stmt) = (try db.prepare(sql)) else { return ([], [], 0) }
+
+    let events: Vec<CachedEvent> = []
+    let metas: Vec<SessionMeta> = []
+    let decode_errs: i64 = 0
+    let doc = std.json.Doc.new()
+
+    while true {
+        match (try stmt.step(mut db)) {
+            .Ok(.Row) => {
+                let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                let .Ok(c1) = (try stmt.column(1u32)) else { continue }
+                let .Ok(c2) = (try stmt.column(2u32)) else { continue }
+                let .Ok(c3) = (try stmt.column(3u32)) else { continue }
+                let .Ok(c4) = (try stmt.column(4u32)) else { continue }
+                let .Ok(c5) = (try stmt.column(5u32)) else { continue }
+                let .Ok(c6) = (try stmt.column(6u32)) else { continue }
+
+                let id = ov_str(c0)
+                let summary = ov_str(c1)
+                let updated_at = ov_str(c2)
+                let created_at = ov_str(c3)
+                let folder_paths = ov_str(c4)
+                let dtype = ov_str(c5)
+                let blob = ov_blob(c6)
+
+                let raw: Vec<u8> = if dtype == "zstd" {
+                    match (try std.compress.zstd.decompress(blob.view_of(), 67_108_864u64)) {
+                        .Ok(dec) => dec
+                        .Err(_) => {
+                            decode_errs += 1
+                            continue
+                        }
+                    }
+                } else {
+                    move blob
+                }
+
+                if (try doc.parse_bytes_into(raw.view_of())) is .Err(_) {
+                    decode_errs += 1
+                    continue
+                }
+                let root = doc.root()
+
+                let ts = parse_timestamp_sec(updated_at)
+                if ts == 0 { ts = parse_timestamp_sec(created_at) }
+                if ts == 0 { continue }
+
+                let model = ""
+                if root.get("model") is .Some(mn) {
+                    model = doc_str(mn, "model").trim()
+                }
+                if model.is_empty() { model = "zed-agent" }
+
+                let first_user = ""
+                let est_in: i64 = 0
+                let est_out: i64 = 0
+                if root.get("messages") is .Some(msgn) {
+                    let (fu, ei, eo) = extract_zed_turns(msgn)
+                    first_user = fu
+                    est_in = ei
+                    est_out = eo
+                }
+
+                let conv_key = "zed:$id"
+                let emitted: i64 = 0
+
+                if root.get("request_token_usage") is .Some(req_map) {
+                    if req_map.is_object() {
+                        let req_entries: Vec<(str, i64, i64, i64, i64)> = []
+                        let fit = req_map.fields()
+                        while fit.next(req_map) is .Some(f) {
+                            let rk = f.key_str()
+                            let u = f.value
+                            let inp = doc_i64(u, "input_tokens")
+                            let out = doc_i64(u, "output_tokens")
+                            let cr = doc_i64(u, "cache_read_input_tokens")
+                            let cw = doc_i64(u, "cache_creation_input_tokens")
+                            if inp + out + cr + cw > 0 {
+                                req_entries.push((rk, inp, out, cr, cw))
+                            }
+                        }
+                        let _ = std.sort.sort_by_key(mut req_entries, { x => x.0.clone() })
+                        for ri in 0u64..req_entries.len() {
+                            let (rk, inp, out, cr, cw) = req_entries[ri]
+                            events.push(CachedEvent {
+                                source: .Zed
+                                conv_key: conv_key.clone()
+                                timestamp: ts
+                                model: model.clone()
+                                req_id: rk.clone()
+                                input: inp
+                                output: out
+                                thinking: 0
+                                cache_read: cr
+                                cache_write: cw
+                                total_only: 0
+                                duration_ms: 0
+                                unreported: false
+                            })
+                            emitted += 1
+                        }
+                    }
+                }
+
+                if emitted == 0 {
+                    if root.get("cumulative_token_usage") is .Some(cum) {
+                        let inp = doc_i64(cum, "input_tokens")
+                        let out = doc_i64(cum, "output_tokens")
+                        let cr = doc_i64(cum, "cache_read_input_tokens")
+                        let cw = doc_i64(cum, "cache_creation_input_tokens")
+                        if inp + out + cr + cw > 0 {
+                            events.push(CachedEvent {
+                                source: .Zed
+                                conv_key: conv_key.clone()
+                                timestamp: ts
+                                model: model.clone()
+                                req_id: ""
+                                input: inp
+                                output: out
+                                thinking: 0
+                                cache_read: cr
+                                cache_write: cw
+                                total_only: 0
+                                duration_ms: 0
+                                unreported: false
+                            })
+                            emitted += 1
+                        }
+                    }
+                }
+
+                if emitted == 0 && (est_in > 0 || est_out > 0) {
+                    events.push(CachedEvent {
+                        source: .Zed
+                        conv_key: conv_key.clone()
+                        timestamp: ts
+                        model: model.clone()
+                        req_id: ""
+                        input: est_in
+                        output: est_out
+                        thinking: 0
+                        cache_read: 0
+                        cache_write: 0
+                        total_only: 0
+                        duration_ms: 0
+                        unreported: false
+                    })
+                    emitted += 1
+                }
+
+                if emitted > 0 {
+                    let title = summary.trim()
+                    if title.is_empty() { title = doc_str(root, "title").trim() }
+                    if title.is_empty() { title = truncate_chars(first_user, 80u64) }
+                    let cwd = folder_paths.trim()
+                    if (try cwd.find("\n")) is .Ok(nl) {
+                        if nl > 0u64 { cwd = cwd[0u64..nl].trim() }
+                    }
+                    if (try cwd.find(",")) is .Ok(cm) {
+                        if cm > 0u64 { cwd = cwd[0u64..cm].trim() }
+                    }
+                    metas.push(SessionMeta {
+                        conv_key
+                        session_id: id
+                        title
+                        preview: first_user
+                        cwd
+                        source_path: db_path.clone()
+                    })
+                }
+            }
+            .Ok(.Done) => break
+            .Err(_) => break
+        }
+    }
+    finish_stmt(move stmt, mut db)
+    (events, metas, decode_errs)
+}
+
+// ============================= GEMINI CLI =============================
+
+pub fn discover_gemini_files(dirs: [str]) -> Vec<FileEntry> needs { std.sys.Fs } {
+    discover_files_matching(dirs, true, { _p, name =>
+        name.starts_with("session-") && name.ends_with(".json")
+    })
+}
+
+/// Parses a Gemini CLI (or Qwen JSON) `session-*.json` file.
+pub fn parse_gemini_session_file(src: SourceKey, path: str) -> (Vec<CachedEvent>, SessionMeta, bool) needs { std.sys.Fs } {
+    let .Ok(raw) = (try std.sys.Fs.read(path)) else { return ([], SessionMeta {}, false) }
+    let .Ok(doc) = (try std.json.Doc.parse_bytes(raw.view_of())) else { return ([], SessionMeta {}, false) }
+    let root = doc.root()
+
+    let sid = doc_str(root, "sessionId").trim()
+    if sid.is_empty() {
+        sid = strip_suffix_or(path_base(path), ".json")
+    }
+    let src_code = src.code()
+    let conv_key = "${src_code}:${sid}"
+    let fallback_ts = parse_timestamp_sec(doc_str(root, "lastUpdated"))
+    if fallback_ts == 0 {
+        fallback_ts = parse_timestamp_sec(doc_str(root, "startTime"))
+    }
+    let first_user = ""
+    let events: Vec<CachedEvent> = []
+
+    if root.get("messages") is .Some(msgs) {
+        let it = msgs.elems()
+        while it.next(msgs) is .Some(m) {
+            let txt = match m.get("content") {
+                .Some(cn) => extract_content_text_node(cn)
+                .None => ""
+            }
+            if doc_str(m, "type") == "user" {
+                if first_user.is_empty() && !txt.is_empty() {
+                    first_user = truncate_chars(collapse_whitespace(txt), 240u64)
+                }
+                continue
+            }
+            let .Some(toks) = m.get("tokens") else { continue }
+            if !toks.is_object() { continue }
+
+            let in_tok = doc_i64(toks, "input")
+            let cache_read = doc_i64(toks, "cached")
+            if cache_read > 0 && in_tok >= cache_read {
+                in_tok -= cache_read
+            }
+            let thoughts = doc_i64(toks, "thoughts")
+            let out_tok = doc_i64(toks, "output") + thoughts + doc_i64(toks, "tool")
+            let tot_field = doc_i64(toks, "total")
+            let total_only: i64 = if in_tok + out_tok + cache_read == 0 && tot_field > 0 { tot_field } else { 0 }
+            if in_tok + out_tok + cache_read + total_only == 0 { continue }
+
+            let ts = parse_timestamp_sec(doc_str(m, "timestamp"))
+            if ts == 0 { ts = fallback_ts }
+            if ts == 0 { continue }
+
+            let model = doc_str(m, "model").trim()
+            if model.is_empty() { model = src_code.clone() }
+            events.push(CachedEvent {
+                source: src
+                conv_key: conv_key.clone()
+                timestamp: ts
+                model
+                req_id: doc_str(m, "id")
+                input: in_tok
+                output: out_tok
+                thinking: thoughts
+                cache_read
+                cache_write: 0
+                total_only
+                duration_ms: 0
+                unreported: false
+            })
+        }
+    }
+
+    if events.is_empty() {
+        return ([], SessionMeta {}, true)
+    }
+    let title = doc_str(root, "summary").trim()
+    if title.is_empty() {
+        title = truncate_chars(first_user, 80u64)
+    }
+    let meta = SessionMeta {
+        conv_key
+        session_id: sid
+        title
+        preview: first_user
+        cwd: ""
+        source_path: path.clone()
+    }
+    (events, meta, true)
+}
+
+// ============================= CLINE / ROO CODE =============================
+
+pub fn discover_cline_files(dirs: [str]) -> Vec<FileEntry> needs { std.sys.Fs } {
+    discover_files_matching(dirs, true, { _p, name => name == "ui_messages.json" })
+}
+
+/// Parses a Cline or Roo Code task `ui_messages.json`.
+pub fn parse_cline_task(src: SourceKey, ui_path: str) -> (Vec<CachedEvent>, SessionMeta, bool) needs { std.sys.Fs } {
+    let .Ok(raw) = (try std.sys.Fs.read(ui_path)) else { return ([], SessionMeta {}, false) }
+    let .Ok(doc) = (try std.json.Doc.parse_bytes(raw.view_of())) else { return ([], SessionMeta {}, false) }
+    let root = doc.root()
+    if !root.is_array() { return ([], SessionMeta {}, false) }
+
+    let task_id = path_base(path_dir(ui_path))
+    let src_code = src.code()
+    let conv_key = "${src_code}:${task_id}"
+    let first_user = ""
+    let events: Vec<CachedEvent> = []
+    let inner_doc = std.json.Doc.new()
+
+    let it = root.elems()
+    while it.next(root) is .Some(m) {
+        let say = doc_str(m, "say")
+        let text = doc_str(m, "text")
+        if first_user.is_empty() && say == "text" && !text.trim().is_empty() {
+            first_user = truncate_chars(collapse_whitespace(text), 240u64)
+        }
+        if say != "api_req_started" || text.trim().is_empty() { continue }
+        if (try inner_doc.parse_into(text)) is .Err(_) { continue }
+        let req = inner_doc.root()
+        let tok_in = doc_i64(req, "tokensIn")
+        let tok_out = doc_i64(req, "tokensOut")
+        let cw = doc_i64(req, "cacheWrites")
+        let cr = doc_i64(req, "cacheReads")
+        if tok_in + tok_out + cw + cr == 0 { continue }
+
+        let ts = normalize_epoch_sec(doc_i64(m, "ts"))
+        if ts == 0 { continue }
+
+        let model = doc_str(req, "model").trim()
+        if model.is_empty() { model = doc_str(req, "modelId").trim() }
+        if model.is_empty() { model = src_code.clone() }
+        events.push(CachedEvent {
+            source: src
+            conv_key: conv_key.clone()
+            timestamp: ts
+            model
+            req_id: ""
+            input: tok_in
+            output: tok_out
+            thinking: 0
+            cache_read: cr
+            cache_write: cw
+            total_only: 0
+            duration_ms: 0
+            unreported: false
+        })
+    }
+
+    if events.is_empty() {
+        return ([], SessionMeta {}, true)
+    }
+    let meta = SessionMeta {
+        conv_key
+        session_id: task_id
+        title: truncate_chars(first_user, 80u64)
+        preview: first_user
+        cwd: ""
+        source_path: ui_path.clone()
+    }
+    (events, meta, true)
+}
+
+// ============================= QWEN CODE & FACTORY DROID =============================
+
+pub fn discover_qwen_files(dirs: [str]) -> Vec<FileEntry> needs { std.sys.Fs } {
+    discover_files_matching(dirs, true, { _p, name =>
+        name.ends_with(".jsonl") || (name.starts_with("session-") && name.ends_with(".json"))
+    })
+}
+
+pub fn discover_droid_files(dirs: [str]) -> Vec<FileEntry> needs { std.sys.Fs } {
+    discover_files_matching(dirs, true, { _p, name => name.ends_with(".jsonl") })
+}
+
+priv fn extract_generic_usage(u: std.json.DocNode) -> (i64, i64, i64, i64) {
+    let in_tok = max_i64(
+        doc_i64(u, "input_tokens"),
+        max_i64(doc_i64(u, "prompt_tokens"), doc_i64(u, "inputTokens")),
+    )
+    let out_tok = max_i64(
+        doc_i64(u, "output_tokens"),
+        max_i64(doc_i64(u, "completion_tokens"), doc_i64(u, "outputTokens")),
+    )
+    let cr = max_i64(
+        doc_i64(u, "cache_read_input_tokens"),
+        max_i64(doc_i64(u, "cacheReadTokens"), doc_i64(u, "cacheReadInputTokens")),
+    )
+    let cw = max_i64(
+        doc_i64(u, "cache_creation_input_tokens"),
+        doc_i64(u, "cacheCreationInputTokens"),
+    )
+    (in_tok, out_tok, cr, cw)
+}
+
+/// Parses Qwen Code or Factory Droid `.jsonl` sessions.
+pub fn parse_generic_agent_jsonl(src: SourceKey, path: str) -> (Vec<CachedEvent>, SessionMeta, bool) needs { std.sys.Fs } {
+    let fallback_ts = file_mtime_sec(path)
+    let sid = strip_suffix_or(path_base(path), ".jsonl")
+    let title = ""
+    let cwd = ""
+    let first_user = ""
+    let events: Vec<CachedEvent> = []
+    let pending_user_tok: i64 = 0
+    let src_code = src.code()
+    let doc = std.json.Doc.new()
+
+    let ok = stream_plain_lines(path, { line =>
+        let trimmed = bytes_trim_ascii(line)
+        if trimmed.len == 0u64 || trimmed[0u64] != 123u8 { return }
+        if (try doc.parse_bytes_into(trimmed)) is .Err(_) { return }
+        let rec = doc.root()
+
+        let rec_type = doc_str(rec, "type")
+        let rec_id = doc_str(rec, "id")
+        let rec_sid = doc_str(rec, "sessionId")
+        if !rec_sid.is_empty() {
+            sid = rec_sid
+        } else if rec_type == "session_start" && !rec_id.is_empty() {
+            sid = rec_id.clone()
+        }
+        if title.is_empty() {
+            let t = doc_str(rec, "title").trim()
+            if !t.is_empty() { title = t }
+        }
+        if cwd.is_empty() {
+            let c = doc_str(rec, "cwd").trim()
+            if !c.is_empty() { cwd = c }
+        }
+
+        let role = ""
+        let txt = ""
+        let model = ""
+        let msg_id = ""
+        let has_usage = false
+        let in_tok: i64 = 0
+        let out_tok: i64 = 0
+        let cr: i64 = 0
+        let cw: i64 = 0
+
+        if rec.get("message") is .Some(mn) {
+            if mn.is_object() {
+                role = doc_str(mn, "role")
+                model = doc_str(mn, "model")
+                msg_id = doc_str(mn, "id")
+                if mn.get("content") is .Some(cn) {
+                    txt = extract_content_text_node(cn)
+                }
+                if mn.get("usage") is .Some(un) {
+                    if un.is_object() {
+                        has_usage = true
+                        let (i, o, r, w) = extract_generic_usage(un)
+                        in_tok = i
+                        out_tok = o
+                        cr = r
+                        cw = w
+                    }
+                }
+            }
+        }
+        if role.is_empty() && (rec_type == "user" || rec_type == "assistant") {
+            role = rec_type.clone()
+        }
+        if model.is_empty() { model = doc_str(rec, "model") }
+        if !has_usage {
+            if rec.get("usage") is .Some(un) {
+                if un.is_object() {
+                    has_usage = true
+                    let (i, o, r, w) = extract_generic_usage(un)
+                    in_tok = i
+                    out_tok = o
+                    cr = r
+                    cw = w
+                }
+            } else if rec.get("tokenUsage") is .Some(un) {
+                if un.is_object() {
+                    has_usage = true
+                    let (i, o, r, w) = extract_generic_usage(un)
+                    in_tok = i
+                    out_tok = o
+                    cr = r
+                    cw = w
+                }
+            }
+        }
+
+        if role == "user" {
+            if first_user.is_empty() && !txt.is_empty() {
+                first_user = truncate_chars(collapse_whitespace(txt), 240u64)
+            }
+            pending_user_tok += estimate_text_tokens(txt)
+            return
+        }
+        if role != "assistant" && !has_usage { return }
+
+        if in_tok + out_tok + cr + cw == 0 {
+            in_tok = pending_user_tok
+            out_tok = estimate_text_tokens(txt)
+        }
+        pending_user_tok = 0
+        if in_tok + out_tok + cr + cw == 0 { return }
+
+        let ts = fallback_ts
+        if rec.get("timestamp") is .Some(tn) {
+            if parse_flexible_ts_node(tn) is .Some(v) { ts = v }
+        }
+        let m_final = model.trim()
+        if m_final.is_empty() { m_final = src_code.clone() }
+        let req_id = if !msg_id.is_empty() { msg_id } else { rec_id }
+
+        events.push(CachedEvent {
+            source: src
+            conv_key: "${src_code}:${sid}"
+            timestamp: ts
+            model: m_final
+            req_id
+            input: in_tok
+            output: out_tok
+            thinking: 0
+            cache_read: cr
+            cache_write: cw
+            total_only: 0
+            duration_ms: 0
+            unreported: false
+        })
+    })
+
+    if events.is_empty() {
+        return ([], SessionMeta {}, ok)
+    }
+    let conv_key = "${src_code}:${sid}"
+    for i in 0u64..events.len() {
+        events[i].conv_key = conv_key.clone()
+    }
+    if title.is_empty() {
+        title = truncate_chars(first_user, 80u64)
+    }
+    let meta = SessionMeta {
+        conv_key
+        session_id: sid
+        title
+        preview: first_user
+        cwd
+        source_path: path.clone()
+    }
+    (events, meta, ok)
+}
+
+// ============================= AMP =============================
+
+pub fn discover_amp_files(dirs: [str]) -> Vec<FileEntry> needs { std.sys.Fs } {
+    discover_files_matching(dirs, true, { _p, name => name.ends_with(".json") })
+}
+
+/// Parses one Amp thread JSON file.
+pub fn parse_amp_thread(path: str) -> (Vec<CachedEvent>, SessionMeta, bool) needs { std.sys.Fs } {
+    let .Ok(raw) = (try std.sys.Fs.read(path)) else { return ([], SessionMeta {}, false) }
+    let .Ok(doc) = (try std.json.Doc.parse_bytes(raw.view_of())) else { return ([], SessionMeta {}, false) }
+    let root = doc.root()
+
+    let sid = doc_str(root, "id").trim()
+    if sid.is_empty() {
+        sid = strip_suffix_or(path_base(path), ".json")
+    }
+    let conv_key = "amp:$sid"
+    let fallback_ts = normalize_epoch_sec(doc_i64(root, "created"))
+    if fallback_ts == 0 {
+        fallback_ts = file_mtime_sec(path)
+    }
+    let first_user = ""
+    let events: Vec<CachedEvent> = []
+    let pending_user_tok: i64 = 0
+
+    if root.get("messages") is .Some(msgs) {
+        let it = msgs.elems()
+        while it.next(msgs) is .Some(m) {
+            let txt = match m.get("content") {
+                .Some(cn) => extract_content_text_node(cn)
+                .None => ""
+            }
+            let role = doc_str(m, "role")
+            if role == "user" {
+                if first_user.is_empty() && !txt.is_empty() {
+                    first_user = truncate_chars(collapse_whitespace(txt), 240u64)
+                }
+                pending_user_tok += estimate_text_tokens(txt)
+                continue
+            }
+            let has_usage = false
+            let in_tok: i64 = 0
+            let out_tok: i64 = 0
+            let cr: i64 = 0
+            let cw: i64 = 0
+            if m.get("usage") is .Some(un) {
+                if un.is_object() {
+                    has_usage = true
+                    let (i, o, r, w) = extract_generic_usage(un)
+                    in_tok = i
+                    out_tok = o
+                    cr = r
+                    cw = w
+                }
+            }
+            if role != "assistant" && !has_usage { continue }
+            if in_tok + out_tok + cr + cw == 0 {
+                in_tok = pending_user_tok
+                out_tok = estimate_text_tokens(txt)
+            }
+            pending_user_tok = 0
+            if in_tok + out_tok + cr + cw == 0 { continue }
+
+            let ts = fallback_ts
+            if m.get("timestamp") is .Some(tn) {
+                if parse_flexible_ts_node(tn) is .Some(v) { ts = v }
+            }
+            let model = doc_str(m, "model").trim()
+            if model.is_empty() { model = "amp" }
+            events.push(CachedEvent {
+                source: .Amp
+                conv_key: conv_key.clone()
+                timestamp: ts
+                model
+                req_id: ""
+                input: in_tok
+                output: out_tok
+                thinking: 0
+                cache_read: cr
+                cache_write: cw
+                total_only: 0
+                duration_ms: 0
+                unreported: false
+            })
+        }
+    }
+
+    if events.is_empty() {
+        return ([], SessionMeta {}, true)
+    }
+    let title = doc_str(root, "title").trim()
+    if title.is_empty() {
+        title = truncate_chars(first_user, 80u64)
+    }
+    let meta = SessionMeta {
+        conv_key
+        session_id: sid
+        title
+        preview: first_user
+        cwd: doc_str(root, "cwd").trim()
+        source_path: path.clone()
+    }
+    (events, meta, true)
+}

@@ -1,0 +1,286 @@
+/// Wire-format protobuf decoder for Antigravity conversation SQLite blobs.
+namespace tokbar
+
+@derive(Copy, Eq, Show)
+pub enum ProtoError {
+    Truncated
+    Overflow
+    WireType
+}
+
+@derive(Copy)
+priv struct PbField {
+    num: u64
+    wire_type: u8
+    varint: u64
+    start: u64
+    end: u64
+}
+
+/// Decoded Antigravity `gen_metadata.data` row.
+@derive(Eq)
+pub struct GenRow {
+    pub model: str = ""
+    pub input: i64 = 0
+    pub output: i64 = 0
+    pub cache_write: i64 = 0
+    pub cache_read: i64 = 0
+    pub thinking: i64 = 0
+    pub duration_ms: i64 = 0
+    pub req_id: str = ""
+    pub step_idx: i64 = 0
+    pub has_step_idx: bool = false
+}
+
+priv fn decode_varint(buf: [u8], start: u64) -> (u64, u64) fails { ProtoError } {
+    let pos = start
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    while pos < buf.len {
+        let b = buf[pos]
+        pos += 1u64
+        if shift >= 64u64 {
+            fail .Overflow
+        }
+        result = result | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return (result, pos)
+        }
+        shift += 7u64
+        if shift > 70u64 {
+            fail .Overflow
+        }
+    }
+    fail .Truncated
+}
+
+priv fn next_pb_field(buf: [u8], start: u64) -> (PbField, u64) fails { ProtoError } {
+    let (tag, pos) = decode_varint(buf, start)?
+    let num = tag >> 3u64
+    let wt = (tag & 7u64).to_u8()
+    match wt {
+        0u8 => {
+            let (v, next) = decode_varint(buf, pos)?
+            (PbField { num, wire_type: 0u8, varint: v, start: pos, end: next }, next)
+        }
+        1u8 => {
+            if buf.len - pos < 8u64 {
+                fail .Truncated
+            }
+            let next = pos + 8u64
+            (PbField { num, wire_type: 1u8, varint: 0u64, start: pos, end: next }, next)
+        }
+        2u8 => {
+            let (sz, after_len) = decode_varint(buf, pos)?
+            if sz > buf.len - after_len {
+                fail .Truncated
+            }
+            let next = after_len + sz
+            (PbField { num, wire_type: 2u8, varint: 0u64, start: after_len, end: next }, next)
+        }
+        5u8 => {
+            if buf.len - pos < 4u64 {
+                fail .Truncated
+            }
+            let next = pos + 4u64
+            (PbField { num, wire_type: 5u8, varint: 0u64, start: pos, end: next }, next)
+        }
+        _ => fail .WireType
+    }
+}
+
+priv fn decode_trimmed_utf8(buf: [u8], start: u64, end: u64) -> str {
+    if end <= start { return "" }
+    std.text.from_utf8_lossy(buf[start..end]).trim()
+}
+
+/// Parses an Antigravity `gen_metadata.data` protobuf blob into a `GenRow`.
+pub fn parse_gen_metadata_row(blob: [u8]) -> Option<GenRow> fails { ProtoError } {
+    let pos: u64 = 0u64
+    let has_m1 = false
+    let m1_start: u64 = 0u64
+    let m1_end: u64 = 0u64
+    while pos < blob.len {
+        let (f, next) = next_pb_field(blob, pos)?
+        pos = next
+        if !has_m1 && f.num == 1u64 && f.wire_type == 2u8 {
+            has_m1 = true
+            m1_start = f.start
+            m1_end = f.end
+        }
+    }
+    if !has_m1 {
+        return .None
+    }
+
+    let m1 = blob[m1_start..m1_end]
+    let model_slug = ""
+    let model_display = ""
+    let model_enum_kv = ""
+    let has_usage = false
+    let usage_start: u64 = 0u64
+    let usage_end: u64 = 0u64
+    let duration_ms: i64 = 0
+    let step_idx: i64 = 0
+    let has_step_idx = false
+
+    let mpos: u64 = 0u64
+    while mpos < m1.len {
+        let (f, next) = next_pb_field(m1, mpos)?
+        mpos = next
+        if f.num == 4u64 && f.wire_type == 2u8 {
+            has_usage = true
+            usage_start = f.start
+            usage_end = f.end
+        } else if f.num == 11u64 && f.wire_type == 2u8 {
+            let dur_buf = m1[f.start..f.end]
+            let secs: u64 = 0u64
+            let nanos: u64 = 0u64
+            let dpos: u64 = 0u64
+            let ok = true
+            while dpos < dur_buf.len {
+                match (try next_pb_field(dur_buf, dpos)) {
+                    .Ok((df, dnext)) => {
+                        dpos = dnext
+                        if df.num == 1u64 && df.wire_type == 0u8 {
+                            secs = df.varint
+                        } else if df.num == 2u64 && df.wire_type == 0u8 {
+                            nanos = df.varint
+                        }
+                    }
+                    .Err(_) => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            if ok {
+                duration_ms = secs.to_i64() * 1000 + nanos.to_i64() / 1_000_000
+            }
+        } else if f.num == 19u64 && f.wire_type == 2u8 {
+            model_slug = decode_trimmed_utf8(m1, f.start, f.end)
+        } else if f.num == 21u64 && f.wire_type == 2u8 {
+            model_display = decode_trimmed_utf8(m1, f.start, f.end)
+        } else if f.num == 20u64 && f.wire_type == 2u8 {
+            let kv_buf = m1[f.start..f.end]
+            let k = ""
+            let v = ""
+            let kpos: u64 = 0u64
+            let ok = true
+            while kpos < kv_buf.len {
+                match (try next_pb_field(kv_buf, kpos)) {
+                    .Ok((kf, knext)) => {
+                        kpos = knext
+                        if kf.num == 1u64 && kf.wire_type == 2u8 {
+                            k = decode_trimmed_utf8(kv_buf, kf.start, kf.end)
+                        } else if kf.num == 2u64 && kf.wire_type == 2u8 {
+                            v = decode_trimmed_utf8(kv_buf, kf.start, kf.end)
+                        }
+                    }
+                    .Err(_) => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            if ok {
+                if k == "last_step_index" {
+                    let parsed: Option<i64> = try std.num.parse_i64(v)
+                    if parsed is .Some(idx) {
+                        step_idx = idx
+                        has_step_idx = true
+                    }
+                } else if k == "model_enum" {
+                    model_enum_kv = v
+                }
+            }
+        }
+    }
+
+    let row = GenRow {
+        duration_ms
+        step_idx
+        has_step_idx
+    }
+
+    let model_enum_id: u64 = 0u64
+    let fallback_req_id = ""
+    if has_usage {
+        let ubuf = m1[usage_start..usage_end]
+        let upos: u64 = 0u64
+        while upos < ubuf.len {
+            let (uf, unext) = next_pb_field(ubuf, upos)?
+            upos = unext
+            if uf.wire_type == 0u8 {
+                if uf.num == 1u64 {
+                    model_enum_id = uf.varint
+                } else if uf.num == 2u64 {
+                    row.input = uf.varint.to_i64()
+                } else if uf.num == 3u64 {
+                    row.output = uf.varint.to_i64()
+                } else if uf.num == 4u64 {
+                    row.cache_write = uf.varint.to_i64()
+                } else if uf.num == 5u64 {
+                    row.cache_read = uf.varint.to_i64()
+                } else if uf.num == 9u64 {
+                    row.thinking = uf.varint.to_i64()
+                }
+            } else if uf.wire_type == 2u8 {
+                if uf.num == 11u64 {
+                    row.req_id = decode_trimmed_utf8(ubuf, uf.start, uf.end)
+                } else if uf.num == 7u64 {
+                    fallback_req_id = decode_trimmed_utf8(ubuf, uf.start, uf.end)
+                }
+            }
+        }
+    }
+
+    if row.req_id.is_empty() {
+        row.req_id = fallback_req_id
+    }
+
+    if !model_display.is_empty() {
+        row.model = model_display
+    } else if !model_slug.is_empty() {
+        row.model = model_slug
+    } else if !model_enum_kv.is_empty() {
+        row.model = model_enum_kv
+    } else if model_enum_id != 0u64 {
+        row.model = "Model #$model_enum_id"
+    } else {
+        row.model = "Unknown"
+    }
+
+    .Some(row)
+}
+
+priv fn extract_nested_unix_ts(blob: [u8], outer_field: u64) -> Option<i64> {
+    let pos: u64 = 0u64
+    while pos < blob.len {
+        let .Ok((f, next)) = (try next_pb_field(blob, pos)) else { return .None }
+        pos = next
+        if f.num == outer_field && f.wire_type == 2u8 {
+            let sub = blob[f.start..f.end]
+            let spos: u64 = 0u64
+            while spos < sub.len {
+                let .Ok((sf, snext)) = (try next_pb_field(sub, spos)) else { return .None }
+                spos = snext
+                if sf.num == 1u64 && sf.wire_type == 0u8 && sf.varint >= 1_500_000_000u64 && sf.varint <= 2_500_000_000u64 {
+                    return .Some(sf.varint.to_i64())
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Extracts Unix seconds timestamp from an Antigravity `steps.metadata` protobuf blob.
+pub fn extract_step_timestamp(blob: [u8]) -> Option<i64> {
+    extract_nested_unix_ts(blob, 1u64)
+}
+
+/// Extracts Unix seconds timestamp from an Antigravity `trajectory_metadata_blob.data` blob.
+pub fn extract_traj_timestamp(blob: [u8]) -> Option<i64> {
+    extract_nested_unix_ts(blob, 2u64)
+}
