@@ -299,3 +299,350 @@ func TestSearchIndexV3ContentlessV2MigrationAndAgyNoStall(t *testing.T) {
 		t.Fatalf("second SyncSnapshot ib=%d td=%d err=%v", ib2, td2, err)
 	}
 }
+
+func TestSearchIndexAgyMultiChunkAndLateChunkSync(t *testing.T) {
+	tmp := t.TempDir()
+	appDir := filepath.Join(tmp, "antigravity-cli")
+	convDir := filepath.Join(appDir, "conversations")
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sumDBPath := filepath.Join(appDir, "conversation_summaries.db")
+	db, err := sql.Open("sqlite", sumDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE conversation_summaries (
+			conversation_id TEXT PRIMARY KEY,
+			title TEXT NOT NULL DEFAULT '',
+			preview TEXT NOT NULL DEFAULT '',
+			workspace_uris TEXT NOT NULL DEFAULT ''
+		);
+		CREATE VIRTUAL TABLE conversations_fts USING fts5(
+			conversation_id UNINDEXED,
+			chunk_index UNINDEXED,
+			chunk_last_step UNINDEXED,
+			user_body,
+			agent_body
+		);
+		INSERT INTO conversation_summaries VALUES ('conv-chunked', '处理工单#81', '处理工单#81', '["file:///Users/dev/popleap"]');
+		INSERT INTO conversation_summaries VALUES ('conv-delayed', '延迟入库会话', '延迟入库会话', '["file:///Users/dev/popleap"]');
+		-- chunk_index = -1 metadata row (empty bodies, comes first in scan order!)
+		INSERT INTO conversations_fts VALUES ('conv-chunked', -1, 0, '', '');
+		-- chunk 0: longer early user text + external_system_instructions noise
+		INSERT INTO conversations_fts VALUES (
+			'conv-chunked', 0, 120,
+			'<external_system_instructions>secret_noise_token_xyz</external_system_instructions>' || char(10) ||
+			'第一轮很长的用户描述：为什么这个预览是 webview 呢，我要的是纯原生渲染方案，帮忙调研开源的 SwiftUI Markdown 渲染库并且对比性能表现与内存占用。',
+			'第一轮回复：已调研完成，开始替换。'
+		);
+		-- chunk 1: shorter late user turn (previously discarded because len(chunk1) < len(chunk0)!)
+		INSERT INTO conversations_fts VALUES (
+			'conv-chunked', 1, 240,
+			'感觉蛮卡的，行内代码块样式也有点细节问题',
+			'定位到两个核心根因：NativeMermaidRenderer 和 highlight.min.js'
+		);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	now := time.Now().Unix()
+	snap := &Snapshot{
+		dataVersion: 1,
+		Sessions: []SessionInfo{
+			{
+				ConvKey:     "agy:" + filepath.Join(convDir, "conv-chunked.db"),
+				Source:      SourceAgy,
+				SessionID:   "conv-chunked",
+				Title:       "处理工单#81",
+				Preview:     "处理工单#81",
+				CWD:         "/Users/dev/popleap",
+				SourcePath:  filepath.Join(convDir, "conv-chunked.db"),
+				TotalTokens: 50000,
+				LastTS:      now - 7200,
+			},
+			{
+				ConvKey:     "agy:" + filepath.Join(convDir, "conv-delayed.db"),
+				Source:      SourceAgy,
+				SessionID:   "conv-delayed",
+				Title:       "延迟入库会话",
+				Preview:     "延迟入库会话",
+				CWD:         "/Users/dev/popleap",
+				SourcePath:  filepath.Join(convDir, "conv-delayed.db"),
+				TotalTokens: 12000,
+				LastTS:      now - 7200,
+			},
+		},
+	}
+
+	idx, err := OpenSearchIndex(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	ib, td, err := idx.SyncSnapshot(snap, []string{convDir})
+	if err != nil || ib != 2 || td != 2 {
+		t.Fatalf("SyncSnapshot ib=%d td=%d err=%v", ib, td, err)
+	}
+
+	// 1. Late shorter chunk ("感觉蛮卡的") must be searchable via FTS5!
+	res, err := idx.Search(SourceAll, "感觉蛮卡的", SortRecent, 10)
+	if err != nil || res.TotalMatched != 1 || res.Hits[0].Session.SessionID != "conv-chunked" {
+		t.Fatalf("search '感觉蛮卡的' failed: %+v err=%v", res, err)
+	}
+	if res.Hits[0].MatchField != "user" || !strings.Contains(res.Hits[0].MatchSnippet, "感觉蛮卡的") {
+		t.Fatalf("unexpected snippet: field=%s snip=%q", res.Hits[0].MatchField, res.Hits[0].MatchSnippet)
+	}
+
+	// 2. Early chunk ("纯原生渲染方案") must ALSO be searchable!
+	resEarly, err := idx.Search(SourceAll, "纯原生渲染方案", SortRelevance, 10)
+	if err != nil || resEarly.TotalMatched != 1 || resEarly.Hits[0].Session.SessionID != "conv-chunked" {
+		t.Fatalf("search early chunk failed: %+v err=%v", resEarly, err)
+	}
+
+	// 3. <external_system_instructions> noise must be stripped!
+	resNoise, err := idx.Search(SourceAll, "secret_noise_token_xyz", SortRelevance, 10)
+	if err != nil || resNoise.TotalMatched != 0 {
+		t.Fatalf("expected stripped external_system_instructions, got %+v err=%v", resNoise, err)
+	}
+
+	// 4. CamelCase identifier in agent chunk ("Mermaid", "Renderer", "MermaidRenderer") & dotted name ("highlight.min") must all hit via FTS5 (<5ms)!
+	for _, q := range []string{"Mermaid", "Renderer", "MermaidRenderer", "highlight.min"} {
+		r, qErr := idx.Search(SourceAll, q, SortRelevance, 10)
+		if qErr != nil || r.TotalMatched != 1 || r.Hits[0].Session.SessionID != "conv-chunked" {
+			t.Fatalf("search %q failed: %+v err=%v", q, r, qErr)
+		}
+	}
+
+	// 5. LoadSessionPreview must skip chunk_index=-1 and load real turns from chunks 0..1.
+	turns, err := LoadSessionPreview(snap.Sessions[0], 6)
+	if err != nil || len(turns) < 2 {
+		t.Fatalf("LoadSessionPreview expected >=2 turns, got %+v err=%v", turns, err)
+	}
+	if !strings.Contains(turns[0].Text, "第一轮") {
+		t.Fatalf("LoadSessionPreview user turn unexpected: %+v", turns)
+	}
+
+	// 6. Simulate Antigravity lazily flushing new chunks AFTER sessions were already body_indexed=1
+	//    (and WITHOUT changing snap.dataVersion!).
+	db2, err := sql.Open("sqlite", sumDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db2.Exec(`
+		INSERT INTO conversations_fts VALUES ('conv-chunked', 2, 360, '行内代码块样式直角有点太硬了吧', '已改成 4px 圆角。');
+		INSERT INTO conversations_fts VALUES ('conv-delayed', 0, 42, '终于异步写入全文检索表了', '确认已经收到。');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db2.Close()
+	// Bump mtime explicitly in case filesystem timestamp granularity is coarse.
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(sumDBPath, future, future)
+
+	if _, _, err := idx.SyncSnapshot(snap, []string{convDir}); err != nil {
+		t.Fatalf("second SyncSnapshot failed: %v", err)
+	}
+
+	resChunk2, err := idx.Search(SourceAll, "直角有点太硬", SortRecent, 10)
+	if err != nil || resChunk2.TotalMatched != 1 || resChunk2.Hits[0].Session.SessionID != "conv-chunked" {
+		t.Fatalf("newly flushed chunk 2 not indexed: %+v err=%v", resChunk2, err)
+	}
+	resDelayed, err := idx.Search(SourceAll, "异步写入全文检索", SortRecent, 10)
+	if err != nil || resDelayed.TotalMatched != 1 || resDelayed.Hits[0].Session.SessionID != "conv-delayed" {
+		t.Fatalf("delayed Agy session body not picked up: %+v err=%v", resDelayed, err)
+	}
+}
+
+func TestSearchIndexAgyLiveTranscriptFallback(t *testing.T) {
+	tmp := t.TempDir()
+	appDir := filepath.Join(tmp, "antigravity-cli")
+	convDir := filepath.Join(appDir, "conversations")
+	sid := "conv-live-1"
+	trDir := filepath.Join(appDir, "brain", sid, ".system_generated", "logs")
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(trDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	trPath := filepath.Join(trDir, "transcript.jsonl")
+	trContent := `{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\n搜索有问题吧？左边记录明明有\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime=now\n</ADDITIONAL_METADATA>"}` + "\n" +
+		`{"step_index":1,"type":"PLANNER_RESPONSE","content":"已经定位到多 chunk 丢失问题，准备修复。"}` + "\n"
+	if err := os.WriteFile(trPath, []byte(trContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := &Snapshot{
+		dataVersion: 1,
+		Sessions: []SessionInfo{
+			{
+				ConvKey:     "agy:" + filepath.Join(convDir, sid+".db"),
+				Source:      SourceAgy,
+				SessionID:   sid,
+				Title:       "Fix 会话搜索无匹配问题",
+				SourcePath:  filepath.Join(convDir, sid+".db"),
+				TotalTokens: 3000,
+				LastTS:      time.Now().Unix(),
+			},
+		},
+	}
+
+	idx, err := OpenSearchIndex(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	if _, _, err := idx.SyncSnapshot(snap, []string{convDir}); err != nil {
+		t.Fatalf("SyncSnapshot failed: %v", err)
+	}
+
+	resU, err := idx.Search(SourceAgy, "左边记录明明有", SortRelevance, 10)
+	if err != nil || resU.TotalMatched != 1 {
+		t.Fatalf("live transcript user search failed: %+v err=%v", resU, err)
+	}
+	resA, err := idx.Search(SourceAgy, "多 chunk 丢失", SortRelevance, 10)
+	if err != nil || resA.TotalMatched != 1 {
+		t.Fatalf("live transcript agent search failed: %+v err=%v", resA, err)
+	}
+
+	turns, err := LoadSessionPreview(snap.Sessions[0], 6)
+	if err != nil || len(turns) != 2 || turns[0].Role != "user" || turns[1].Role != "assistant" {
+		t.Fatalf("live transcript preview failed: %+v err=%v", turns, err)
+	}
+}
+
+func TestSearchIndexHeadTailAndCodexDedup(t *testing.T) {
+	tmp := t.TempDir()
+	codexFile := filepath.Join(tmp, "rollout-long.jsonl")
+
+	var sb strings.Builder
+	// System preamble that must be ignored
+	sb.WriteString(`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<permissions instructions>ignore_me_perm_block</permissions instructions>"}]}}` + "\n")
+	// Turn 1: huge pasted log, emitted TWICE (event_msg + response_item)
+	bigLog := "首轮开场白关键词 " + strings.Repeat("build_log_line_12345 ", 1400)
+	sb.WriteString(`{"type":"event_msg","payload":{"type":"user_message","message":"` + bigLog + `"}}` + "\n")
+	sb.WriteString(`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"` + bigLog + `"}]}}` + "\n")
+	// Many middle turns overflowing 64KB
+	for i := 0; i < 40; i++ {
+		mid := strings.Repeat("middle_filler_turn_text ", 120)
+		sb.WriteString(`{"type":"event_msg","payload":{"type":"user_message","message":"turn_` + string(rune('a'+i%26)) + ` ` + mid + `"}}` + "\n")
+	}
+	// Final late turn (previously lost forever after 16KB!)
+	sb.WriteString(`{"type":"event_msg","payload":{"type":"user_message","message":"感觉蛮卡的，最终排查完成"}}` + "\n")
+	sb.WriteString(`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"感觉蛮卡的，最终排查完成"}]}}` + "\n")
+	sb.WriteString(`{"type":"event_msg","payload":{"type":"agent_message","message":"已全部优化为纯原生渲染。"}}` + "\n")
+	sb.WriteString(`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"已全部优化为纯原生渲染。"}]}}` + "\n")
+
+	if err := os.WriteFile(codexFile, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	uRaw, aRaw := extractCodexBodies(codexFile)
+	if strings.Contains(uRaw, "ignore_me_perm_block") {
+		t.Fatalf("expected Codex permissions preamble to be excluded")
+	}
+	if !strings.Contains(uRaw, "首轮开场白关键词") {
+		t.Fatalf("expected opening turn to be preserved in head")
+	}
+	if !strings.Contains(uRaw, "感觉蛮卡的，最终排查完成") {
+		t.Fatalf("expected final late turn to be preserved in rolling tail")
+	}
+	if strings.Count(uRaw, "感觉蛮卡的，最终排查完成") != 1 {
+		t.Fatalf("expected dual-emitted Codex turn to be deduplicated, count=%d", strings.Count(uRaw, "感觉蛮卡的，最终排查完成"))
+	}
+	if strings.Count(aRaw, "已全部优化为纯原生渲染") != 1 {
+		t.Fatalf("expected dual-emitted Codex agent turn to be deduplicated, got %q", aRaw)
+	}
+
+	// Verify LoadSessionPreview also deduplicates and skips preamble.
+	turns, err := loadCodexPreview(codexFile, 4)
+	if err != nil || len(turns) == 0 {
+		t.Fatalf("loadCodexPreview failed: %+v err=%v", turns, err)
+	}
+	if strings.Contains(turns[0].Text, "ignore_me_perm_block") {
+		t.Fatalf("preview should skip Codex permissions preamble, got %+v", turns[0])
+	}
+	if len(turns) >= 2 && turns[0].Text == turns[1].Text {
+		t.Fatalf("preview should deduplicate dual-emitted Codex messages, got %+v", turns[:2])
+	}
+}
+
+func TestOpenCodeMessageDataFallbackAndClaudeSubagentMeta(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. OpenCode session_v2 where session_part is empty and text is stored on session_message.data.
+	ocDB := filepath.Join(tmp, "opencode.db")
+	db, err := sql.Open("sqlite", ocDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT, model TEXT, time_updated INTEGER);
+		CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+		CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT);
+		INSERT INTO session_v2 VALUES ('oc-v2', 'OpenCode v2 task', '/tmp/oc', 'gpt-5', 1700000000);
+		INSERT INTO session_message VALUES ('m1', 'oc-v2', 'user', 1000, '{"text":"请排查 OpenCode 检索为空的问题"}');
+		INSERT INTO session_message VALUES ('m2', 'oc-v2', 'assistant', 2000, '{"modelID":"gpt-5","content":[{"type":"text","text":"已兼容 session_message.data 文本读取"}],"tokens":{"input":100,"output":50}}');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	uOC, aOC := extractOpenCodeBodies(ocDB, "oc-v2")
+	if !strings.Contains(uOC, "请排查 OpenCode 检索为空的问题") || !strings.Contains(aOC, "已兼容 session_message.data") {
+		t.Fatalf("OpenCode fallback extraction failed: u=%q a=%q", uOC, aOC)
+	}
+	ocTurns, err := loadOpenCodePreview(ocDB, "oc-v2", 6)
+	if err != nil || len(ocTurns) != 2 {
+		t.Fatalf("OpenCode fallback preview failed: %+v err=%v", ocTurns, err)
+	}
+
+	// 2. Claude session with subagents/agent-*.jsonl sharing sessionId must NOT clobber main Preview or SourcePath.
+	claudeDir := filepath.Join(tmp, "claude", "proj")
+	subDir := filepath.Join(claudeDir, "cl-main", "subagents")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mainFile := filepath.Join(claudeDir, "cl-main.jsonl")
+	subFile := filepath.Join(subDir, "agent-sub1.jsonl")
+	mainLines := `{"type":"user","sessionId":"cl-main","cwd":"/tmp/cl","isSidechain":false,"timestamp":"2026-12-10T10:00:00Z","message":{"role":"user","content":"主会话真实提问内容"}}` + "\n" +
+		`{"type":"assistant","sessionId":"cl-main","cwd":"/tmp/cl","isSidechain":false,"timestamp":"2026-12-10T10:00:05Z","message":{"id":"msg-1","model":"claude-opus","content":[{"type":"text","text":"主会话回复"}],"usage":{"input_tokens":100,"output_tokens":50}}}` + "\n"
+	subLines := `{"type":"user","sessionId":"cl-main","cwd":"/tmp/cl","isSidechain":true,"timestamp":"2026-12-10T10:01:00Z","message":{"role":"user","content":"子代理内部消息"}}` + "\n" +
+		`{"type":"assistant","sessionId":"cl-main","cwd":"/tmp/cl","isSidechain":true,"timestamp":"2026-12-10T10:01:05Z","message":{"id":"msg-2","model":"claude-opus","content":[{"type":"text","text":"子代理回复"}],"usage":{"input_tokens":20,"output_tokens":10}}}` + "\n"
+	if err := os.WriteFile(mainFile, []byte(mainLines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subFile, []byte(subLines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := ScanWithOptions(ScanOptions{
+		ClaudeDirs: []string{filepath.Join(tmp, "claude")},
+		Now:        time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local),
+	})
+	if err != nil {
+		t.Fatalf("ScanWithOptions Claude failed: %v", err)
+	}
+	if len(snap.Sessions) != 1 {
+		t.Fatalf("expected 1 merged Claude session, got %d: %+v", len(snap.Sessions), snap.Sessions)
+	}
+	s := snap.Sessions[0]
+	if s.Preview != "主会话真实提问内容" {
+		t.Fatalf("Claude main Preview was clobbered: got %q", s.Preview)
+	}
+	if s.SourcePath != mainFile {
+		t.Fatalf("Claude SourcePath = %q, want mainFile %q", s.SourcePath, mainFile)
+	}
+	if info, err := os.Stat(mainFile); err == nil && s.SourceSize != info.Size() {
+		t.Fatalf("Claude SourceSize = %d, want mainFile size %d", s.SourceSize, info.Size())
+	}
+}

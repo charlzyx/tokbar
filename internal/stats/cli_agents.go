@@ -231,13 +231,14 @@ func extractGeminiBodies(path string) (string, string) {
 	if json.Unmarshal(raw, &doc) != nil {
 		return "", ""
 	}
-	var uBuf, aBuf strings.Builder
+	uBuf := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+	aBuf := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
 	for _, m := range doc.Messages {
 		txt := extractContentText(m.Content)
 		if m.Type == "user" {
-			appendCapped(&uBuf, txt, maxIndexedBodyBytes)
+			uBuf.Add(txt)
 		} else {
-			appendCapped(&aBuf, txt, maxIndexedBodyBytes)
+			aBuf.Add(txt)
 		}
 	}
 	return uBuf.String(), aBuf.String()
@@ -438,13 +439,14 @@ func parseClineTask(src SourceKey, uiPath string) ([]CachedEvent, SessionMeta, e
 }
 
 func extractClineBodies(uiPath string) (string, string) {
-	turns, _ := loadClinePreview(uiPath, 200)
-	var uBuf, aBuf strings.Builder
+	turns, _ := loadClinePreview(uiPath, 400)
+	uBuf := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+	aBuf := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
 	for _, t := range turns {
 		if t.Role == "user" {
-			appendCapped(&uBuf, t.Text, maxIndexedBodyBytes)
+			uBuf.Add(t.Text)
 		} else {
-			appendCapped(&aBuf, t.Text, maxIndexedBodyBytes)
+			aBuf.Add(t.Text)
 		}
 	}
 	return uBuf.String(), aBuf.String()
@@ -831,7 +833,8 @@ func extractGenericJSONLBodies(path string) (string, string) {
 		return "", ""
 	}
 	defer f.Close()
-	var uBuf, aBuf strings.Builder
+	uBuf := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+	aBuf := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	for sc.Scan() {
@@ -851,9 +854,9 @@ func extractGenericJSONLBodies(path string) (string, string) {
 		}
 		txt := extractContentText(rec.Message.Content)
 		if rec.Message.Role == "user" {
-			appendCapped(&uBuf, txt, maxIndexedBodyBytes)
+			uBuf.Add(txt)
 		} else if rec.Message.Role == "assistant" {
-			appendCapped(&aBuf, txt, maxIndexedBodyBytes)
+			aBuf.Add(txt)
 		}
 	}
 	return uBuf.String(), aBuf.String()
@@ -1080,13 +1083,14 @@ func extractAmpBodies(path string) (string, string) {
 	if json.Unmarshal(raw, &doc) != nil {
 		return "", ""
 	}
-	var uBuf, aBuf strings.Builder
+	uBuf := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+	aBuf := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
 	for _, m := range doc.Messages {
 		txt := extractContentText(m.Content)
 		if m.Role == "user" {
-			appendCapped(&uBuf, txt, maxIndexedBodyBytes)
+			uBuf.Add(txt)
 		} else if m.Role == "assistant" {
-			appendCapped(&aBuf, txt, maxIndexedBodyBytes)
+			aBuf.Add(txt)
 		}
 	}
 	return uBuf.String(), aBuf.String()

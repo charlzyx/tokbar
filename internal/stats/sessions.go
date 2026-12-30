@@ -457,7 +457,7 @@ func LoadSessionPreview(s SessionInfo, maxTurns int) ([]PreviewTurn, error) {
 
 	switch s.Source {
 	case SourceAgy:
-		turns, err = loadAgyPreview(s)
+		turns, err = loadAgyPreview(s, maxTurns)
 	case SourceOMP, SourcePi:
 		turns, err = loadPiPreview(s.SourcePath, maxTurns)
 	case SourceClaude:
@@ -494,9 +494,65 @@ func LoadSessionPreview(s SessionInfo, maxTurns int) ([]PreviewTurn, error) {
 	return nil, err
 }
 
-func loadAgyPreview(s SessionInfo) ([]PreviewTurn, error) {
+func loadAgyTranscriptPreview(path string, maxTurns int) ([]PreviewTurn, error) {
+	if path == "" {
+		return nil, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	br := getBufioReader128(f)
+	defer putBufioReader128(br)
+	userTag := []byte(`"USER_INPUT"`)
+	plannerTag := []byte(`"PLANNER_RESPONSE"`)
+	contentTag := []byte(`"content"`)
+
+	var turns []PreviewTurn
+	for len(turns) < maxTurns {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			isUser := bytes.Contains(line, userTag)
+			isPlanner := !isUser && bytes.Contains(line, plannerTag) && bytes.Contains(line, contentTag)
+			if isUser || isPlanner {
+				var row struct {
+					Type    string `json:"type"`
+					Content string `json:"content"`
+				}
+				if json.Unmarshal(line, &row) == nil && row.Content != "" {
+					switch row.Type {
+					case "USER_INPUT":
+						if txt := collapseWhitespace(unwrapAgyUserRequest(row.Content)); txt != "" {
+							turns = append(turns, PreviewTurn{Role: "user", Text: truncateRunes(txt, 360)})
+						}
+					case "PLANNER_RESPONSE":
+						if txt := collapseWhitespace(row.Content); txt != "" {
+							turns = append(turns, PreviewTurn{Role: "assistant", Text: truncateRunes(txt, 420)})
+						}
+					}
+				}
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return turns, err
+		}
+	}
+	return turns, nil
+}
+
+func loadAgyPreview(s SessionInfo, maxTurns int) ([]PreviewTurn, error) {
 	if s.SourcePath == "" || s.SessionID == "" {
 		return nil, nil
+	}
+	if trPath := agyTranscriptPath(s.SourcePath, s.SessionID); trPath != "" {
+		if turns, err := loadAgyTranscriptPreview(trPath, maxTurns); err == nil && len(turns) > 0 {
+			return turns, nil
+		}
 	}
 	candidates := []string{
 		filepath.Join(filepath.Dir(filepath.Dir(s.SourcePath)), "conversation_summaries.db"),
@@ -520,20 +576,42 @@ func loadAgyPreview(s SessionInfo) ([]PreviewTurn, error) {
 			continue
 		}
 
-		var userBody, agentBody string
-		qErr := db.QueryRow(`SELECT coalesce(user_body, ''), coalesce(agent_body, '') FROM conversations_fts WHERE conversation_id = ? LIMIT 1`, s.SessionID).Scan(&userBody, &agentBody)
+		hasChunkIdx := tableHasColumn(db, "conversations_fts", "chunk_index")
+		q := `SELECT 0, coalesce(user_body, ''), coalesce(agent_body, '') FROM conversations_fts WHERE conversation_id = ?`
+		if hasChunkIdx {
+			q = `SELECT coalesce(chunk_index, 0), coalesce(user_body, ''), coalesce(agent_body, '') FROM conversations_fts WHERE conversation_id = ? AND chunk_index >= 0 ORDER BY chunk_index ASC`
+		}
+		rows, qErr := db.Query(q, s.SessionID)
+		if qErr != nil {
+			_ = db.Close()
+			continue
+		}
+		var uParts, aParts []string
+		for rows.Next() {
+			var cidx int
+			var uBody, aBody string
+			if rows.Scan(&cidx, &uBody, &aBody) != nil {
+				continue
+			}
+			if u := collapseWhitespace(cleanAgyUserBody(uBody)); u != "" && len(uParts) < 4 {
+				uParts = append(uParts, u)
+			}
+			if a := collapseWhitespace(aBody); a != "" && len(aParts) < 4 {
+				aParts = append(aParts, a)
+			}
+		}
+		_ = rows.Close()
 		_ = db.Close()
-		if qErr == nil {
-			var turns []PreviewTurn
-			if u := collapseWhitespace(userBody); u != "" {
-				turns = append(turns, PreviewTurn{Role: "user", Text: truncateRunes(u, 420)})
-			}
-			if a := collapseWhitespace(agentBody); a != "" {
-				turns = append(turns, PreviewTurn{Role: "assistant", Text: truncateRunes(a, 520)})
-			}
-			if len(turns) > 0 {
-				return turns, nil
-			}
+
+		var turns []PreviewTurn
+		if len(uParts) > 0 {
+			turns = append(turns, PreviewTurn{Role: "user", Text: truncateRunes(strings.Join(uParts, " "), 420)})
+		}
+		if len(aParts) > 0 {
+			turns = append(turns, PreviewTurn{Role: "assistant", Text: truncateRunes(strings.Join(aParts, " "), 520)})
+		}
+		if len(turns) > 0 {
+			return turns, nil
 		}
 	}
 	return nil, nil
@@ -645,6 +723,19 @@ func loadCodexPreview(path string, maxTurns int) ([]PreviewTurn, error) {
 	br := getBufioReader128(reader)
 	defer putBufioReader128(br)
 	var turns []PreviewTurn
+	seenTurn := make(map[uint64]struct{}, maxTurns*2)
+	addTurn := func(role, raw string) {
+		txt := collapseWhitespace(raw)
+		if txt == "" || isCodexSystemPreamble(txt) {
+			return
+		}
+		h := fnv64a(role + "\x00" + txt)
+		if _, dup := seenTurn[h]; dup {
+			return
+		}
+		seenTurn[h] = struct{}{}
+		turns = append(turns, PreviewTurn{Role: role, Text: truncateRunes(txt, 320)})
+	}
 	for len(turns) < maxTurns {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 {
@@ -660,20 +751,11 @@ func loadCodexPreview(path string, maxTurns int) ([]PreviewTurn, error) {
 			if json.Unmarshal(line, &row) == nil && row.Payload != nil {
 				switch {
 				case row.Type == "event_msg" && row.Payload.Type == "user_message":
-					if txt := collapseWhitespace(row.Payload.Message); txt != "" {
-						turns = append(turns, PreviewTurn{Role: "user", Text: truncateRunes(txt, 320)})
-					}
+					addTurn("user", row.Payload.Message)
 				case row.Type == "event_msg" && row.Payload.Type == "agent_message":
-					if txt := collapseWhitespace(row.Payload.Message); txt != "" {
-						turns = append(turns, PreviewTurn{Role: "assistant", Text: truncateRunes(txt, 320)})
-					}
+					addTurn("assistant", row.Payload.Message)
 				case row.Type == "response_item" && row.Payload.Type == "message" && (row.Payload.Role == "user" || row.Payload.Role == "assistant"):
-					if txt := collapseWhitespace(extractContentText(row.Payload.Content)); txt != "" {
-						// Skip huge AGENTS.md / system instruction preamble payloads.
-						if !strings.HasPrefix(txt, "# AGENTS.md instructions") && !strings.HasPrefix(txt, "<environment_context>") {
-							turns = append(turns, PreviewTurn{Role: row.Payload.Role, Text: truncateRunes(txt, 320)})
-						}
-					}
+					addTurn(row.Payload.Role, extractContentText(row.Payload.Content))
 				}
 			}
 		}
@@ -700,31 +782,59 @@ func loadOpenCodePreview(dbPath, sessionID string, maxTurns int) ([]PreviewTurn,
 	_, _ = db.Exec("PRAGMA query_only = ON;")
 	_, _ = db.Exec("PRAGMA busy_timeout = 2000;")
 
-	rows, err := db.Query(`
+	var turns []PreviewTurn
+	if rows, err := db.Query(`
 		SELECT m.type, p.data
 		FROM session_message m
 		JOIN session_part p ON p.message_id = m.id
 		WHERE m.session_id = ? AND p.type = 'text'
 		ORDER BY m.time_created ASC, p.ordinal ASC
-		LIMIT ?`, sessionID, maxTurns*2)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var turns []PreviewTurn
-	for rows.Next() && len(turns) < maxTurns {
-		var role, dataStr string
-		if err := rows.Scan(&role, &dataStr); err != nil {
-			continue
-		}
-		var d struct {
-			Text string `json:"text"`
-		}
-		if json.Unmarshal([]byte(dataStr), &d) == nil {
-			if txt := collapseWhitespace(d.Text); txt != "" {
-				turns = append(turns, PreviewTurn{Role: role, Text: truncateRunes(txt, 320)})
+		LIMIT ?`, sessionID, maxTurns*2); err == nil {
+		for rows.Next() && len(turns) < maxTurns {
+			var role, dataStr string
+			if err := rows.Scan(&role, &dataStr); err != nil {
+				continue
 			}
+			var d struct {
+				Text string `json:"text"`
+			}
+			if json.Unmarshal([]byte(dataStr), &d) == nil {
+				if txt := collapseWhitespace(d.Text); txt != "" {
+					turns = append(turns, PreviewTurn{Role: role, Text: truncateRunes(txt, 320)})
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if len(turns) == 0 {
+		if mRows, err := db.Query(`
+			SELECT type, data
+			FROM session_message
+			WHERE session_id = ? AND type IN ('user', 'assistant')
+			ORDER BY time_created ASC
+			LIMIT ?`, sessionID, maxTurns*4); err == nil {
+			for mRows.Next() && len(turns) < maxTurns {
+				var role, dataStr string
+				if mRows.Scan(&role, &dataStr) != nil {
+					continue
+				}
+				var d struct {
+					Text    string          `json:"text"`
+					Content json.RawMessage `json:"content"`
+				}
+				if json.Unmarshal([]byte(dataStr), &d) != nil {
+					continue
+				}
+				txt := strings.TrimSpace(d.Text)
+				if txt == "" {
+					txt = extractContentText(d.Content)
+				}
+				if txt = collapseWhitespace(txt); txt != "" {
+					turns = append(turns, PreviewTurn{Role: role, Text: truncateRunes(txt, 320)})
+				}
+			}
+			_ = mRows.Close()
 		}
 	}
 	return turns, nil
@@ -808,19 +918,37 @@ func (sa *sessionAggregator) addEvent(ev *CachedEvent) {
 	}
 }
 
+func isSubagentPath(p string) bool {
+	return strings.Contains(p, string(filepath.Separator)+"subagents"+string(filepath.Separator)) ||
+		strings.Contains(p, "/subagents/")
+}
+
+func updateSessionSourceStamp(info *SessionInfo, srcPath string, st dbStamp) {
+	if srcPath != "" {
+		if info.SourcePath == "" || (isSubagentPath(info.SourcePath) && !isSubagentPath(srcPath)) {
+			info.SourcePath = srcPath
+			if st.DBMtimeNano != 0 || st.DBSize != 0 {
+				info.SourceMtimeNano = st.DBMtimeNano
+				info.SourceSize = st.DBSize
+			}
+			return
+		}
+	}
+	if srcPath == "" || srcPath == info.SourcePath {
+		if st.DBMtimeNano != 0 || st.DBSize != 0 {
+			info.SourceMtimeNano = st.DBMtimeNano
+			info.SourceSize = st.DBSize
+		}
+	}
+}
+
 func (sa *sessionAggregator) addEventWithStamp(ev *CachedEvent, srcPath string, st dbStamp) {
 	if ev.ConvKey == "" {
 		return
 	}
 	sa.addEvent(ev)
 	if sa.lastAgg != nil && sa.lastKey == ev.ConvKey {
-		if srcPath != "" && sa.lastAgg.info.SourcePath == "" {
-			sa.lastAgg.info.SourcePath = srcPath
-		}
-		if st.DBMtimeNano != 0 || st.DBSize != 0 {
-			sa.lastAgg.info.SourceMtimeNano = st.DBMtimeNano
-			sa.lastAgg.info.SourceSize = st.DBSize
-		}
+		updateSessionSourceStamp(&sa.lastAgg.info, srcPath, st)
 	}
 }
 
@@ -842,13 +970,7 @@ func (sa *sessionAggregator) addRollupSession(src SourceKey, rs *rollupSession, 
 	if rs.LastTS > ag.info.LastTS {
 		ag.info.LastTS = rs.LastTS
 	}
-	if srcPath != "" && ag.info.SourcePath == "" {
-		ag.info.SourcePath = srcPath
-	}
-	if st.DBMtimeNano != 0 || st.DBSize != 0 {
-		ag.info.SourceMtimeNano = st.DBMtimeNano
-		ag.info.SourceSize = st.DBSize
-	}
+	updateSessionSourceStamp(&ag.info, srcPath, st)
 	for _, mt := range rs.ModelTokens {
 		if mt.Model == "" {
 			continue

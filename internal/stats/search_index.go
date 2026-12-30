@@ -61,9 +61,12 @@ type SearchIndex struct {
 }
 
 const (
-	searchSchemaVersion = "3"
-	maxIndexedBodyBytes = 16 * 1024
-	agyRetryWindowSec   = 10 * 60
+	searchSchemaVersion     = "4"
+	maxIndexedUserBytes     = 48 * 1024
+	maxIndexedAgentBytes    = 24 * 1024
+	maxSingleUserTurnBytes  = 12 * 1024
+	maxSingleAgentTurnBytes = 8 * 1024
+	agyLiveWindowSec        = 60 * 60
 )
 
 // DefaultSearchIndexPath returns ~/Library/Caches/agycount/search_index_v3.sqlite.
@@ -260,8 +263,91 @@ func isCJKUnified(r rune) bool {
 	return unicode.Is(unicode.Han, r)
 }
 
+func containsCJKRun(s string, minRun int) bool {
+	run := 0
+	for _, r := range s {
+		if isCJKUnified(r) {
+			run++
+			if run >= minRun {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
+}
+
+// splitCamelCase splits ASCII identifiers like NativeMermaidRenderer, inlineCode, XMLParser, or TokBar
+// into lowercased subwords when CamelCase boundaries exist.
+func splitCamelCase(raw string) []string {
+	if len(raw) < 2 {
+		return nil
+	}
+	hasBoundary := false
+	for i := 1; i < len(raw); i++ {
+		prev, cur := raw[i-1], raw[i]
+		prevLower := prev >= 'a' && prev <= 'z'
+		prevUpper := prev >= 'A' && prev <= 'Z'
+		prevDigit := prev >= '0' && prev <= '9'
+		curUpper := cur >= 'A' && cur <= 'Z'
+		curLower := cur >= 'a' && cur <= 'z'
+		if (prevLower || prevDigit) && curUpper {
+			hasBoundary = true
+			break
+		}
+		if prevUpper && curUpper && i+1 < len(raw) && raw[i+1] >= 'a' && raw[i+1] <= 'z' {
+			hasBoundary = true
+			break
+		}
+		if prev == '_' && (curUpper || curLower) {
+			hasBoundary = true
+			break
+		}
+	}
+	if !hasBoundary {
+		return nil
+	}
+
+	var parts []string
+	start := 0
+	for i := 1; i < len(raw); i++ {
+		prev, cur := raw[i-1], raw[i]
+		if cur == '_' {
+			if i > start {
+				parts = append(parts, strings.ToLower(raw[start:i]))
+			}
+			start = i + 1
+			continue
+		}
+		if prev == '_' {
+			start = i
+			continue
+		}
+		prevLower := prev >= 'a' && prev <= 'z'
+		prevUpper := prev >= 'A' && prev <= 'Z'
+		prevDigit := prev >= '0' && prev <= '9'
+		curUpper := cur >= 'A' && cur <= 'Z'
+		if ((prevLower || prevDigit) && curUpper) ||
+			(prevUpper && curUpper && i+1 < len(raw) && raw[i+1] >= 'a' && raw[i+1] <= 'z') {
+			if i > start {
+				parts = append(parts, strings.ToLower(raw[start:i]))
+			}
+			start = i
+		}
+	}
+	if start < len(raw) {
+		parts = append(parts, strings.ToLower(raw[start:]))
+	}
+	if len(parts) <= 1 {
+		return nil
+	}
+	return parts
+}
+
 // SegmentForFTS tokenizes mixed English/ASCII and Chinese/CJK runs automatically without spaces.
-// ASCII runs stay whole words; contiguous CJK runs >= 2 emit overlapping 2-rune bigrams.
+// ASCII runs stay whole words (plus CamelCase subwords for code identifiers);
+// contiguous CJK runs >= 2 emit overlapping 2-rune bigrams.
 func SegmentForFTS(s string) string {
 	if s == "" {
 		return ""
@@ -282,9 +368,19 @@ func SegmentForFTS(s string) string {
 		if asciiBuf.Len() == 0 {
 			return
 		}
-		writeSep()
-		out.WriteString(strings.ToLower(asciiBuf.String()))
+		rawWord := asciiBuf.String()
 		asciiBuf.Reset()
+		low := strings.ToLower(rawWord)
+		writeSep()
+		out.WriteString(low)
+		if parts := splitCamelCase(rawWord); len(parts) > 1 {
+			for _, p := range parts {
+				if p != "" && p != low {
+					writeSep()
+					out.WriteString(p)
+				}
+			}
+		}
 	}
 
 	flushHan := func() {
@@ -379,9 +475,20 @@ func BuildFTSQuery(query string) (ftsExpr string, likeTerms []string, rawTerms [
 		if asciiBuf.Len() == 0 {
 			return
 		}
-		tok := strings.ToLower(asciiBuf.String())
+		rawWord := asciiBuf.String()
 		asciiBuf.Reset()
+		tok := strings.ToLower(rawWord)
 		addRawPiece(tok)
+		if parts := splitCamelCase(rawWord); len(parts) > 1 {
+			for i, p := range parts {
+				if p == "" {
+					continue
+				}
+				addRawPiece(p)
+				addFTSToken(p, i == len(parts)-1 && len(p) >= 2)
+			}
+			return
+		}
 		addFTSToken(tok, len(tok) >= 2)
 	}
 
@@ -430,12 +537,13 @@ func BuildFTSQuery(query string) (ftsExpr string, likeTerms []string, rawTerms [
 	return strings.Join(ftsTokens, " "), likeTerms, rawTerms
 }
 
-func agySummariesStamp(agyDirs []string) string {
+func agySummariesStampAndMtime(agyDirs []string) (string, int64) {
 	if len(agyDirs) == 0 {
-		return ""
+		return "", 0
 	}
 	seenDB := make(map[string]struct{}, len(agyDirs)*2)
 	var parts []string
+	var maxMtime int64
 	for _, dir := range agyDirs {
 		if dir == "" {
 			continue
@@ -451,13 +559,24 @@ func agySummariesStamp(agyDirs []string) string {
 			seenDB[dbPath] = struct{}{}
 			if st, ok := statDB(dbPath); ok {
 				parts = append(parts, fmt.Sprintf("%s:%d:%d:%d:%d", dbPath, st.DBMtimeNano, st.DBSize, st.WALMtimeNano, st.WALSize))
+				if st.DBMtimeNano > maxMtime {
+					maxMtime = st.DBMtimeNano
+				}
+				if st.WALMtimeNano > maxMtime {
+					maxMtime = st.WALMtimeNano
+				}
 			}
 		}
 	}
-	return strings.Join(parts, "|")
+	return strings.Join(parts, "|"), maxMtime
 }
 
-// SyncSnapshot incrementally synchronizes Snapshot.Sessions (plus Agy conversations_fts bodies)
+func agySummariesStamp(agyDirs []string) string {
+	stamp, _ := agySummariesStampAndMtime(agyDirs)
+	return stamp
+}
+
+// SyncSnapshot incrementally synchronizes Snapshot.Sessions (plus Agy conversations_fts & live transcript bodies)
 // into the FTS5 index inside a single transaction.
 func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedBodies int, totalDocs int, err error) {
 	if idx == nil || idx.db == nil || snap == nil {
@@ -467,7 +586,7 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 	idx.writeMu.Lock()
 	defer idx.writeMu.Unlock()
 
-	curAgyStamp := agySummariesStamp(agyDirs)
+	curAgyStamp, agyDBMaxMtime := agySummariesStampAndMtime(agyDirs)
 	if snap.dataVersion != 0 && idx.lastSyncedVersion == snap.dataVersion && idx.lastSyncedAgyStamp == curAgyStamp {
 		return idx.Stats()
 	}
@@ -501,6 +620,7 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 	prepared := make([]preparedSession, len(snap.Sessions))
 	seen := make(map[string]struct{}, len(snap.Sessions))
 	neededAgyIDs := make(map[string]struct{})
+	hasAgySession := false
 	hasDiff := false
 	for i, s := range snap.Sessions {
 		seen[s.ConvKey] = struct{}{}
@@ -509,6 +629,9 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 		prepared[i] = preparedSession{metaSig: ms, bodyStamp: bs}
 
 		ex, exists := existing[s.ConvKey]
+		if s.Source == SourceAgy {
+			hasAgySession = true
+		}
 		if !exists {
 			hasDiff = true
 			if s.Source == SourceAgy && s.SessionID != "" {
@@ -516,24 +639,23 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 			}
 			continue
 		}
-		if s.Source == SourceAgy && s.SessionID != "" {
-			if ex.bodyIndexed == 0 {
+		if s.Source == SourceAgy {
+			if ex.bodyIndexed != 1 {
 				hasDiff = true
-				neededAgyIDs[s.SessionID] = struct{}{}
-			} else if ex.bodyIndexed == 2 {
-				if agySummaryChanged {
+				if s.SessionID != "" {
 					neededAgyIDs[s.SessionID] = struct{}{}
-				} else if nowUnix-s.LastTS >= agyRetryWindowSec {
-					// Promote aged absent Agy row to body_indexed=1 so it never stalls again.
-					hasDiff = true
 				}
 			}
+			if ex.metaSig != ms {
+				hasDiff = true
+				if s.SessionID != "" && !strings.HasPrefix(ex.bodyStamp, "fts") {
+					neededAgyIDs[s.SessionID] = struct{}{}
+				}
+			}
+			continue
 		}
 		if ex.metaSig != ms || ex.bodyStamp != bs {
 			hasDiff = true
-			if s.Source == SourceAgy && s.SessionID != "" && (agySummaryChanged || storedAgyStamp == "") {
-				neededAgyIDs[s.SessionID] = struct{}{}
-			}
 		}
 	}
 	if !hasDiff {
@@ -545,43 +667,120 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 		}
 	}
 
-	var agyBodies map[string][2]string
-	var legacyAgyMigrated map[string][2]string
-	if len(neededAgyIDs) > 0 && idx.legacyV2Path != "" && len(existing) == 0 {
-		// On fresh v2->v3 migration, copy already-extracted Agy bodies from search_index_v2.sqlite
-		// before scanning the large conversation_summaries.db FTS table.
-		legacyAgyMigrated = loadLegacyV2AgyBodies(idx.legacyV2Path, snap.Sessions, prepared[0:len(snap.Sessions)])
-		if len(legacyAgyMigrated) > 0 {
-			agyBodies = make(map[string][2]string, len(legacyAgyMigrated))
-			for sid, pair := range legacyAgyMigrated {
-				agyBodies[sid] = pair
-				delete(neededAgyIDs, sid)
-			}
-		}
-	}
-	if len(neededAgyIDs) > 0 && len(agyDirs) > 0 {
-		fetched := readAgyFTSBodiesForIDs(agyDirs, neededAgyIDs)
-		if len(fetched) > 0 {
-			if agyBodies == nil {
-				agyBodies = fetched
-			} else {
-				for sid, pair := range fetched {
-					agyBodies[sid] = pair
-				}
-			}
-		}
-		if !hasDiff && len(agyBodies) > 0 {
-			for _, s := range snap.Sessions {
-				if s.Source == SourceAgy && s.SessionID != "" {
-					if ex, ok := existing[s.ConvKey]; ok && ex.bodyIndexed != 1 {
-						if _, hasBody := agyBodies[s.SessionID]; hasBody {
-							hasDiff = true
-							break
+	// Read Agy multi-chunk FTS bodies with a 2-pass lightweight diff when conversation_summaries.db
+	// has chunk_last_step: Pass 1 scans only (conversation_id, chunk_index, chunk_last_step) (~100KB RAM)
+	// to identify only the 1-2 sessions that actually changed, and Pass 2 fetches body text only for those.
+	var agyBodies map[string]agyFTSRecord
+	var agyStamps map[string]string
+	usedFastStamps := false
+	if len(agyDirs) > 0 && hasAgySession {
+		if agySummaryChanged || storedAgyStamp == "" {
+			if stamps, ok := readAgyFTSStamps(agyDirs); ok {
+				usedFastStamps = true
+				agyStamps = stamps
+				for _, s := range snap.Sessions {
+					if s.Source != SourceAgy || s.SessionID == "" {
+						continue
+					}
+					if ftsStamp, hasFTS := stamps[s.SessionID]; hasFTS {
+						ex, exists := existing[s.ConvKey]
+						if !exists || ex.bodyStamp != ftsStamp || ex.bodyIndexed != 1 {
+							neededAgyIDs[s.SessionID] = struct{}{}
 						}
 					}
 				}
+				if len(neededAgyIDs) > 0 {
+					agyBodies = readAgyFTSBodies(agyDirs, neededAgyIDs)
+				}
+			} else {
+				agyBodies = readAgyFTSBodies(agyDirs, nil)
+			}
+		} else if len(neededAgyIDs) > 0 {
+			agyBodies = readAgyFTSBodies(agyDirs, neededAgyIDs)
+		}
+	}
+
+	// Resolve effective body stamp & live transcript fallback for Agy sessions.
+	type agyResolved struct {
+		useFTS     bool
+		useTr      bool
+		ftsRec     agyFTSRecord
+		trPath     string
+		bodyStamp  string
+		bodyChange bool
+	}
+	agyPlan := make(map[int]agyResolved)
+	for i, s := range snap.Sessions {
+		if s.Source != SourceAgy {
+			continue
+		}
+		ex, exists := existing[s.ConvKey]
+		ftsRec, hasFTSBody := agyBodies[s.SessionID]
+		fastStamp, hasFastFTS := "", false
+		if usedFastStamps {
+			fastStamp, hasFastFTS = agyStamps[s.SessionID]
+		}
+		hasFTS := hasFTSBody || hasFastFTS
+
+		trPath := ""
+		var trStamp dbStamp
+		hasTr := false
+		// Check live transcript.jsonl when:
+		//  (a) session is recent (active within agyLiveWindowSec) and transcript is newer than summaries DB, OR
+		//  (b) session has no FTS chunks yet and looks like a real user conversation (title/preview or recent).
+		checkTr := s.SourcePath != "" && s.SessionID != "" && (nowUnix-s.LastTS < agyLiveWindowSec || (!hasFTS && (s.Title != "" || s.Preview != "" || nowUnix-s.LastTS < 24*3600)))
+		if checkTr {
+			if p, st, ok := statAgyTranscript(s.SourcePath, s.SessionID); ok {
+				trPath = p
+				trStamp = st
+				hasTr = true
 			}
 		}
+
+		trIsNewerThanFTSDB := hasTr && agyDBMaxMtime > 0 && trStamp.DBMtimeNano > agyDBMaxMtime+int64(time.Second)
+		trStampStr := ""
+		if hasTr {
+			trStampStr = "tr:" + strconv.FormatInt(trStamp.DBMtimeNano, 10) + ":" + strconv.FormatInt(trStamp.DBSize, 10)
+		}
+
+		var res agyResolved
+		switch {
+		case hasFTS && !trIsNewerThanFTSDB:
+			if hasFTSBody {
+				res.useFTS = true
+				res.ftsRec = ftsRec
+				res.bodyStamp = ftsRec.stamp
+				res.bodyChange = !exists || ex.bodyStamp != res.bodyStamp || ex.bodyIndexed != 1
+			} else {
+				// Fast-stamp matched existing body_stamp exactly — unchanged, zero body I/O!
+				res.bodyStamp = fastStamp
+				res.bodyChange = !exists || ex.bodyStamp != fastStamp || ex.bodyIndexed != 1
+			}
+		case hasTr && (!hasFTS || trIsNewerThanFTSDB):
+			// If we already hold an FTS body and this wasn't a full FTS scan, only switch to transcript when newer than DB or no FTS body yet.
+			if exists && strings.HasPrefix(ex.bodyStamp, "fts") && !trIsNewerThanFTSDB {
+				res.bodyStamp = ex.bodyStamp
+				res.bodyChange = ex.bodyIndexed != 1
+			} else {
+				res.useTr = true
+				res.trPath = trPath
+				res.bodyStamp = trStampStr
+				res.bodyChange = !exists || ex.bodyStamp != res.bodyStamp || ex.bodyIndexed != 1
+			}
+		case exists:
+			// Never wipe previously indexed body when conversation_summaries.db hasn't updated yet.
+			res.bodyStamp = ex.bodyStamp
+			res.bodyChange = ex.bodyIndexed != 1
+		default:
+			res.bodyStamp = "prev:" + prepared[i].bodyStamp
+			res.bodyChange = true
+		}
+
+		prepared[i].bodyStamp = res.bodyStamp
+		if res.bodyChange {
+			hasDiff = true
+		}
+		agyPlan[i] = res
 	}
 
 	if !hasDiff {
@@ -682,48 +881,96 @@ func (idx *SearchIndex) SyncSnapshot(snap *Snapshot, agyDirs []string) (indexedB
 		curStamp := prepared[i].bodyStamp
 		ex, exists := existing[s.ConvKey]
 
-		var agyPair [2]string
-		hasAgyBody := false
-		if s.Source == SourceAgy && s.SessionID != "" && len(agyBodies) > 0 {
-			agyPair, hasAgyBody = agyBodies[s.SessionID]
-		}
-
-		needAgyResolve := s.Source == SourceAgy && exists && (ex.bodyIndexed == 0 || (ex.bodyIndexed == 2 && (hasAgyBody || nowUnix-s.LastTS >= agyRetryWindowSec)))
-		if exists && ex.metaSig == metaSig && ex.bodyStamp == curStamp && !needAgyResolve {
-			// Skip unchanged doc unless Agy full FTS body became newly available.
-			if !hasAgyBody || ex.bodyIndexed == 1 {
+		if s.Source == SourceAgy {
+			plan := agyPlan[i]
+			if exists && ex.metaSig == metaSig && !plan.bodyChange {
 				continue
 			}
+
+			var userRaw, agentRaw string
+			switch {
+			case plan.useFTS && plan.bodyChange:
+				userRaw = plan.ftsRec.userRaw
+				agentRaw = plan.ftsRec.agentRaw
+				if userRaw == "" && strings.TrimSpace(s.Preview) != "" {
+					userRaw = capHeadTail(s.Preview, maxIndexedUserBytes)
+				}
+			case plan.useTr && plan.bodyChange:
+				userRaw, agentRaw = extractAgyTranscriptBodies(plan.trPath)
+				if userRaw == "" && agentRaw == "" && exists {
+					// Keep previous indexed body if transcript had no user/assistant text (e.g. subagent).
+					_ = selBody.QueryRow(ex.docID).Scan(&userRaw, &agentRaw)
+				}
+				if userRaw == "" && strings.TrimSpace(s.Preview) != "" {
+					userRaw = capHeadTail(s.Preview, maxIndexedUserBytes)
+				}
+			default:
+				if exists {
+					_ = selBody.QueryRow(ex.docID).Scan(&userRaw, &agentRaw)
+				}
+				if userRaw == "" && strings.TrimSpace(s.Preview) != "" {
+					userRaw = capHeadTail(s.Preview, maxIndexedUserBytes)
+				}
+			}
+			bodyIndexed := 1
+
+			var docID int64
+			if exists {
+				docID = ex.docID
+				if _, err = updDoc.Exec(
+					string(s.Source), s.SessionID, s.Title, s.Preview, s.CWD, s.Model, s.SourcePath,
+					s.Responses, s.Input, s.Output, s.CacheRead,
+					s.CacheWrite, s.TotalOnly, s.TotalTokens, s.FirstTS, s.LastTS,
+					metaSig, curStamp, bodyIndexed, docID,
+				); err != nil {
+					return 0, 0, err
+				}
+				if _, err = delFTS.Exec(docID); err != nil {
+					return 0, 0, err
+				}
+			} else {
+				res, iErr := insDoc.Exec(
+					s.ConvKey, string(s.Source), s.SessionID, s.Title, s.Preview, s.CWD, s.Model, s.SourcePath,
+					s.Responses, s.Input, s.Output, s.CacheRead, s.CacheWrite,
+					s.TotalOnly, s.TotalTokens, s.FirstTS, s.LastTS, metaSig, curStamp, bodyIndexed,
+				)
+				if iErr != nil {
+					return 0, 0, iErr
+				}
+				docID, err = res.LastInsertId()
+				if err != nil {
+					return 0, 0, err
+				}
+			}
+
+			if _, err = upsertBody.Exec(docID, userRaw, agentRaw); err != nil {
+				return 0, 0, err
+			}
+
+			if _, err = insFTS.Exec(
+				docID,
+				s.ConvKey,
+				SegmentForFTS(userRaw),
+				SegmentForFTS(agentRaw),
+				SegmentForFTS(s.Title),
+				SegmentForFTS(buildMetaText(s)),
+			); err != nil {
+				return 0, 0, err
+			}
+			continue
+		}
+
+		if exists && ex.metaSig == metaSig && ex.bodyStamp == curStamp {
+			continue
 		}
 
 		var userRaw, agentRaw string
 		bodyIndexed := ex.bodyIndexed
-		if exists && ex.bodyStamp == curStamp && !hasAgyBody {
+		if exists && ex.bodyStamp == curStamp {
 			_ = selBody.QueryRow(ex.docID).Scan(&userRaw, &agentRaw)
-		}
-
-		switch {
-		case hasAgyBody:
-			userRaw = agyPair[0]
-			if userRaw == "" {
-				userRaw = capHeadTail(s.Preview, maxIndexedBodyBytes)
-			}
-			agentRaw = agyPair[1]
-			bodyIndexed = 1
-		case s.Source == SourceAgy:
-			// Agy bodies only come from conversation_summaries.db (extractSessionBodies has no fallback).
-			// Retry recently active sessions while summary DB updates; otherwise mark checked (1) with Preview.
-			if userRaw == "" && strings.TrimSpace(s.Preview) != "" {
-				userRaw = capHeadTail(s.Preview, maxIndexedBodyBytes)
-			}
-			if len(agyDirs) > 0 && s.SessionID != "" && nowUnix-s.LastTS < agyRetryWindowSec {
-				bodyIndexed = 2
-			} else {
-				bodyIndexed = 1
-			}
-		case !exists || ex.bodyStamp != curStamp:
+		} else {
 			if strings.TrimSpace(s.Preview) != "" {
-				userRaw = capHeadTail(s.Preview, maxIndexedBodyBytes)
+				userRaw = capHeadTail(s.Preview, maxIndexedUserBytes)
 			}
 			// Mark unindexed unless there is no source file/DB to extract later.
 			if s.SourcePath == "" {
@@ -820,59 +1067,6 @@ type jobItem struct {
 type preparedSession struct {
 	metaSig   string
 	bodyStamp string
-}
-
-func loadLegacyV2AgyBodies(v2Path string, sessions []SessionInfo, prepared []preparedSession) map[string][2]string {
-	if v2Path == "" || len(sessions) == 0 {
-		return nil
-	}
-	if _, err := os.Stat(v2Path); err != nil {
-		return nil
-	}
-	db, err := sql.Open("sqlite", v2Path)
-	if err != nil {
-		return nil
-	}
-	defer db.Close()
-	_, _ = db.Exec("PRAGMA query_only = ON;")
-	_, _ = db.Exec("PRAGMA busy_timeout = 1000;")
-
-	want := make(map[string]struct {
-		sid   string
-		stamp string
-	})
-	for i, s := range sessions {
-		if s.Source == SourceAgy && s.SessionID != "" {
-			want[s.ConvKey] = struct {
-				sid   string
-				stamp string
-			}{sid: s.SessionID, stamp: prepared[i].bodyStamp}
-		}
-	}
-	if len(want) == 0 {
-		return nil
-	}
-
-	rows, err := db.Query(`
-		SELECT d.conv_key, d.body_stamp, b.user_raw, b.agent_raw
-		FROM sessions_doc d
-		JOIN sessions_body b ON b.doc_id = d.doc_id
-		WHERE d.source = 'agy' AND d.body_indexed = 1`)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
-	out := make(map[string][2]string, len(want))
-	for rows.Next() {
-		var ck, stamp, uRaw, aRaw string
-		if rows.Scan(&ck, &stamp, &uRaw, &aRaw) == nil {
-			if w, ok := want[ck]; ok && w.stamp == stamp && (uRaw != "" || aRaw != "") {
-				out[w.sid] = [2]string{uRaw, aRaw}
-			}
-		}
-	}
-	return out
 }
 
 func loadLegacyV2Bodies(v2Path string, jobs []jobItem) map[string][2]string {
@@ -1060,7 +1254,7 @@ func (idx *SearchIndex) IndexBodyBatch(maxSessions int) (processed int, remainin
 		if pair, ok := legacyCached[j.convKey]; ok {
 			uRaw, aRaw := pair[0], pair[1]
 			if uRaw == "" && j.preview != "" {
-				uRaw = capHeadTail(j.preview, maxIndexedBodyBytes)
+				uRaw = capHeadTail(j.preview, maxIndexedUserBytes)
 			}
 			results = append(results, jobResult{job: j, userRaw: uRaw, agentRaw: aRaw})
 		} else {
@@ -1083,7 +1277,7 @@ func (idx *SearchIndex) IndexBodyBatch(maxSessions int) (processed int, remainin
 				for j := range jobCh {
 					uRaw, aRaw := extractSessionBodies(j.source, j.sourcePath, j.sessionID)
 					if uRaw == "" && j.preview != "" {
-						uRaw = capHeadTail(j.preview, maxIndexedBodyBytes)
+						uRaw = capHeadTail(j.preview, maxIndexedUserBytes)
 					}
 					resCh <- jobResult{job: j, userRaw: uRaw, agentRaw: aRaw}
 				}
@@ -1232,8 +1426,10 @@ func (idx *SearchIndex) SearchContext(ctx context.Context, source SourceKey, que
 		if ftsErr == nil && ftsRes.TotalMatched > 0 {
 			return ftsRes, nil
 		}
-		// Fast metadata-only substring check (covers mid-word ASCII suffixes like "bar" in "TokBar" in <2ms without scanning bodies).
-		if len(rawTerms) > 0 {
+		// Fast metadata-only substring check (<2ms) ONLY for pure-ASCII queries (e.g. mid-word suffix "bar"
+		// in "TokBar"). For queries with CJK bigrams, FTS5 already guarantees exact substring recall across
+		// title, preview, cwd, model, session_id, and body, so a LIKE fallback on 0 hits can never match.
+		if len(rawTerms) > 0 && !containsCJKRun(qTrim, 2) {
 			return idx.searchMetaLikeFallback(ctx, source, rawTerms, sortMode, limit, res)
 		}
 		return res, nil
@@ -1891,16 +2087,268 @@ func capHeadTail(s string, maxBytes int) string {
 	return head + "\n...\n" + s[tailStart:]
 }
 
-func readAgyFTSBodiesForIDs(agyDirs []string, neededIDs map[string]struct{}) map[string][2]string {
-	out := make(map[string][2]string, len(neededIDs))
-	if len(neededIDs) == 0 {
+type agyFTSRecord struct {
+	userRaw  string
+	agentRaw string
+	rawBytes int
+	stamp    string
+}
+
+func cleanAgyUserBody(s string) string {
+	for {
+		start := strings.Index(s, "<external_system_instructions>")
+		if start < 0 {
+			break
+		}
+		endRel := strings.Index(s[start:], "</external_system_instructions>")
+		if endRel < 0 {
+			s = s[:start]
+			break
+		}
+		end := start + endRel + len("</external_system_instructions>")
+		s = s[:start] + "\n" + s[end:]
+	}
+	return strings.TrimSpace(s)
+}
+
+func unwrapAgyUserRequest(content string) string {
+	content = cleanAgyUserBody(content)
+	if start := strings.Index(content, "<USER_REQUEST>"); start >= 0 {
+		rest := content[start+len("<USER_REQUEST>"):]
+		if end := strings.Index(rest, "</USER_REQUEST>"); end >= 0 {
+			return strings.TrimSpace(rest[:end])
+		}
+		return strings.TrimSpace(rest)
+	}
+	if metaIdx := strings.Index(content, "<ADDITIONAL_METADATA>"); metaIdx >= 0 {
+		content = content[:metaIdx]
+	}
+	return strings.TrimSpace(content)
+}
+
+func agyTranscriptPath(sourcePath, sessionID string) string {
+	if sourcePath == "" || sessionID == "" {
+		return ""
+	}
+	appDir := filepath.Dir(filepath.Dir(sourcePath))
+	if appDir == "" || appDir == "." || appDir == "/" {
+		return ""
+	}
+	return filepath.Join(appDir, "brain", sessionID, ".system_generated", "logs", "transcript.jsonl")
+}
+
+func statAgyTranscript(sourcePath, sessionID string) (string, dbStamp, bool) {
+	p := agyTranscriptPath(sourcePath, sessionID)
+	if p == "" {
+		return "", dbStamp{}, false
+	}
+	st, ok := statPlainFile(p)
+	if !ok || st.DBSize == 0 {
+		return "", dbStamp{}, false
+	}
+	return p, st, true
+}
+
+func extractAgyTranscriptBodies(path string) (string, string) {
+	if path == "" {
+		return "", ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", ""
+	}
+	defer f.Close()
+
+	br := getBufioReader128(f)
+	defer putBufioReader128(br)
+	userB := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+	agentB := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
+
+	userTag := []byte(`"USER_INPUT"`)
+	plannerTag := []byte(`"PLANNER_RESPONSE"`)
+	contentTag := []byte(`"content"`)
+
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			isUser := bytes.Contains(line, userTag)
+			isPlanner := !isUser && bytes.Contains(line, plannerTag) && bytes.Contains(line, contentTag)
+			if isUser || isPlanner {
+				var row struct {
+					Type    string `json:"type"`
+					Content string `json:"content"`
+				}
+				if json.Unmarshal(line, &row) == nil && row.Content != "" {
+					switch row.Type {
+					case "USER_INPUT":
+						if u := unwrapAgyUserRequest(row.Content); u != "" {
+							userB.Add(u)
+						}
+					case "PLANNER_RESPONSE":
+						agentB.Add(row.Content)
+					}
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return userB.String(), agentB.String()
+}
+
+func tableHasColumn(db *sql.DB, tableName, colName string) bool {
+	rows, err := db.Query(`PRAGMA table_info(` + tableName + `)`)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil {
+			if strings.EqualFold(name, colName) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type agyStampAgg struct {
+	count       int
+	maxChunk    int
+	maxLastStep int64
+	sumLastStep int64
+}
+
+func (a agyStampAgg) String() string {
+	return fmt.Sprintf("fts2:%d:%d:%d:%d", a.count, a.maxChunk, a.maxLastStep, a.sumLastStep)
+}
+
+func (a agyStampAgg) betterThan(b agyStampAgg) bool {
+	if a.count != b.count {
+		return a.count > b.count
+	}
+	if a.maxLastStep != b.maxLastStep {
+		return a.maxLastStep > b.maxLastStep
+	}
+	return a.sumLastStep > b.sumLastStep
+}
+
+// readAgyFTSStamps performs a lightweight metadata-only scan of conversations_fts (zero body text
+// allocated in Go) when chunk_index and chunk_last_step columns exist. Returns (stamps, true) on
+// success so SyncSnapshot can fetch full body text ONLY for the few conversations that changed.
+func readAgyFTSStamps(agyDirs []string) (map[string]string, bool) {
+	if len(agyDirs) == 0 {
+		return nil, false
+	}
+	best := make(map[string]agyStampAgg)
+	seenDB := make(map[string]struct{})
+	anyDB := false
+
+	for _, dir := range agyDirs {
+		if dir == "" {
+			continue
+		}
+		candidates := []string{
+			filepath.Join(filepath.Dir(dir), "conversation_summaries.db"),
+			filepath.Join(dir, "conversation_summaries.db"),
+		}
+		for _, dbPath := range candidates {
+			if _, ok := seenDB[dbPath]; ok {
+				continue
+			}
+			seenDB[dbPath] = struct{}{}
+			if _, err := os.Stat(dbPath); err != nil {
+				continue
+			}
+			db, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				continue
+			}
+			_, _ = db.Exec("PRAGMA query_only = ON;")
+			_, _ = db.Exec("PRAGMA busy_timeout = 2000;")
+
+			if !tableHasColumn(db, "conversations_fts", "chunk_index") || !tableHasColumn(db, "conversations_fts", "chunk_last_step") {
+				_ = db.Close()
+				return nil, false
+			}
+			anyDB = true
+			rows, qErr := db.Query(`SELECT conversation_id, coalesce(chunk_index, 0), coalesce(chunk_last_step, 0) FROM conversations_fts WHERE chunk_index >= 0`)
+			if qErr != nil {
+				_ = db.Close()
+				return nil, false
+			}
+			perDB := make(map[string]agyStampAgg, 256)
+			for rows.Next() {
+				var cid string
+				var cidx int
+				var lastStep int64
+				if rows.Scan(&cid, &cidx, &lastStep) != nil || cid == "" {
+					continue
+				}
+				agg := perDB[cid]
+				agg.count++
+				if cidx > agg.maxChunk {
+					agg.maxChunk = cidx
+				}
+				if lastStep > agg.maxLastStep {
+					agg.maxLastStep = lastStep
+				}
+				agg.sumLastStep += lastStep
+				perDB[cid] = agg
+			}
+			_ = rows.Close()
+			_ = db.Close()
+
+			for cid, agg := range perDB {
+				if prev, ok := best[cid]; !ok || agg.betterThan(prev) {
+					best[cid] = agg
+				}
+			}
+		}
+	}
+	if !anyDB {
+		return nil, false
+	}
+	out := make(map[string]string, len(best))
+	for cid, agg := range best {
+		out[cid] = agg.String()
+	}
+	return out, true
+}
+
+// readAgyFTSBodies reads and chronologically assembles all chunks from Antigravity's
+// conversations_fts tables across agyDirs. When neededIDs is nil, all conversations are read.
+func readAgyFTSBodies(agyDirs []string, neededIDs map[string]struct{}) map[string]agyFTSRecord {
+	out := make(map[string]agyFTSRecord)
+	if len(agyDirs) == 0 {
 		return out
 	}
-	ids := make([]string, 0, len(neededIDs))
-	for id := range neededIDs {
-		ids = append(ids, id)
+
+	var ids []string
+	if neededIDs != nil {
+		if len(neededIDs) == 0 {
+			return out
+		}
+		ids = make([]string, 0, len(neededIDs))
+		for id := range neededIDs {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
 	}
-	sort.Strings(ids)
+
+	type agyChunk struct {
+		chunkIdx int
+		lastStep int64
+		seq      int
+		uBody    string
+		aBody    string
+	}
 
 	seenDB := make(map[string]struct{})
 	for _, dir := range agyDirs {
@@ -1926,35 +2374,60 @@ func readAgyFTSBodiesForIDs(agyDirs []string, neededIDs map[string]struct{}) map
 			_, _ = db.Exec("PRAGMA query_only = ON;")
 			_, _ = db.Exec("PRAGMA busy_timeout = 2000;")
 
+			hasChunkIdx := tableHasColumn(db, "conversations_fts", "chunk_index")
+			hasLastStep := hasChunkIdx && tableHasColumn(db, "conversations_fts", "chunk_last_step")
+			perDB := make(map[string][]agyChunk)
+
 			scanRows := func(rows *sql.Rows) {
 				if rows == nil {
 					return
 				}
 				defer rows.Close()
+				seq := 0
 				for rows.Next() {
 					var cid, uBody, aBody string
-					if rows.Scan(&cid, &uBody, &aBody) != nil || cid == "" {
+					var cidx int
+					var lastStep int64
+					if rows.Scan(&cid, &cidx, &lastStep, &uBody, &aBody) != nil || cid == "" {
 						continue
 					}
-					if _, want := neededIDs[cid]; !want {
+					if hasChunkIdx && cidx < 0 {
 						continue
 					}
-					u := capHeadTail(uBody, maxIndexedBodyBytes)
-					a := capHeadTail(aBody, maxIndexedBodyBytes)
-					prev := out[cid]
-					if len(u) > len(prev[0]) {
-						prev[0] = u
+					if neededIDs != nil {
+						if _, want := neededIDs[cid]; !want {
+							continue
+						}
 					}
-					if len(a) > len(prev[1]) {
-						prev[1] = a
+					if uBody == "" && aBody == "" && !hasLastStep {
+						continue
 					}
-					out[cid] = prev
+					seq++
+					perDB[cid] = append(perDB[cid], agyChunk{
+						chunkIdx: cidx,
+						lastStep: lastStep,
+						seq:      seq,
+						uBody:    uBody,
+						aBody:    aBody,
+					})
 				}
 			}
 
-			if len(ids) <= 400 {
+			selectCols := `SELECT conversation_id, 0, 0, coalesce(user_body, ''), coalesce(agent_body, '') FROM conversations_fts`
+			if hasLastStep {
+				selectCols = `SELECT conversation_id, coalesce(chunk_index, 0), coalesce(chunk_last_step, 0), coalesce(user_body, ''), coalesce(agent_body, '') FROM conversations_fts`
+			} else if hasChunkIdx {
+				selectCols = `SELECT conversation_id, coalesce(chunk_index, 0), 0, coalesce(user_body, ''), coalesce(agent_body, '') FROM conversations_fts`
+			}
+
+			if neededIDs != nil && len(ids) <= 400 {
 				var sb strings.Builder
-				sb.WriteString(`SELECT conversation_id, coalesce(user_body, ''), coalesce(agent_body, '') FROM conversations_fts WHERE conversation_id IN (`)
+				sb.WriteString(selectCols)
+				sb.WriteString(` WHERE `)
+				if hasChunkIdx {
+					sb.WriteString(`chunk_index >= 0 AND `)
+				}
+				sb.WriteString(`conversation_id IN (`)
 				args := make([]any, len(ids))
 				for i, id := range ids {
 					if i > 0 {
@@ -1968,15 +2441,114 @@ func readAgyFTSBodiesForIDs(agyDirs []string, neededIDs map[string]struct{}) map
 					scanRows(rows)
 				}
 			} else {
-				if rows, qErr := db.Query(`SELECT conversation_id, coalesce(user_body, ''), coalesce(agent_body, '') FROM conversations_fts`); qErr == nil {
+				q := selectCols
+				if hasChunkIdx {
+					q += ` WHERE chunk_index >= 0`
+				}
+				if rows, qErr := db.Query(q); qErr == nil {
 					scanRows(rows)
 				}
 			}
 			_ = db.Close()
+
+			for cid, chunks := range perDB {
+				if len(chunks) > 1 {
+					sort.Slice(chunks, func(i, j int) bool {
+						if chunks[i].chunkIdx != chunks[j].chunkIdx {
+							return chunks[i].chunkIdx < chunks[j].chunkIdx
+						}
+						return chunks[i].seq < chunks[j].seq
+					})
+				}
+
+				uBuf := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+				aBuf := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
+				var agg agyStampAgg
+				var h hash64Writer
+				if !hasLastStep {
+					h = newHash64Writer()
+				}
+				rawBytes := 0
+
+				for _, ch := range chunks {
+					agg.count++
+					if ch.chunkIdx > agg.maxChunk {
+						agg.maxChunk = ch.chunkIdx
+					}
+					if ch.lastStep > agg.maxLastStep {
+						agg.maxLastStep = ch.lastStep
+					}
+					agg.sumLastStep += ch.lastStep
+					rawBytes += len(ch.uBody) + len(ch.aBody)
+					if !hasLastStep {
+						h.writeChunk(ch.chunkIdx, ch.uBody, ch.aBody)
+					}
+
+					if cleaned := cleanAgyUserBody(ch.uBody); cleaned != "" {
+						for _, line := range strings.Split(cleaned, "\n") {
+							if strings.TrimSpace(line) != "" {
+								uBuf.Add(line)
+							}
+						}
+					}
+					if strings.TrimSpace(ch.aBody) != "" {
+						aBuf.Add(ch.aBody)
+					}
+				}
+				// Release chunk string references promptly as we iterate to keep peak heap low.
+				delete(perDB, cid)
+
+				uStr := uBuf.String()
+				aStr := aBuf.String()
+				if uStr == "" && aStr == "" && !hasLastStep {
+					continue
+				}
+				stamp := agg.String()
+				if !hasLastStep {
+					stamp = fmt.Sprintf("fts:%d:%d:%x", agg.count, agg.maxChunk, h.sum64())
+				}
+				rec := agyFTSRecord{
+					userRaw:  uStr,
+					agentRaw: aStr,
+					rawBytes: rawBytes,
+					stamp:    stamp,
+				}
+				if prev, ok := out[cid]; !ok || rec.rawBytes > prev.rawBytes {
+					out[cid] = rec
+				}
+			}
 		}
 	}
 	return out
 }
+
+type hash64Writer struct {
+	v uint64
+}
+
+func newHash64Writer() hash64Writer {
+	return hash64Writer{v: 14695981039346656037}
+}
+
+func (h *hash64Writer) writeStr(s string) {
+	const prime64 = 1099511628211
+	v := h.v
+	for i := 0; i < len(s); i++ {
+		v ^= uint64(s[i])
+		v *= prime64
+	}
+	v ^= 0
+	v *= prime64
+	h.v = v
+}
+
+func (h *hash64Writer) writeChunk(idx int, u, a string) {
+	h.writeStr(strconv.Itoa(idx))
+	h.writeStr(u)
+	h.writeStr(a)
+}
+
+func (h hash64Writer) sum64() uint64 { return h.v }
 
 func extractSessionBodies(src SourceKey, sourcePath, sessionID string) (string, string) {
 	if sourcePath == "" {
@@ -2010,22 +2582,175 @@ func extractSessionBodies(src SourceKey, sourcePath, sessionID string) (string, 
 	}
 }
 
-func appendCapped(b *strings.Builder, chunk string, limit int) {
-	chunk = collapseWhitespace(chunk)
-	if chunk == "" || b.Len() >= limit {
+// headTailBuffer accumulates conversation turns in bounded memory:
+// lossless up to limit bytes; beyond limit it keeps the opening ~limit/2 bytes
+// plus a rolling tail of the most recent ~limit/2 bytes so late turns are never lost.
+type headTailBuffer struct {
+	limit     int
+	turnCap   int
+	overflow  bool
+	head      strings.Builder
+	tailTurns []string
+	tailBytes int
+}
+
+func newHeadTailBuffer(limit, turnCap int) *headTailBuffer {
+	if limit <= 0 {
+		limit = maxIndexedUserBytes
+	}
+	return &headTailBuffer{
+		limit:   limit,
+		turnCap: turnCap,
+	}
+}
+
+func trimUTF8Prefix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	res := s[:maxBytes]
+	for len(res) > 0 && !utf8.ValidString(res) {
+		res = res[:len(res)-1]
+	}
+	return res
+}
+
+func trimUTF8Suffix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+func (b *headTailBuffer) tailLimit() int {
+	rem := b.limit - b.head.Len() - 5 // "\n...\n"
+	if rem < 64 {
+		return 64
+	}
+	return rem
+}
+
+func (b *headTailBuffer) pushTail(chunk string) {
+	if chunk == "" {
 		return
 	}
-	if b.Len() > 0 {
-		b.WriteByte('\n')
-	}
-	rem := limit - b.Len()
-	if len(chunk) > rem {
-		chunk = chunk[:rem]
-		for len(chunk) > 0 && !utf8.ValidString(chunk) {
-			chunk = chunk[:len(chunk)-1]
+	tl := b.tailLimit()
+	if len(chunk) > tl {
+		chunk = trimUTF8Suffix(chunk, tl)
+		if chunk == "" {
+			return
 		}
+		b.tailTurns = []string{chunk}
+		b.tailBytes = len(chunk)
+		return
 	}
-	b.WriteString(chunk)
+	if len(b.tailTurns) > 0 {
+		b.tailBytes++ // '\n'
+	}
+	b.tailTurns = append(b.tailTurns, chunk)
+	b.tailBytes += len(chunk)
+
+	for len(b.tailTurns) > 1 && b.tailBytes > tl {
+		dropped := b.tailTurns[0]
+		b.tailTurns = b.tailTurns[1:]
+		b.tailBytes -= len(dropped) + 1
+	}
+	if len(b.tailTurns) == 1 && b.tailBytes > tl {
+		b.tailTurns[0] = trimUTF8Suffix(b.tailTurns[0], tl)
+		b.tailBytes = len(b.tailTurns[0])
+	}
+}
+
+func (b *headTailBuffer) Add(raw string) {
+	chunk := collapseWhitespace(raw)
+	if chunk == "" {
+		return
+	}
+	if b.turnCap > 0 && len(chunk) > b.turnCap {
+		chunk = capHeadTail(chunk, b.turnCap)
+	}
+
+	if !b.overflow {
+		need := len(chunk)
+		if b.head.Len() > 0 {
+			need++
+		}
+		if b.head.Len()+need <= b.limit {
+			if b.head.Len() > 0 {
+				b.head.WriteByte('\n')
+			}
+			b.head.WriteString(chunk)
+			return
+		}
+
+		// Transition into head + rolling-tail mode without dropping the turns that overflowed.
+		prev := b.head.String()
+		headLimit := b.limit/2 - 16
+		if headLimit < 64 {
+			headLimit = b.limit / 2
+		}
+		keptHead := trimUTF8Prefix(prev, headLimit)
+		var spill string
+		if len(keptHead) < len(prev) {
+			spill = strings.TrimSpace(prev[len(keptHead):])
+		}
+		b.head.Reset()
+		b.head.WriteString(keptHead)
+		b.overflow = true
+		if spill != "" {
+			for _, ln := range strings.Split(spill, "\n") {
+				ln = strings.TrimSpace(ln)
+				if ln != "" {
+					b.pushTail(ln)
+				}
+			}
+		}
+		b.pushTail(chunk)
+		return
+	}
+
+	b.pushTail(chunk)
+}
+
+func (b *headTailBuffer) String() string {
+	if !b.overflow || len(b.tailTurns) == 0 {
+		return b.head.String()
+	}
+	if b.head.Len() == 0 {
+		return strings.Join(b.tailTurns, "\n")
+	}
+	var out strings.Builder
+	out.Grow(b.head.Len() + 5 + b.tailBytes)
+	out.WriteString(b.head.String())
+	out.WriteString("\n...\n")
+	for i, t := range b.tailTurns {
+		if i > 0 {
+			out.WriteByte('\n')
+		}
+		out.WriteString(t)
+	}
+	return out.String()
+}
+
+func isCodexSystemPreamble(txt string) bool {
+	return strings.HasPrefix(txt, "# AGENTS.md instructions") ||
+		strings.HasPrefix(txt, "<environment_context>") ||
+		strings.HasPrefix(txt, "<permissions instructions>") ||
+		strings.HasPrefix(txt, "<INSTRUCTIONS>") ||
+		strings.HasPrefix(txt, "<user_instructions>") ||
+		strings.HasPrefix(txt, "<collaboration_mode>") ||
+		strings.HasPrefix(txt, "<skills_instructions>") ||
+		strings.HasPrefix(txt, "<turn_aborted>")
 }
 
 func extractPiBodies(path string) (string, string) {
@@ -2037,12 +2762,15 @@ func extractPiBodies(path string) (string, string) {
 
 	br := getBufioReader128(f)
 	defer putBufioReader128(br)
-	var userB, agentB strings.Builder
+	userB := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+	agentB := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
 	msgTag := []byte(`"message"`)
+	userRoleTag := []byte(`"user"`)
+	asstRoleTag := []byte(`"assistant"`)
 
 	for {
 		line, err := br.ReadBytes('\n')
-		if len(line) > 0 && bytes.Contains(line, msgTag) {
+		if len(line) > 0 && bytes.Contains(line, msgTag) && (bytes.Contains(line, userRoleTag) || bytes.Contains(line, asstRoleTag)) {
 			var row struct {
 				Type    string `json:"type"`
 				Message *struct {
@@ -2053,14 +2781,11 @@ func extractPiBodies(path string) (string, string) {
 			if json.Unmarshal(line, &row) == nil && row.Type == "message" && row.Message != nil {
 				switch row.Message.Role {
 				case "user":
-					appendCapped(&userB, extractContentText(row.Message.Content), maxIndexedBodyBytes)
+					userB.Add(extractContentText(row.Message.Content))
 				case "assistant":
-					appendCapped(&agentB, extractContentText(row.Message.Content), maxIndexedBodyBytes)
+					agentB.Add(extractContentText(row.Message.Content))
 				}
 			}
-		}
-		if userB.Len() >= maxIndexedBodyBytes && agentB.Len() >= maxIndexedBodyBytes {
-			break
 		}
 		if err != nil {
 			break
@@ -2078,10 +2803,21 @@ func extractClaudeBodies(path string) (string, string) {
 
 	br := getBufioReader128(f)
 	defer putBufioReader128(br)
-	var userB, agentB strings.Builder
+	userB := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+	agentB := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
+	userTag := []byte(`"user"`)
+	asstTag := []byte(`"assistant"`)
+	msgTag := []byte(`"message"`)
+	sidechainTrue := []byte(`"isSidechain":true`)
+	metaTrue := []byte(`"isMeta":true`)
+
 	for {
 		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
+		if len(line) > 0 &&
+			bytes.Contains(line, msgTag) &&
+			(bytes.Contains(line, userTag) || bytes.Contains(line, asstTag)) &&
+			!bytes.Contains(line, sidechainTrue) &&
+			!bytes.Contains(line, metaTrue) {
 			var row struct {
 				Type        string `json:"type"`
 				IsMeta      bool   `json:"isMeta"`
@@ -2093,14 +2829,11 @@ func extractClaudeBodies(path string) (string, string) {
 			if json.Unmarshal(line, &row) == nil && !row.IsMeta && !row.IsSidechain && row.Message != nil {
 				switch row.Type {
 				case "user":
-					appendCapped(&userB, extractContentText(row.Message.Content), maxIndexedBodyBytes)
+					userB.Add(extractContentText(row.Message.Content))
 				case "assistant":
-					appendCapped(&agentB, extractContentText(row.Message.Content), maxIndexedBodyBytes)
+					agentB.Add(extractContentText(row.Message.Content))
 				}
 			}
-		}
-		if userB.Len() >= maxIndexedBodyBytes && agentB.Len() >= maxIndexedBodyBytes {
-			break
 		}
 		if err != nil {
 			break
@@ -2128,10 +2861,36 @@ func extractCodexBodies(path string) (string, string) {
 
 	br := getBufioReader128(reader)
 	defer putBufioReader128(br)
-	var userB, agentB strings.Builder
+	userB := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+	agentB := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
+
+	// Deduplicate dual-emitted messages (Codex writes both event_msg and response_item for the same turn).
+	seenUser := make(map[uint64]struct{}, 32)
+	seenAgent := make(map[uint64]struct{}, 32)
+	addUnique := func(buf *headTailBuffer, seen map[uint64]struct{}, raw string) {
+		norm := collapseWhitespace(raw)
+		if norm == "" || isCodexSystemPreamble(norm) {
+			return
+		}
+		h := fnv64a(norm)
+		if _, dup := seen[h]; dup {
+			return
+		}
+		seen[h] = struct{}{}
+		buf.Add(norm)
+	}
+
+	userMsgTag := []byte(`"user_message"`)
+	agentMsgTag := []byte(`"agent_message"`)
+	respItemTag := []byte(`"response_item"`)
+	msgTypeTag := []byte(`"message"`)
+
 	for {
 		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
+		if len(line) > 0 &&
+			(bytes.Contains(line, userMsgTag) ||
+				bytes.Contains(line, agentMsgTag) ||
+				(bytes.Contains(line, respItemTag) && bytes.Contains(line, msgTypeTag))) {
 			var row struct {
 				Type    string `json:"type"`
 				Payload *struct {
@@ -2144,23 +2903,18 @@ func extractCodexBodies(path string) (string, string) {
 			if json.Unmarshal(line, &row) == nil && row.Payload != nil {
 				switch {
 				case row.Type == "event_msg" && row.Payload.Type == "user_message":
-					appendCapped(&userB, row.Payload.Message, maxIndexedBodyBytes)
+					addUnique(userB, seenUser, row.Payload.Message)
 				case row.Type == "event_msg" && row.Payload.Type == "agent_message":
-					appendCapped(&agentB, row.Payload.Message, maxIndexedBodyBytes)
+					addUnique(agentB, seenAgent, row.Payload.Message)
 				case row.Type == "response_item" && row.Payload.Type == "message":
-					txt := collapseWhitespace(extractContentText(row.Payload.Content))
-					if txt != "" && !strings.HasPrefix(txt, "# AGENTS.md instructions") && !strings.HasPrefix(txt, "<environment_context>") {
-						if row.Payload.Role == "user" {
-							appendCapped(&userB, txt, maxIndexedBodyBytes)
-						} else if row.Payload.Role == "assistant" {
-							appendCapped(&agentB, txt, maxIndexedBodyBytes)
-						}
+					txt := extractContentText(row.Payload.Content)
+					if row.Payload.Role == "user" {
+						addUnique(userB, seenUser, txt)
+					} else if row.Payload.Role == "assistant" {
+						addUnique(agentB, seenAgent, txt)
 					}
 				}
 			}
-		}
-		if userB.Len() >= maxIndexedBodyBytes && agentB.Len() >= maxIndexedBodyBytes {
-			break
 		}
 		if err != nil {
 			break
@@ -2181,32 +2935,70 @@ func extractOpenCodeBodies(dbPath, sessionID string) (string, string) {
 	_, _ = db.Exec("PRAGMA query_only = ON;")
 	_, _ = db.Exec("PRAGMA busy_timeout = 2000;")
 
+	userB := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+	agentB := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
+
 	rows, err := db.Query(`
 		SELECT m.type, p.data
 		FROM session_message m
 		JOIN session_part p ON p.message_id = m.id
 		WHERE m.session_id = ? AND p.type = 'text'
 		ORDER BY m.time_created ASC, p.ordinal ASC`, sessionID)
-	if err != nil {
-		return "", ""
-	}
-	defer rows.Close()
-
-	var userB, agentB strings.Builder
-	for rows.Next() {
-		var role, dataStr string
-		if rows.Scan(&role, &dataStr) != nil {
-			continue
-		}
-		var d struct {
-			Text string `json:"text"`
-		}
-		if json.Unmarshal([]byte(dataStr), &d) == nil {
-			if role == "user" {
-				appendCapped(&userB, d.Text, maxIndexedBodyBytes)
-			} else if role == "assistant" {
-				appendCapped(&agentB, d.Text, maxIndexedBodyBytes)
+	if err == nil {
+		for rows.Next() {
+			var role, dataStr string
+			if rows.Scan(&role, &dataStr) != nil {
+				continue
 			}
+			var d struct {
+				Text string `json:"text"`
+			}
+			if json.Unmarshal([]byte(dataStr), &d) == nil {
+				if role == "user" {
+					userB.Add(d.Text)
+				} else if role == "assistant" {
+					agentB.Add(d.Text)
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+
+	// Fallback for OpenCode session_v2 records where message text lives directly on session_message.data.
+	if userB.String() == "" || agentB.String() == "" {
+		needUser := userB.String() == ""
+		needAgent := agentB.String() == ""
+		if mRows, mErr := db.Query(`
+			SELECT type, data
+			FROM session_message
+			WHERE session_id = ? AND type IN ('user', 'assistant')
+			ORDER BY time_created ASC`, sessionID); mErr == nil {
+			for mRows.Next() {
+				var role, dataStr string
+				if mRows.Scan(&role, &dataStr) != nil {
+					continue
+				}
+				var d struct {
+					Text    string          `json:"text"`
+					Content json.RawMessage `json:"content"`
+				}
+				if json.Unmarshal([]byte(dataStr), &d) != nil {
+					continue
+				}
+				txt := strings.TrimSpace(d.Text)
+				if txt == "" {
+					txt = extractContentText(d.Content)
+				}
+				if txt == "" {
+					continue
+				}
+				if role == "user" && needUser {
+					userB.Add(txt)
+				} else if role == "assistant" && needAgent {
+					agentB.Add(txt)
+				}
+			}
+			_ = mRows.Close()
 		}
 	}
 	return userB.String(), agentB.String()

@@ -543,17 +543,39 @@ func ScanWithOptions(opts ScanOptions) (*Snapshot, error) {
 	if metaMap == nil {
 		metaMap = make(map[string]SessionMeta)
 	}
+	putMeta := func(m SessionMeta) {
+		if m.ConvKey == "" {
+			return
+		}
+		prev, exists := metaMap[m.ConvKey]
+		if !exists {
+			metaMap[m.ConvKey] = m
+			return
+		}
+		if prev.SessionID == "" {
+			prev.SessionID = m.SessionID
+		}
+		if prev.Title == "" && m.Title != "" {
+			prev.Title = m.Title
+		}
+		if prev.Preview == "" && m.Preview != "" {
+			prev.Preview = m.Preview
+		}
+		if prev.CWD == "" && m.CWD != "" {
+			prev.CWD = m.CWD
+		}
+		if m.SourcePath != "" && (prev.SourcePath == "" || (isSubagentPath(prev.SourcePath) && !isSubagentPath(m.SourcePath))) {
+			prev.SourcePath = m.SourcePath
+		}
+		metaMap[m.ConvKey] = prev
+	}
 	for _, o := range allOuts {
 		for _, m := range o.ExtraMeta {
-			if m.ConvKey != "" {
-				metaMap[m.ConvKey] = m
-			}
+			putMeta(m)
 		}
 		for _, fs := range o.Summaries {
 			for _, m := range fs.Meta {
-				if m.ConvKey != "" {
-					metaMap[m.ConvKey] = m
-				}
+				putMeta(m)
 			}
 		}
 	}

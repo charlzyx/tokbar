@@ -639,7 +639,8 @@ func extractCursorBodies(dbPath, sessionID string) (string, string) {
 		return "", ""
 	}
 	defer rows.Close()
-	var uBuf, aBuf strings.Builder
+	uBuf := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+	aBuf := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
 	for rows.Next() {
 		var k string
 		var raw []byte
@@ -651,9 +652,9 @@ func extractCursorBodies(dbPath, sessionID string) (string, string) {
 			continue
 		}
 		if rec.Type == 1 {
-			appendCapped(&uBuf, rec.Text, maxIndexedBodyBytes)
+			uBuf.Add(rec.Text)
 		} else if rec.Type == 2 {
-			appendCapped(&aBuf, rec.Text, maxIndexedBodyBytes)
+			aBuf.Add(rec.Text)
 		}
 	}
 	return uBuf.String(), aBuf.String()
@@ -670,7 +671,8 @@ func extractCursorStoreBodies(dbPath string) (string, string) {
 		return "", ""
 	}
 	defer rows.Close()
-	var uBuf, aBuf strings.Builder
+	uBuf := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+	aBuf := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
 	for rows.Next() {
 		var raw []byte
 		if rows.Scan(&raw) != nil {
@@ -689,9 +691,9 @@ func extractCursorStoreBodies(dbPath string) (string, string) {
 		}
 		txt := extractContentText(msg.Content)
 		if msg.Role == "user" {
-			appendCapped(&uBuf, stripCursorUserTags(txt), maxIndexedBodyBytes)
+			uBuf.Add(stripCursorUserTags(txt))
 		} else if msg.Role == "assistant" {
-			appendCapped(&aBuf, txt, maxIndexedBodyBytes)
+			aBuf.Add(txt)
 		}
 	}
 	return uBuf.String(), aBuf.String()
@@ -1257,10 +1259,11 @@ func extractCopilotBodies(path string) (string, string) {
 	if err != nil && len(sess.Requests) == 0 {
 		return "", ""
 	}
-	var uBuf, aBuf strings.Builder
+	uBuf := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+	aBuf := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
 	for _, r := range sess.Requests {
-		appendCapped(&uBuf, r.UserText, maxIndexedBodyBytes)
-		appendCapped(&aBuf, r.RespText, maxIndexedBodyBytes)
+		uBuf.Add(r.UserText)
+		aBuf.Add(r.RespText)
 	}
 	return uBuf.String(), aBuf.String()
 }
@@ -1557,13 +1560,14 @@ func parseZedDB(dbPath string) ([]CachedEvent, []SessionMeta, int) {
 }
 
 func extractZedBodies(dbPath, sessionID string) (string, string) {
-	turns, _ := loadZedPreview(dbPath, sessionID, 200)
-	var uBuf, aBuf strings.Builder
+	turns, _ := loadZedPreview(dbPath, sessionID, 400)
+	uBuf := newHeadTailBuffer(maxIndexedUserBytes, maxSingleUserTurnBytes)
+	aBuf := newHeadTailBuffer(maxIndexedAgentBytes, maxSingleAgentTurnBytes)
 	for _, t := range turns {
 		if t.Role == "user" {
-			appendCapped(&uBuf, t.Text, maxIndexedBodyBytes)
+			uBuf.Add(t.Text)
 		} else {
-			appendCapped(&aBuf, t.Text, maxIndexedBodyBytes)
+			aBuf.Add(t.Text)
 		}
 	}
 	return uBuf.String(), aBuf.String()
