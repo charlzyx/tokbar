@@ -1,0 +1,29 @@
+src/main.blood
+  s_47596a8449f53c::t_8bd1437e39cea0 1-2,5-85,88-899,902-935
+src/view.blood
+  s_47596a8449f53c::t_da53be96693c12 107-114,121-122,139-141,176-178,374,376-383,487-488,528,585-592,598,779-784,786,791-793,905-906,908-911,1050,1052,1055-1057,1095-1097,1099,1391-1412,1431,1471,1485-1486,1499-1500,1502-1516
+src/theme.blood
+  s_47596a8449f53c::t_fd79ab32ca46df 1-577
+src/ui_tests.blood
+  s_47596a8449f53c::t_59e452708d53a1 1-149
+src/search_view.blood
+  s_47596a8449f53c::t_40766164d01a25 1-559
+src/charts.blood
+  s_47596a8449f53c::t_a821b2ddb34c70 1-785
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.10",
+  "base_commit_sha": "8a5adf565a26e50f1a1773420e4130c8b6da1fe3",
+  "prompts": {},
+  "sessions": {
+    "s_47596a8449f53c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7021a4d8-f138-4f8a-a260-1aca234a29f3",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "charlzyx <18055018+charlzyx@users.noreply.github.com>"
+    }
+  }
+}
