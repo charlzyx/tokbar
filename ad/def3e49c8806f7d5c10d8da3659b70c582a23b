@@ -1,0 +1,25 @@
+src/preview.blood
+  s_e5e2d19b55c555::t_52db4ba6ca07a4 109-110
+src/search_index.blood
+  s_e5e2d19b55c555::t_26e106fbd33736 47-50,52,130,132,135-136,138,143-153,180,264,278-281,287,310,338,352,430,445,868,876,878-879,911,989,1064,1084,1111,1133,1178,1207,1234,1395,1398,1419,1425,1544,1564-1573,1678-1687
+src/search_tests.blood
+  s_e5e2d19b55c555::t_2389223fd1a308 1-856
+src/segment.blood
+  s_e5e2d19b55c555::t_050cac6ae14cbf 1-876
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.10",
+  "base_commit_sha": "addef3e49c8806f7d5c10d8da3659b70c582a23b",
+  "prompts": {},
+  "sessions": {
+    "s_e5e2d19b55c555": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "5c4dc199-b33c-4afb-9919-9fa07063996d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "charlzyx <18055018+charlzyx@users.noreply.github.com>"
+    }
+  }
+}
