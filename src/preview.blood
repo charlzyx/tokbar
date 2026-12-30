@@ -1,0 +1,8 @@
+/// On-demand session preview loader — owned and completed by search-engine worker.
+namespace tokbar
+
+pub fn load_session_preview(session: SessionInfo, max_turns: u64) -> Vec<PreviewTurn> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = session
+    let _ = max_turns
+    []
+}

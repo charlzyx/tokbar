@@ -1,0 +1,678 @@
+/// Shared canonical data types and formatting helpers for TokBar (Blood v0.4.0).
+/// Maintained as the stable contract across core-scanners, search-engine, mac-tray, and ui-app.
+namespace tokbar
+
+/// Selectable time window for dashboard statistics.
+@derive(Copy, Eq, Hash, Show)
+pub enum RangeKey {
+    Today
+    Days7
+    Days30
+    Days90
+    All
+}
+
+pub fn all_range_keys() -> Vec<RangeKey> {
+    [.Today, .Days7, .Days30, .Days90, .All]
+}
+
+pub fn RangeKey.code(r: RangeKey) -> str {
+    match r {
+        .Today => "today"
+        .Days7 => "7d"
+        .Days30 => "30d"
+        .Days90 => "90d"
+        .All => "all"
+    }
+}
+
+pub fn RangeKey.label(r: RangeKey) -> str {
+    match r {
+        .Today => "今天"
+        .Days7 => "7天"
+        .Days30 => "30天"
+        .Days90 => "90天"
+        .All => "全部"
+    }
+}
+
+pub fn range_from_code(s: str) -> RangeKey {
+    match s {
+        "today" => .Today
+        "7d" => .Days7
+        "30d" => .Days30
+        "90d" => .Days90
+        _ => .All
+    }
+}
+
+/// Supported local AI coding agent data sources.
+@derive(Copy, Eq, Hash, Show)
+pub enum SourceKey {
+    All
+    Agy
+    Codex
+    Claude
+    Cursor
+    Copilot
+    Zed
+    Gemini
+    Cline
+    Roo
+    OMP
+    Pi
+    OpenCode
+    Qwen
+    Droid
+    Amp
+}
+
+/// All sources in display order (matching Go TokBar).
+pub fn all_source_keys() -> Vec<SourceKey> {
+    [
+        .All,
+        .Agy, .Codex, .Claude, .Cursor, .Copilot, .Zed, .Gemini,
+        .Cline, .Roo, .OMP, .Pi, .OpenCode, .Qwen, .Droid, .Amp,
+    ]
+}
+
+/// Concrete agent sources (excluding `SourceKey.All`).
+pub fn concrete_source_keys() -> Vec<SourceKey> {
+    [
+        .Agy, .Codex, .Claude, .Cursor, .Copilot, .Zed, .Gemini,
+        .Cline, .Roo, .OMP, .Pi, .OpenCode, .Qwen, .Droid, .Amp,
+    ]
+}
+
+pub fn SourceKey.code(s: SourceKey) -> str {
+    match s {
+        .All => "all"
+        .Agy => "agy"
+        .Codex => "codex"
+        .Claude => "claude"
+        .Cursor => "cursor"
+        .Copilot => "copilot"
+        .Zed => "zed"
+        .Gemini => "gemini"
+        .Cline => "cline"
+        .Roo => "roo"
+        .OMP => "omp"
+        .Pi => "pi"
+        .OpenCode => "opencode"
+        .Qwen => "qwen"
+        .Droid => "droid"
+        .Amp => "amp"
+    }
+}
+
+pub fn SourceKey.label(s: SourceKey) -> str {
+    match s {
+        .All => "全部"
+        .Agy => "Agy"
+        .Codex => "Codex"
+        .Claude => "Claude"
+        .Cursor => "Cursor"
+        .Copilot => "Copilot"
+        .Zed => "Zed"
+        .Gemini => "Gemini"
+        .Cline => "Cline"
+        .Roo => "Roo"
+        .OMP => "OMP"
+        .Pi => "Pi"
+        .OpenCode => "OpenCode"
+        .Qwen => "Qwen"
+        .Droid => "Droid"
+        .Amp => "Amp"
+    }
+}
+
+pub fn source_from_code(s: str) -> SourceKey {
+    match s {
+        "agy" => .Agy
+        "codex" => .Codex
+        "claude" => .Claude
+        "cursor" => .Cursor
+        "copilot" => .Copilot
+        "zed" => .Zed
+        "gemini" => .Gemini
+        "cline" => .Cline
+        "roo" => .Roo
+        "omp" => .OMP
+        "pi" => .Pi
+        "opencode" => .OpenCode
+        "qwen" => .Qwen
+        "droid" => .Droid
+        "amp" => .Amp
+        _ => .All
+    }
+}
+
+/// Aggregated token counts for one model (optionally scoped to a source).
+@derive(Eq)
+pub struct ModelUsage {
+    pub model: str = ""
+    pub source: SourceKey = .All
+    pub responses: i64 = 0
+    pub input: i64 = 0
+    pub output: i64 = 0
+    pub thinking: i64 = 0
+    pub cache_read: i64 = 0
+    pub cache_write: i64 = 0
+    pub total_only: i64 = 0
+}
+
+pub fn ModelUsage.total(m: ModelUsage) -> i64 {
+    m.input + m.output + m.cache_read + m.cache_write + m.total_only
+}
+
+pub fn ModelUsage.cache_hit_rate(m: ModelUsage) -> f64 {
+    let denom = m.input + m.cache_read
+    if denom <= 0 { return 0.0 }
+    m.cache_read.to_f64() / denom.to_f64() * 100.0
+}
+
+/// Aggregated metrics for one local calendar day ("YYYY-MM-DD").
+pub struct DayStats {
+    pub day: str = ""
+    pub sessions: i64 = 0
+    pub responses: i64 = 0
+    pub input: i64 = 0
+    pub output: i64 = 0
+    pub thinking: i64 = 0
+    pub cache_read: i64 = 0
+    pub cache_write: i64 = 0
+    pub total_only: i64 = 0
+    pub longest_ms: i64 = 0
+    pub models: Map<str, ModelUsage> = Map.new()
+}
+
+pub fn DayStats.total(d: DayStats) -> i64 {
+    d.input + d.output + d.cache_read + d.cache_write + d.total_only
+}
+
+pub fn DayStats.cache_hit_rate(d: DayStats) -> f64 {
+    let denom = d.input + d.cache_read
+    if denom <= 0 { return 0.0 }
+    d.cache_read.to_f64() / denom.to_f64() * 100.0
+}
+
+/// Aggregated counts for a weekday x hour slot (weekday 0=Mon..6=Sun, hour 0..23).
+@derive(Copy, Eq)
+pub struct HeatCell {
+    pub tokens: i64 = 0
+    pub responses: i64 = 0
+}
+
+pub fn empty_weekday_hour() -> Vec<HeatCell> {
+    Vec.filled(168u64, HeatCell {})
+}
+
+/// Aggregated statistics for a selected time window.
+pub struct RangeSummary {
+    pub from: str = ""
+    pub to: str = ""
+    pub sessions: i64 = 0
+    pub responses: i64 = 0
+    pub input: i64 = 0
+    pub output: i64 = 0
+    pub thinking: i64 = 0
+    pub cache_read: i64 = 0
+    pub cache_write: i64 = 0
+    pub total_only: i64 = 0
+    pub total: i64 = 0
+    pub cache_hit_rate: f64 = 0.0
+    pub active_days: i64 = 0
+    pub busiest_day: str = ""
+    pub busiest_tokens: i64 = 0
+    pub longest_ms: i64 = 0
+    pub longest_streak: i64 = 0
+    pub current_streak: i64 = 0
+    pub days: Vec<DayStats> = []
+    pub models: Vec<ModelUsage> = []
+    /// Flat 7*24 array indexed by `weekday * 24 + hour` (0=Mon .. 6=Sun).
+    pub weekday_hour: Vec<HeatCell> = []
+}
+
+pub fn RangeSummary.heat_at(r: RangeSummary, weekday: u64, hour: u64) -> HeatCell {
+    let ix = weekday * 24u64 + hour
+    if ix < r.weekday_hour.len() { r.weekday_hour[ix] } else { HeatCell {} }
+}
+
+/// Aggregated statistics for one source view (All or a specific agent).
+pub struct SourceSnapshot {
+    pub first_date: str = ""
+    pub last_date: str = ""
+    pub active_sessions: i64 = 0
+    pub all_days: Map<str, DayStats> = Map.new()
+    pub ranges: Map<RangeKey, RangeSummary> = Map.new()
+}
+
+pub fn SourceSnapshot.range_or_empty(s: SourceSnapshot, r: RangeKey) -> RangeSummary {
+    match s.ranges.get_view(r) {
+        .Some(v) => v.to_owned()
+        .None => RangeSummary { weekday_hour: empty_weekday_hour() }
+    }
+}
+
+/// File stat stamp used for incremental cache invalidation.
+@derive(Copy, Eq)
+pub struct FileStamp {
+    pub mtime_nano: i64 = 0
+    pub size: i64 = 0
+    pub wal_mtime_nano: i64 = 0
+    pub wal_size: i64 = 0
+}
+
+/// Uncached Codex .jsonl.zst rollout job for deferred background enrichment.
+@derive(Eq)
+pub struct CodexZstJob {
+    pub path: str = ""
+    pub thread_id: str = ""
+    pub fallback_model: str = ""
+    pub stamp: FileStamp = FileStamp {}
+}
+
+/// One parsed generation/turn row cached per conversation file/DB.
+@derive(Eq)
+pub struct CachedEvent {
+    pub source: SourceKey = .All
+    pub conv_key: str = ""
+    pub timestamp: i64 = 0
+    pub model: str = ""
+    pub req_id: str = ""
+    pub input: i64 = 0
+    pub output: i64 = 0
+    pub thinking: i64 = 0
+    pub cache_read: i64 = 0
+    pub cache_write: i64 = 0
+    pub total_only: i64 = 0
+    pub duration_ms: i64 = 0
+    pub unreported: bool = false
+}
+
+pub fn CachedEvent.total(e: CachedEvent) -> i64 {
+    e.input + e.output + e.cache_read + e.cache_write + e.total_only
+}
+
+/// Searchable human-readable metadata for a single conversation.
+@derive(Eq)
+pub struct SessionMeta {
+    pub conv_key: str = ""
+    pub session_id: str = ""
+    pub title: str = ""
+    pub preview: str = ""
+    pub cwd: str = ""
+    pub source_path: str = ""
+}
+
+/// Aggregated local agent session across any supported tool.
+@derive(Eq)
+pub struct SessionInfo {
+    pub conv_key: str = ""
+    pub source: SourceKey = .All
+    pub session_id: str = ""
+    pub title: str = ""
+    pub preview: str = ""
+    pub cwd: str = ""
+    pub source_path: str = ""
+    pub source_mtime_nano: i64 = 0
+    pub source_size: i64 = 0
+    pub model: str = ""
+    pub responses: i64 = 0
+    pub input: i64 = 0
+    pub output: i64 = 0
+    pub cache_read: i64 = 0
+    pub cache_write: i64 = 0
+    pub total_only: i64 = 0
+    pub total_tokens: i64 = 0
+    pub first_ts: i64 = 0
+    pub last_ts: i64 = 0
+}
+
+pub fn SessionInfo.cache_hit_rate(s: SessionInfo) -> f64 {
+    let denom = s.input + s.cache_read
+    if denom <= 0 { return 0.0 }
+    s.cache_read.to_f64() / denom.to_f64() * 100.0
+}
+
+pub fn SessionInfo.short_cwd(s: SessionInfo, home: str) -> str {
+    let c = s.cwd.trim()
+    if c.is_empty() { return "" }
+    if !home.is_empty() {
+        if c == home { return "~" }
+        let prefix = "$home/"
+        if c.starts_with(prefix) {
+            let tail = c[home.len()..c.len()]
+            return "~$tail"
+        }
+    }
+    c
+}
+
+pub fn SessionInfo.display_title(s: SessionInfo, home: str) -> str {
+    let t = collapse_whitespace(s.title)
+    if !t.is_empty() { return truncate_chars(t, 76u64) }
+    let p = collapse_whitespace(s.preview)
+    if !p.is_empty() { return truncate_chars(p, 76u64) }
+    let c = s.short_cwd(home)
+    if !c.is_empty() { return c }
+    if !s.session_id.is_empty() { return truncate_chars(s.session_id, 40u64) }
+    truncate_chars(s.conv_key, 40u64)
+}
+
+pub fn shell_quote(s: str) -> str {
+    if s.is_empty() { return "''" }
+    let safe = for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 47u8 || b == 58u8 || b == 64u8 || b == 126u8
+        if !ok { break false }
+    } else { true }
+    if safe { return s.clone() }
+    let escaped = s.replace("'", "'\"'\"'")
+    "'$escaped'"
+}
+
+pub fn SessionInfo.resume_command(s: SessionInfo) -> str {
+    let sid = s.session_id.trim()
+    if sid.is_empty() { return "" }
+    let qsid = shell_quote(sid)
+    let cmd = match s.source {
+        .Agy => return "agy --conversation $qsid"
+        .Codex => "codex resume $qsid"
+        .OMP => "omp --resume $qsid"
+        .Pi => "pi --session $qsid"
+        .Claude => "claude --resume $qsid"
+        .OpenCode => "opencode --session $qsid"
+        .Cursor => "cursor ."
+        .Copilot | .Cline | .Roo => "code ."
+        .Zed => "zed ."
+        .Gemini => "gemini --resume $qsid"
+        .Qwen => "qwen --resume $qsid"
+        .Droid => "droid --resume $qsid"
+        .Amp => "amp threads continue $qsid"
+        .All => return sid
+    }
+    let cwd = s.cwd.trim()
+    if !cwd.is_empty() {
+        let qcwd = shell_quote(cwd)
+        return "cd $qcwd && $cmd"
+    }
+    cmd
+}
+
+/// One conversational message shown in on-demand session preview.
+@derive(Eq)
+pub struct PreviewTurn {
+    pub role: str = ""
+    pub text: str = ""
+}
+
+/// Immutable point-in-time snapshot across all 15 local AI coding clients.
+pub struct Snapshot {
+    pub data_version: u64 = 0u64
+    pub generated_at_sec: i64 = 0
+    pub first_date: str = ""
+    pub last_date: str = ""
+    pub today: str = ""
+    pub db_count: i64 = 0
+    pub active_db_count: i64 = 0
+    pub agy_db_count: i64 = 0
+    pub agy_active_count: i64 = 0
+    pub codex_threads: i64 = 0
+    pub codex_cached_zst: i64 = 0
+    pub codex_total_zst: i64 = 0
+    pub pending_zst: Vec<CodexZstJob> = []
+    pub pi_file_count: i64 = 0
+    pub pi_active_count: i64 = 0
+    pub source_active_counts: Map<SourceKey, i64> = Map.new()
+    pub deduped_count: i64 = 0
+    pub unreported_count: i64 = 0
+    pub decode_errors: i64 = 0
+    pub scan_duration_ms: i64 = 0
+    pub all_days: Map<str, DayStats> = Map.new()
+    pub ranges: Map<RangeKey, RangeSummary> = Map.new()
+    pub by_source: Map<SourceKey, SourceSnapshot> = Map.new()
+    pub sessions: Vec<SessionInfo> = []
+}
+
+pub fn Snapshot.range_for(snap: Snapshot, src: SourceKey, range: RangeKey) -> RangeSummary {
+    match snap.by_source.get_view(src) {
+        .Some(ss) => ss.to_owned().range_or_empty(range)
+        .None => match snap.ranges.get_view(range) {
+            .Some(rs) => rs.to_owned()
+            .None => RangeSummary { weekday_hour: empty_weekday_hour() }
+        }
+    }
+}
+
+pub fn Snapshot.source_count(snap: Snapshot, src: SourceKey) -> i64 {
+    if src is .All { return snap.sessions.len().to_i64() }
+    match snap.source_active_counts.get_view(src) {
+        .Some(v) => v
+        .None => 0
+    }
+}
+
+/// Configures which local agent data directories are scanned.
+pub struct ScanOptions {
+    pub home_dir: str = ""
+    pub agy_dirs: Vec<str> = []
+    pub codex_dir: str = ""
+    pub omp_dirs: Vec<str> = []
+    pub pi_dirs: Vec<str> = []
+    pub claude_dirs: Vec<str> = []
+    pub opencode_db: str = ""
+    pub cursor_state_db: str = ""
+    pub cursor_chat_dirs: Vec<str> = []
+    pub copilot_dirs: Vec<str> = []
+    pub zed_db: str = ""
+    pub gemini_dirs: Vec<str> = []
+    pub cline_dirs: Vec<str> = []
+    pub roo_dirs: Vec<str> = []
+    pub qwen_dirs: Vec<str> = []
+    pub droid_dirs: Vec<str> = []
+    pub amp_dirs: Vec<str> = []
+    pub cache_path: str = ""
+    pub now_sec: i64 = 0
+}
+
+/// Search ordering mode in the Cmd+K session search panel.
+@derive(Copy, Eq, Hash, Show)
+pub enum SearchSortMode {
+    Relevance
+    Recent
+    Tokens
+}
+
+/// One BM25 / FTS5 search hit with matched snippet.
+@derive(Eq)
+pub struct SearchHit {
+    pub session: SessionInfo = SessionInfo {}
+    pub score: f64 = 0.0
+    pub match_field: str = ""
+    pub match_snippet: str = ""
+}
+
+/// Paginated search results plus body index coverage stats.
+pub struct SearchResult {
+    pub hits: Vec<SearchHit> = []
+    pub total_matched: i64 = 0
+    pub indexed_bodies: i64 = 0
+    pub total_docs: i64 = 0
+}
+
+/// Persisted user preferences (`~/Library/Caches/TokBar/prefs.json`).
+@derive(Copy, Eq, std.Json)
+pub struct UserPrefs {
+    /// 0=auto, 1=dark, 2=light
+    pub theme_mode: i64 = 0
+    /// 0..5 index into accent presets (default 1 = Sapphire Blue)
+    pub accent_idx: i64 = 1
+    /// 0=today, 1=all, 2=icon-only
+    pub tray_mode: i64 = 0
+    /// Whether Dock icon is shown
+    pub dock_visible: bool = false
+}
+
+pub fn default_user_prefs() -> UserPrefs {
+    UserPrefs {
+        theme_mode: 0
+        accent_idx: 1
+        tray_mode: 0
+        dock_visible: false
+    }
+}
+
+/// Formats an integer with ASCII thousand separators (e.g. 1234567 -> "1,234,567").
+pub fn format_number(n: i64) -> str {
+    let neg = n < 0
+    let abs_v: u64 = if neg { (0 - n).to_u64() } else { n.to_u64() }
+    let raw = std.text.show(abs_v)
+    let len = raw.len()
+    if len <= 3u64 {
+        return if neg { "-$raw" } else { raw }
+    }
+    let out = std.bytes.Bytes.with_capacity(len + len / 3u64 + 1u64)
+    if neg { out.push_byte(45u8) }
+    let first = len % 3u64
+    let i: u64 = 0u64
+    while i < len {
+        if i > 0u64 && ((first == 0u64 && i % 3u64 == 0u64) || (first > 0u64 && i >= first && (i - first) % 3u64 == 0u64)) {
+            out.push_byte(44u8)
+        }
+        out.push_byte(raw.byte(i))
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => raw }
+}
+
+/// Formats a fixed 1-decimal or 2-decimal float safely without locale surprises.
+priv fn format_scaled(val: f64, decimals: u64) -> str {
+    let scale = if decimals == 2u64 { 100.0 } else { 10.0 }
+    let rounded = (val * scale + 0.5).to_i64()
+    let divisor = if decimals == 2u64 { 100 } else { 10 }
+    let whole = rounded / divisor
+    let frac = rounded % divisor
+    if decimals == 2u64 {
+        if frac < 10 { "$whole.0$frac" } else { "$whole.$frac" }
+    } else {
+        "$whole.$frac"
+    }
+}
+
+/// Formats token counts compactly: 0, 999, 1.2K, 12.4M, 1.25B.
+pub fn format_tokens(n: i64) -> str {
+    if n < 0 {
+        let pos = format_tokens(0 - n)
+        return "-$pos"
+    }
+    if n >= 1_000_000_000 {
+        let v = n.to_f64() / 1_000_000_000.0
+        let s = if v >= 100.0 { format_scaled(v, 1u64) } else { format_scaled(v, 2u64) }
+        return "${s}B"
+    }
+    if n >= 1_000_000 {
+        let v = n.to_f64() / 1_000_000.0
+        let s = if v >= 100.0 { format_scaled(v, 1u64) } else if v >= 10.0 { format_scaled(v, 1u64) } else { format_scaled(v, 2u64) }
+        return "${s}M"
+    }
+    if n >= 1_000 {
+        let v = n.to_f64() / 1_000.0
+        let s = if v >= 100.0 { std.text.show((v + 0.5).to_i64()) } else { format_scaled(v, 1u64) }
+        return "${s}K"
+    }
+    std.text.show(n)
+}
+
+/// Formats a percentage (e.g. 87.3 -> "87.3%").
+pub fn format_percent(pct: f64) -> str {
+    if pct <= 0.0 { return "0%" }
+    if pct >= 100.0 { return "100%" }
+    let s = format_scaled(pct, 1u64)
+    "$s%"
+}
+
+/// Formats duration in milliseconds cleanly ("120ms", "3.4s", "2m 15s").
+pub fn format_duration_ms(ms: i64) -> str {
+    if ms <= 0 { return "0s" }
+    if ms < 1000 { return "${ms}ms" }
+    let total_sec = ms / 1000
+    if total_sec < 60 {
+        let s = format_scaled(ms.to_f64() / 1000.0, 1u64)
+        return "${s}s"
+    }
+    let mins = total_sec / 60
+    let secs = total_sec % 60
+    if mins < 60 { return "${mins}m ${secs}s" }
+    let hrs = mins / 60
+    let rem_m = mins % 60
+    "${hrs}h ${rem_m}m"
+}
+
+/// Formats relative time in Chinese ("刚刚", "3分钟前", "2小时前", "5天前").
+pub fn format_rel_time(ts_sec: i64, now_sec: i64) -> str {
+    if ts_sec <= 0 { return "" }
+    let diff = now_sec - ts_sec
+    if diff < 60 { return "刚刚" }
+    if diff < 3600 {
+        let m = diff / 60
+        return "${m}分钟前"
+    }
+    if diff < 86400 {
+        let h = diff / 3600
+        return "${h}小时前"
+    }
+    let d = diff / 86400
+    if d < 30 { return "${d}天前" }
+    if d < 365 {
+        let mo = d / 30
+        return "${mo}月前"
+    }
+    let yr = d / 365
+    "${yr}年前"
+}
+
+/// Collapses runs of ASCII whitespace into single spaces and trims ends.
+pub fn collapse_whitespace(s: str) -> str {
+    if s.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space = true
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let is_ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if is_ws {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        i += 1u64
+    }
+    let res = out.to_str() catch { std.Malformed { .. } => s.clone() }
+    res.trim()
+}
+
+/// Truncates a UTF-8 string to at most `max_chars` Unicode scalar values, appending "…" if truncated.
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0u64 || s.is_empty() { return "" }
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < s.len() {
+        if count >= max_chars {
+            let cut = s[0u64..pos]
+            return "$cut…"
+        }
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0u64 { break }
+        pos += dec.len
+        count += 1u64
+    }
+    s.clone()
+}

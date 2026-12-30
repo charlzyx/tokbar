@@ -1,0 +1,22 @@
+/// User preferences persistence — owned and completed by mac-tray worker.
+namespace tokbar
+
+pub fn prefs_file_path(home: str) -> str {
+    if home.is_empty() { return "" }
+    "$home/Library/Caches/TokBar/prefs.json"
+}
+
+pub fn parse_user_prefs(raw: str) -> UserPrefs {
+    let _ = raw
+    default_user_prefs()
+}
+
+pub fn load_user_prefs(home: str) -> UserPrefs needs { std.sys.Fs } {
+    let _ = home
+    default_user_prefs()
+}
+
+pub fn save_user_prefs(home: str, p: UserPrefs) needs { std.sys.Fs } {
+    let _ = home
+    let _ = p
+}

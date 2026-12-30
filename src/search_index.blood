@@ -1,0 +1,54 @@
+/// Persistent FTS5 + BM25 search index — owned and completed by search-engine worker.
+namespace tokbar
+
+pub linear struct SearchIndex {
+    pub db_path: str
+    pub indexed_bodies: i64
+    pub total_docs: i64
+}
+
+pub fn default_search_index_path(home: str) -> str {
+    if home.is_empty() { return ":memory:" }
+    "$home/Library/Caches/TokBar/search_index_blood_v1.sqlite"
+}
+
+pub fn open_search_index(db_path: str) -> SearchIndex needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    SearchIndex { db_path: db_path.clone(), indexed_bodies: 0, total_docs: 0 }
+}
+
+pub fn SearchIndex.close(move idx: SearchIndex) {
+    let SearchIndex { db_path, indexed_bodies, total_docs } = move idx
+    let _ = db_path
+    let _ = indexed_bodies
+    let _ = total_docs
+}
+
+pub fn SearchIndex.stats(idx: SearchIndex) -> (i64, i64) {
+    (idx.indexed_bodies, idx.total_docs)
+}
+
+pub fn SearchIndex.sync_snapshot(mut idx: SearchIndex, snap: Snapshot, agy_dirs: [str]) -> (i64, i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = snap
+    let _ = agy_dirs
+    (idx.indexed_bodies, idx.total_docs)
+}
+
+pub fn SearchIndex.index_body_batch(mut idx: SearchIndex, max_docs: u64) -> (i64, i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = max_docs
+    let _ = idx.total_docs
+    (0, 0)
+}
+
+pub fn SearchIndex.search(mut idx: SearchIndex, query: str, source: SourceKey, sort_mode: SearchSortMode, limit: u64, offset: u64) -> SearchResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = query
+    let _ = source
+    let _ = sort_mode
+    let _ = limit
+    let _ = offset
+    SearchResult {
+        hits: []
+        total_matched: 0
+        indexed_bodies: idx.indexed_bodies
+        total_docs: idx.total_docs
+    }
+}

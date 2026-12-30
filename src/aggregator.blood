@@ -1,0 +1,49 @@
+/// Snapshot aggregator & scanner entrypoints — owned and completed by core-scanners worker.
+namespace tokbar
+
+pub fn default_agy_dirs(home: str) -> Vec<str> {
+    if home.is_empty() { return [] }
+    [
+        "$home/.gemini/antigravity-cli/conversations",
+        "$home/.gemini/antigravity/conversations",
+    ]
+}
+
+pub fn default_scan_options(home: str, now_sec: i64) -> ScanOptions {
+    ScanOptions {
+        home_dir: home.clone()
+        agy_dirs: default_agy_dirs(home)
+        codex_dir: "$home/.codex"
+        omp_dirs: ["$home/.omp/agent/sessions"]
+        pi_dirs: ["$home/.pi/agent/sessions"]
+        claude_dirs: ["$home/.claude/projects"]
+        opencode_db: "$home/.local/share/opencode/opencode.db"
+        cursor_state_db: "$home/Library/Application Support/Cursor/User/globalStorage/state.vscdb"
+        cursor_chat_dirs: ["$home/.cursor/chats"]
+        copilot_dirs: [
+            "$home/Library/Application Support/Code/User/workspaceStorage",
+            "$home/Library/Application Support/Code/User/globalStorage/github.copilot-chat",
+        ]
+        zed_db: "$home/Library/Application Support/Zed/threads/threads.db"
+        gemini_dirs: ["$home/.gemini/tmp"]
+        cline_dirs: ["$home/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks"]
+        roo_dirs: ["$home/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks"]
+        qwen_dirs: ["$home/.qwen/projects"]
+        droid_dirs: ["$home/.factory/sessions"]
+        amp_dirs: ["$home/.local/share/amp/threads"]
+        cache_path: "$home/Library/Caches/TokBar/scan_cache_blood_v1.sqlite"
+        now_sec
+    }
+}
+
+pub fn scan_with_options(opts: ScanOptions) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let _ = opts
+    Snapshot {}
+}
+
+pub fn enrich_codex_zst_batch(jobs: [CodexZstJob], cache_path: str, max_items: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let _ = jobs
+    let _ = cache_path
+    let _ = max_items
+    0u64
+}
