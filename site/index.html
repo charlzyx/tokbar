@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>TokBar — 开源 macOS AI Coding Token 统计与 ⌘K 会话检索工具</title>
-  <meta name="description" content="开源纯 Go + MyGo 原生 macOS 菜单栏与独立窗口工具：汇总 15 款 AI Coding Agent Token 消耗，原生 Liquid Glass 液态玻璃与 SQLite FTS5 ⌘K 本地会话检索。">
+  <meta name="description" content="开源纯 Blood 原生 Metal GPU macOS 菜单栏与独立窗口工具：汇总 15 款 AI Coding Agent Token 消耗，原生 Liquid Glass 液态玻璃与纯 Blood bsqlite FTS5 ⌘K 本地会话检索。">
   <link rel="canonical" href="https://tokbar.litechao.com/">
   <link rel="icon" type="image/png" href="./assets/favicon-64.png">
   <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png">
@@ -14,7 +14,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="TokBar">
   <meta property="og:title" content="TokBar — Token 烧了多少，抬头便知">
-  <meta property="og:description" content="纯 Go 零 WebView 原生 macOS 液态玻璃菜单栏工具：汇总 15 款 AI Coding Agent 用量，按 ⌘K 搜遍本地旧会话。">
+  <meta property="og:description" content="纯 Blood 零 WebView 原生 Metal 液态玻璃 macOS 菜单栏工具：7.4 MB 单二进制，汇总 15 款 AI Coding Agent 用量，按 ⌘K 毫秒搜遍本地旧会话。">
   <meta property="og:url" content="https://tokbar.litechao.com/">
   <meta property="og:image" content="https://tokbar.litechao.com/og.png">
   <meta property="og:image:width" content="1200">
@@ -23,7 +23,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:url" content="https://tokbar.litechao.com/">
   <meta name="twitter:title" content="TokBar — AI Coding Tokens, in Your Menu Bar">
-  <meta name="twitter:description" content="Pure Go, zero WebView. Native Liquid Glass menu bar monitor &amp; ⌘K FTS5 session search for 15 AI coding agents.">
+  <meta name="twitter:description" content="Pure Blood, zero WebView. Native Metal + Liquid Glass menu bar monitor &amp; ⌘K bsqlite FTS5 session search for 15 AI coding agents.">
   <meta name="twitter:image" content="https://tokbar.litechao.com/og.png">
 
   <script>
@@ -47,7 +47,7 @@
     })();
   </script>
   <link rel="stylesheet" href="./style.css?v=3">
-  <script defer src="./app.js?v=5"></script>
+  <script defer src="./app.js?v=6"></script>
 </head>
 <body>
   <svg class="svg-defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -107,8 +107,8 @@
           <span data-zh="Token 烧了多少，" data-en="AI coding tokens,">Token 烧了多少，</span><br>
           <span class="accent" data-zh="抬头便知" data-en="at a glance">抬头便知</span>
         </h1>
-        <p class="hero-lead" data-zh="如今写代码，动辄开三五个 AI 助手，月底账单却像一笔糊涂账。纯 Go 原生渲染、不套浏览器壳子，15 款 Coding Agent 的用量与热力图一目了然，按 ⌘K 还能翻出往日旧会话。" data-en="Pure Go + MyGo native GPU rendering, zero WebView. Track 15 coding agents and search past local chats with ⌘K.">
-          如今写代码，动辄开三五个 AI 助手，月底账单却像一笔糊涂账。纯 Go 原生渲染、不套浏览器壳子，15 款 Coding Agent 的用量与热力图一目了然，按 ⌘K 还能翻出往日旧会话。
+        <p class="hero-lead" data-zh="如今写代码，动辄开三五个 AI 助手，月底账单却像一笔糊涂账。纯 Blood 原生 Metal GPU 渲染、不套浏览器壳子，7.4 MB 轻巧常驻，15 款 Coding Agent 的用量与热力图一目了然，按 ⌘K 还能毫秒翻出往日旧会话。" data-en="Pure Blood native Metal GPU rendering, zero WebView. 7.4 MB binary tracking 15 coding agents with Liquid Glass UI and 1ms ⌘K local session search.">
+          如今写代码，动辄开三五个 AI 助手，月底账单却像一笔糊涂账。纯 Blood 原生 Metal GPU 渲染、不套浏览器壳子，7.4 MB 轻巧常驻，15 款 Coding Agent 的用量与热力图一目了然，按 ⌘K 还能毫秒翻出往日旧会话。
         </p>
 
         <div class="cta-row">
@@ -137,7 +137,7 @@
         <div class="meta-strip">
           <span class="verified-badge"><svg><use href="#ico-shield"/></svg><span data-zh="已公证" data-en="Notarized">已公证</span></span>
           <span class="sep">·</span>
-          <span><span data-version>v0.3.1</span> · Apple Silicon · Intel 通用</span>
+          <span><span data-version>v0.4.0</span> · Blood 原生 Metal · Apple Silicon</span>
           <span class="sep">·</span>
           <a href="#download" data-zh="校验与下载 ↓" data-en="SHA-256 &amp; DMG ↓">校验与下载 ↓</a>
         </div>
@@ -156,7 +156,7 @@
                 <span class="menubar-bars" aria-hidden="true">
                   <i style="height:5px"></i><i style="height:10px"></i><i style="height:7px"></i>
                 </span>
-                <span>9.5B</span>
+                <span>125.4M</span>
               </span>
               <span>10:24</span>
             </div>
@@ -169,7 +169,7 @@
         </div>
 
         <div class="hero-shot-shell">
-          <img id="heroShotImg" src="./screenshots/compact-heat.png?v=2" alt="TokBar menu bar popover preview">
+          <img id="heroShotImg" src="./screenshots/compact-heat.png?v=4" alt="TokBar menu bar popover preview">
         </div>
         <p id="heroShotHint" class="hero-shot-caption" data-zh="原生液态玻璃菜单栏卡片，点上方标签随时切换视图" data-en="Native Liquid Glass popover · Click tabs above to switch">原生液态玻璃菜单栏卡片，点上方标签随时切换视图</p>
       </div>
@@ -203,7 +203,7 @@
       </div>
       <div class="sec-head">
         <h2 id="sec-feat-title" data-zh="账要算清，软件却不必重" data-en="Native, quiet &amp; complete">账要算清，软件却不必重</h2>
-        <p data-zh="由 MyGo 直接驱动原生 GPU 渲染，菜单栏常驻，不拖着半个浏览器进程瞎跑。" data-en="Rendered natively on Metal with MyGo — zero browser engine running in your menu bar.">由 MyGo 直接驱动原生 GPU 渲染，菜单栏常驻，不拖着半个浏览器进程瞎跑。</p>
+        <p data-zh="基于 Blood 语言原生 Metal GPU 渲染，零 WebView、零 GC 停顿，菜单栏常驻，不拖着半个浏览器进程瞎跑。" data-en="Built in Blood with native Metal GPU rendering — zero WebView, zero GC pauses, silently docked in your menu bar.">基于 Blood 语言原生 Metal GPU 渲染，零 WebView、零 GC 停顿，菜单栏常驻，不拖着半个浏览器进程瞎跑。</p>
       </div>
 
       <div class="bento-grid">
@@ -216,7 +216,7 @@
         <article class="card">
           <div class="card-icon"><svg><use href="#ico-search"/></svg></div>
           <h3 data-zh="⌘K 全文检索" data-en="⌘K FTS5 Search">⌘K 全文检索</h3>
-          <p data-zh="本地 SQLite FTS5 与 BM25 索引，中英文都能拆词搜到。找见旧对话，按回车便抄走 CLI 恢复命令或直达项目目录。" data-en="Local SQLite FTS5 v3 + BM25 index with CJK/English tokenization. Hit Enter to copy the CLI resume command or open the repo.">本地 SQLite FTS5 与 BM25 索引，中英文都能拆词搜到。找见旧对话，按回车便抄走 CLI 恢复命令或直达项目目录。</p>
+          <p data-zh="纯 Blood bsqlite FTS5 v4 与 BM25 索引，中英文与驼峰都能毫秒拆词搜到。找见旧对话，按回车便抄走 CLI 恢复命令或直达项目目录。" data-en="Pure-Blood bsqlite FTS5 v4 + BM25 index with CJK &amp; CamelCase tokenization. 1ms queries — hit Enter to copy the CLI resume command or open the repo.">纯 Blood bsqlite FTS5 v4 与 BM25 索引，中英文与驼峰都能毫秒拆词搜到。找见旧对话，按回车便抄走 CLI 恢复命令或直达项目目录。</p>
         </article>
 
         <article class="card">
@@ -234,7 +234,7 @@
         <article class="card">
           <div class="card-icon"><svg><use href="#ico-bolt"/></svg></div>
           <h3 data-zh="轻巧省资源" data-en="Ultra-Light Footprint">轻巧省资源</h3>
-          <p data-zh="纯 Go 单个二进制，带增量汇总缓存与空闲降频轮询，后台挂一整天也几乎不吃内存。" data-en="Pure Go universal binary with incremental rollup caching and idle-aware polling for minimal background RAM and CPU.">纯 Go 单个二进制，带增量汇总缓存与空闲降频轮询，后台挂一整天也几乎不吃内存。</p>
+          <p data-zh="Blood 编译出的 7.4 MB arm64 原生单二进制，无 GC 停顿，增量汇总缓存 + 事件唤醒挂起，静默常驻 0.0% CPU。" data-en="7.4 MB native arm64 Blood binary with zero GC, incremental bsqlite cache, and event-driven wake pipe for 0.0% idle CPU.">Blood 编译出的 7.4 MB arm64 原生单二进制，无 GC 停顿，增量汇总缓存 + 事件唤醒挂起，静默常驻 0.0% CPU。</p>
         </article>
 
         <article class="card">
@@ -264,7 +264,7 @@
 
       <div class="preview-stage">
         <div class="shot-frame wide" id="shotFrame">
-          <img id="shotImg" src="./screenshots/comfy-dashboard.png?v=3" alt="TokBar interface screenshot">
+          <img id="shotImg" src="./screenshots/comfy-dashboard.png?v=4" alt="TokBar interface screenshot">
         </div>
         <p class="shot-caption" id="shotCaption" data-zh="独立舒适窗口，带原生 macOS 红绿灯、液态玻璃材质与各模型用量排行，一目了然。" data-en="Standalone desktop window with native traffic lights, Liquid Glass vibrancy &amp; model breakdown.">独立舒适窗口，带原生 macOS 红绿灯、液态玻璃材质与各模型用量排行，一目了然。</p>
       </div>
@@ -279,16 +279,16 @@
       </div>
       <div class="sec-head">
         <h2 id="sec-dl-title" data-zh="下载" data-en="Download">下载</h2>
-        <p data-zh="开源免费，通用安装包已过 Apple Developer ID 签名与官方公证，拖进应用程序便能开。" data-en="Open source &amp; free. Universal DMG is Apple Developer ID signed and notarized — drag to Applications and open directly.">开源免费，通用安装包已过 Apple Developer ID 签名与官方公证，拖进应用程序便能开。</p>
+        <p data-zh="开源免费，Apple Silicon 原生安装包已过 Apple Developer ID 签名与官方公证，拖进应用程序便能开（Intel Mac 可在 Releases 下载 Go 通用归档 v0.3.1）。" data-en="Open source &amp; free. Apple Silicon DMG is Developer ID signed and notarized — drag to Applications and open directly (Intel Macs can grab the Go universal v0.3.1 archive on Releases).">开源免费，Apple Silicon 原生安装包已过 Apple Developer ID 签名与官方公证，拖进应用程序便能开（Intel Mac 可在 Releases 下载 Go 通用归档 v0.3.1）。</p>
       </div>
 
       <div class="dl-grid">
         <article class="dl-card featured">
           <div class="dl-head">
             <h3>macOS DMG</h3>
-            <span id="dmgSize" class="dl-size">~15 MB</span>
+            <span id="dmgSize" class="dl-size">7.0 MB</span>
           </div>
-          <p class="dl-desc" data-zh="Apple 芯片与 Intel 通用，已过苹果公证，不必再敲命令绕过拦截。" data-en="macOS Universal for Apple Silicon &amp; Intel, Apple notarized with zero Gatekeeper warnings.">Apple 芯片与 Intel 通用，已过苹果公证，不必再敲命令绕过拦截。</p>
+          <p class="dl-desc" data-zh="Blood 原生 Apple Silicon (arm64)，已过苹果公证，体积较 Go 版缩减超 3 倍，拖进即可零警告运行。" data-en="Native Blood build for Apple Silicon (arm64), Apple notarized — 3.2× smaller binary with zero Gatekeeper warnings.">Blood 原生 Apple Silicon (arm64)，已过苹果公证，体积较 Go 版缩减超 3 倍，拖进即可零警告运行。</p>
           <div id="dmgShaBox" class="sha-box" hidden></div>
           <div class="dl-actions">
             <a id="cardDmgBtn" class="btn primary" href="/download/dmg">
@@ -316,9 +316,9 @@
         <article class="dl-card">
           <div class="dl-head">
             <h3>GitHub Releases</h3>
-            <span class="dl-size" data-version>v0.3.1</span>
+            <span class="dl-size" data-version>v0.4.0</span>
           </div>
-          <p class="dl-desc" data-zh="全部 Go 源码、历代版本与更新记事都摊在 GitHub 上。" data-en="Full Go source code, release notes, and version archive on GitHub.">全部 Go 源码、历代版本与更新记事都摊在 GitHub 上。</p>
+          <p class="dl-desc" data-zh="全部 Blood 源码、历代版本与原 Go 归档分支（go-legacy）都摊在 GitHub 上。" data-en="Full Blood source code, release notes, and the legacy Go archive (go-legacy) on GitHub.">全部 Blood 源码、历代版本与原 Go 归档分支（go-legacy）都摊在 GitHub 上。</p>
           <div class="dl-actions">
             <a class="btn secondary" href="https://github.com/charlzyx/tokbar/releases" target="_blank" rel="noopener">
               <svg><use href="#ico-github"/></svg>
