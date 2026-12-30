@@ -1,0 +1,876 @@
+/// Text segmentation (CJK bigrams + CamelCase/acronym/digit splitting),
+/// HeadTailBuf bounded text accumulator, safe FTS5 query builder, and match snippet engine.
+namespace tokbar
+
+pub const MAX_INDEXED_USER_BYTES: u64 = 49_152u64
+pub const MAX_INDEXED_AGENT_BYTES: u64 = 24_576u64
+pub const MAX_SINGLE_USER_TURN_BYTES: u64 = 12_288u64
+pub const MAX_SINGLE_AGENT_TURN_BYTES: u64 = 8_192u64
+
+/// Returns true for ASCII alphanumeric word characters (`a-z`, `A-Z`, `0-9`).
+/// Underscore `_` acts as a word boundary (matching SQLite FTS5 `unicode61`).
+priv fn is_ascii_alnum_cp(cp: u32) -> bool {
+    (cp >= 97u32 && cp <= 122u32)
+        || (cp >= 65u32 && cp <= 90u32)
+        || (cp >= 48u32 && cp <= 57u32)
+}
+
+priv fn is_ascii_lower_byte(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+priv fn is_ascii_upper_byte(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+priv fn is_ascii_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Returns true if `cp` is a CJK Unified Ideograph (Unicode Han blocks).
+pub fn is_cjk_unified(cp: u32) -> bool {
+    (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0x20000u32 && cp <= 0x2A6DFu32)
+        || (cp >= 0x2A700u32 && cp <= 0x2B73Fu32)
+        || (cp >= 0x2B740u32 && cp <= 0x2B81Fu32)
+        || (cp >= 0x2B820u32 && cp <= 0x2CEAFu32)
+        || (cp >= 0x2CEB0u32 && cp <= 0x2EBEFu32)
+        || (cp >= 0x30000u32 && cp <= 0x3134Fu32)
+        || (cp >= 0x31350u32 && cp <= 0x323AFu32)
+        || (cp >= 0x2F800u32 && cp <= 0x2FA1Fu32)
+}
+
+/// Returns true if `s` contains at least `min_run` consecutive CJK ideographs.
+pub fn contains_cjk_run(s: str, min_run: u64) -> bool {
+    if min_run == 0u64 { return true }
+    let run: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0u64 { break }
+        let cp: u32 = dec.c
+        if is_cjk_unified(cp) {
+            run += 1u64
+            if run >= min_run { return true }
+        } else {
+            run = 0u64
+        }
+        pos += dec.len
+    }
+    false
+}
+
+/// Splits ASCII identifiers on CamelCase, acronym, digit, and underscore boundaries.
+/// Returns lowercased subwords when 2+ subwords exist; otherwise returns an empty Vec.
+/// Examples:
+/// - `MermaidRenderer` -> `["mermaid", "renderer"]`
+/// - `HTTPServer` -> `["http", "server"]`
+/// - `HTML5Parser` -> `["html", "5", "parser"]`
+/// - `camel_case` -> `["camel", "case"]`
+pub fn split_camel_case(raw: str) -> Vec<str> {
+    let n = raw.len()
+    if n < 2u64 { return [] }
+
+    let has_boundary = false
+    let i: u64 = 1u64
+    while i < n {
+        let prev = raw.byte(i - 1u64)
+        let cur = raw.byte(i)
+        if cur == 95u8 || prev == 95u8 {
+            has_boundary = true
+            break
+        }
+        let prev_lower = is_ascii_lower_byte(prev)
+        let prev_upper = is_ascii_upper_byte(prev)
+        let prev_digit = is_ascii_digit_byte(prev)
+        let cur_lower = is_ascii_lower_byte(cur)
+        let cur_upper = is_ascii_upper_byte(cur)
+        let cur_digit = is_ascii_digit_byte(cur)
+
+        if (prev_lower || prev_digit) && cur_upper {
+            has_boundary = true
+            break
+        }
+        if prev_upper && cur_upper && i + 1u64 < n && is_ascii_lower_byte(raw.byte(i + 1u64)) {
+            has_boundary = true
+            break
+        }
+        if (prev_lower || prev_upper) && cur_digit {
+            has_boundary = true
+            break
+        }
+        if prev_digit && cur_lower {
+            has_boundary = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_boundary { return [] }
+
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let j: u64 = 1u64
+    while j < n {
+        let prev = raw.byte(j - 1u64)
+        let cur = raw.byte(j)
+        if cur == 95u8 {
+            if j > start {
+                parts.push(std.text.ascii_lower_str(raw[start..j].clone()))
+            }
+            start = j + 1u64
+            j += 1u64
+            continue
+        }
+        if prev == 95u8 {
+            start = j
+            j += 1u64
+            continue
+        }
+        let prev_lower = is_ascii_lower_byte(prev)
+        let prev_upper = is_ascii_upper_byte(prev)
+        let prev_digit = is_ascii_digit_byte(prev)
+        let cur_lower = is_ascii_lower_byte(cur)
+        let cur_upper = is_ascii_upper_byte(cur)
+        let cur_digit = is_ascii_digit_byte(cur)
+
+        let split_here = ((prev_lower || prev_digit) && cur_upper)
+            || (prev_upper && cur_upper && j + 1u64 < n && is_ascii_lower_byte(raw.byte(j + 1u64)))
+            || ((prev_lower || prev_upper) && cur_digit)
+            || (prev_digit && cur_lower)
+        if split_here {
+            if j > start {
+                parts.push(std.text.ascii_lower_str(raw[start..j].clone()))
+            }
+            start = j
+        }
+        j += 1u64
+    }
+    if start < n {
+        let tail = raw[start..n].clone()
+        if !tail.is_empty() && tail != "_" {
+            parts.push(std.text.ascii_lower_str(tail))
+        }
+    }
+    if parts.len() <= 1u64 { return [] }
+    parts
+}
+
+priv fn push_sep(mut out: std.text.Builder) {
+    if !out.is_empty() {
+        out.push_byte(32u8)
+    }
+}
+
+priv fn flush_ascii_fts(mut ascii_buf: std.text.Builder, mut out: std.text.Builder) {
+    if ascii_buf.is_empty() { return }
+    let raw_word = ascii_buf.to_str()
+    ascii_buf.clear()
+    let low = std.text.ascii_lower_str(raw_word)
+    push_sep(mut out)
+    out.push_str(low)
+    let parts = split_camel_case(raw_word)
+    if parts.len() > 1u64 {
+        for p in parts {
+            if !p.is_empty() && p != low {
+                push_sep(mut out)
+                out.push_str(p)
+            }
+        }
+    }
+}
+
+priv fn flush_han_fts(mut han_buf: Vec<u32>, mut out: std.text.Builder) {
+    let n = han_buf.len()
+    if n == 0u64 { return }
+    if n == 1u64 {
+        push_sep(mut out)
+        let _ = out.push_scalar(han_buf[0u64])
+    } else {
+        let i: u64 = 0u64
+        while i + 1u64 < n {
+            push_sep(mut out)
+            let _ = out.push_scalar(han_buf[i])
+            let _ = out.push_scalar(han_buf[i + 1u64])
+            i += 1u64
+        }
+        // Emit trailing char so 1-char CJK prefix queries ("图"*) hit FTS5 without LIKE scans.
+        push_sep(mut out)
+        let _ = out.push_scalar(han_buf[n - 1u64])
+    }
+    han_buf.clear()
+}
+
+/// Tokenizes mixed English/ASCII and CJK text for SQLite FTS5 indexing.
+/// - ASCII words keep their lowercased full form plus CamelCase/acronym/digit subwords.
+/// - Underscores split words cleanly (`camel_case` -> `camel case`).
+/// - Contiguous CJK runs emit overlapping 2-char bigrams plus trailing singleton.
+pub fn segment_for_fts(s: str) -> str {
+    if s.is_empty() { return "" }
+    let out = std.text.Builder.new()
+    out.reserve(s.len() + s.len() / 4u64)
+    let ascii_buf = std.text.Builder.new()
+    let han_buf: Vec<u32> = []
+
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0u64 { break }
+        let cp: u32 = dec.c
+        if is_ascii_alnum_cp(cp) {
+            flush_han_fts(mut han_buf, mut out)
+            let _ = ascii_buf.push_scalar(cp)
+        } else if is_cjk_unified(cp) {
+            flush_ascii_fts(mut ascii_buf, mut out)
+            han_buf.push(cp)
+        } else {
+            flush_ascii_fts(mut ascii_buf, mut out)
+            flush_han_fts(mut han_buf, mut out)
+        }
+        pos += dec.len
+    }
+    flush_ascii_fts(mut ascii_buf, mut out)
+    flush_han_fts(mut han_buf, mut out)
+    out.finish()
+}
+
+/// Parsed representation of a user search query for FTS5 MATCH + snippet extraction.
+pub struct ParsedFTSQuery {
+    /// Complete safe FTS5 MATCH expression (including 1-char CJK prefix tokens).
+    pub fts_expr: str = ""
+    /// FTS5 MATCH expression excluding standalone 1-char CJK tokens.
+    pub base_fts_expr: str = ""
+    /// Standalone 1-char CJK terms extracted from the query.
+    pub single_cjk_terms: Vec<str> = []
+    /// Lowercased raw terms sorted longest-first by character count for snippet & boost matching.
+    pub raw_terms: Vec<str> = []
+}
+
+priv fn add_unique_str(mut xs: Vec<str>, mut seen: Set<str>, item: str) {
+    if item.is_empty() { return }
+    if seen.insert(item.clone()) {
+        xs.push(item.clone())
+    }
+}
+
+priv fn quote_fts_token(tok: str, prefix: bool) -> str {
+    let escaped = tok.replace("\"", "\"\"")
+    if prefix { "\"$escaped\"*" } else { "\"$escaped\"" }
+}
+
+priv fn flush_query_ascii(
+    mut ascii_buf: std.text.Builder,
+    mut fts_tokens: Vec<str>,
+    mut fts_seen: Set<str>,
+    mut raw_terms: Vec<str>,
+    mut raw_seen: Set<str>,
+) {
+    if ascii_buf.is_empty() { return }
+    let raw_word = ascii_buf.to_str()
+    ascii_buf.clear()
+    let low = std.text.ascii_lower_str(raw_word)
+    add_unique_str(mut raw_terms, mut raw_seen, low)
+    let parts = split_camel_case(raw_word)
+    if parts.len() > 1u64 {
+        let last_idx = parts.len() - 1u64
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let p = parts[i].clone()
+            if !p.is_empty() {
+                add_unique_str(mut raw_terms, mut raw_seen, p)
+                let use_prefix = i == last_idx && p.len() >= 2u64
+                add_unique_str(mut fts_tokens, mut fts_seen, quote_fts_token(p, use_prefix))
+            }
+            i += 1u64
+        }
+        return
+    }
+    add_unique_str(mut fts_tokens, mut fts_seen, quote_fts_token(low, low.len() >= 2u64))
+}
+
+priv fn flush_query_han(
+    mut han_buf: Vec<u32>,
+    mut fts_tokens: Vec<str>,
+    mut fts_seen: Set<str>,
+    mut single_cjk: Vec<str>,
+    mut single_seen: Set<str>,
+    mut raw_terms: Vec<str>,
+    mut raw_seen: Set<str>,
+) {
+    let n = han_buf.len()
+    if n == 0u64 { return }
+    let full = std.text.Builder.new()
+    for cp in han_buf {
+        let _ = full.push_scalar(cp)
+    }
+    let full_str = full.finish()
+    add_unique_str(mut raw_terms, mut raw_seen, full_str)
+
+    if n == 1u64 {
+        add_unique_str(mut single_cjk, mut single_seen, full_str)
+    } else {
+        let i: u64 = 0u64
+        while i + 1u64 < n {
+            let bi = std.text.Builder.new()
+            let _ = bi.push_scalar(han_buf[i])
+            let _ = bi.push_scalar(han_buf[i + 1u64])
+            add_unique_str(mut fts_tokens, mut fts_seen, quote_fts_token(bi.finish(), false))
+            i += 1u64
+        }
+    }
+    han_buf.clear()
+}
+
+/// Tokenizes the interior of a balanced quoted phrase into an FTS5 phrase expression.
+priv fn tokenize_quoted_phrase(
+    inner: str,
+    mut fts_tokens: Vec<str>,
+    mut fts_seen: Set<str>,
+    mut single_cjk: Vec<str>,
+    mut single_seen: Set<str>,
+    mut raw_terms: Vec<str>,
+    mut raw_seen: Set<str>,
+) {
+    let trimmed = inner.trim()
+    if trimmed.is_empty() { return }
+    add_unique_str(mut raw_terms, mut raw_seen, std.text.ascii_lower_str(trimmed))
+
+    let phrase_words: Vec<str> = []
+    let ascii_buf = std.text.Builder.new()
+    let han_buf: Vec<u32> = []
+
+    let pos: u64 = 0u64
+    while pos < trimmed.len() {
+        let dec = std.text.decode_char(trimmed, pos)
+        if dec.len == 0u64 { break }
+        let cp: u32 = dec.c
+        if is_ascii_alnum_cp(cp) {
+            if !han_buf.is_empty() {
+                if han_buf.len() == 1u64 {
+                    let s1 = std.text.from_scalar(han_buf[0u64])
+                    add_unique_str(mut single_cjk, mut single_seen, s1)
+                } else {
+                    let i: u64 = 0u64
+                    while i + 1u64 < han_buf.len() {
+                        let bi = std.text.Builder.new()
+                        let _ = bi.push_scalar(han_buf[i])
+                        let _ = bi.push_scalar(han_buf[i + 1u64])
+                        phrase_words.push(bi.finish())
+                        i += 1u64
+                    }
+                }
+                han_buf.clear()
+            }
+            let _ = ascii_buf.push_scalar(cp)
+        } else if is_cjk_unified(cp) {
+            if !ascii_buf.is_empty() {
+                let raw_word = ascii_buf.to_str()
+                ascii_buf.clear()
+                let low = std.text.ascii_lower_str(raw_word)
+                phrase_words.push(low)
+            }
+            han_buf.push(cp)
+        } else {
+            if !ascii_buf.is_empty() {
+                let raw_word = ascii_buf.to_str()
+                ascii_buf.clear()
+                phrase_words.push(std.text.ascii_lower_str(raw_word))
+            }
+            if !han_buf.is_empty() {
+                if han_buf.len() == 1u64 {
+                    let s1 = std.text.from_scalar(han_buf[0u64])
+                    add_unique_str(mut single_cjk, mut single_seen, s1)
+                } else {
+                    let i: u64 = 0u64
+                    while i + 1u64 < han_buf.len() {
+                        let bi = std.text.Builder.new()
+                        let _ = bi.push_scalar(han_buf[i])
+                        let _ = bi.push_scalar(han_buf[i + 1u64])
+                        phrase_words.push(bi.finish())
+                        i += 1u64
+                    }
+                }
+                han_buf.clear()
+            }
+        }
+        pos += dec.len
+    }
+    if !ascii_buf.is_empty() {
+        phrase_words.push(std.text.ascii_lower_str(ascii_buf.to_str()))
+        ascii_buf.clear()
+    }
+    if !han_buf.is_empty() {
+        if han_buf.len() == 1u64 {
+            add_unique_str(mut single_cjk, mut single_seen, std.text.from_scalar(han_buf[0u64]))
+        } else {
+            let i: u64 = 0u64
+            while i + 1u64 < han_buf.len() {
+                let bi = std.text.Builder.new()
+                let _ = bi.push_scalar(han_buf[i])
+                let _ = bi.push_scalar(han_buf[i + 1u64])
+                phrase_words.push(bi.finish())
+                i += 1u64
+            }
+        }
+        han_buf.clear()
+    }
+
+    if !phrase_words.is_empty() {
+        let joined = std.text.join(phrase_words, " ")
+        add_unique_str(mut fts_tokens, mut fts_seen, quote_fts_token(joined, false))
+    }
+}
+
+/// Parses a user query into safe FTS5 MATCH tokens, 1-char CJK terms, and longest-first raw terms.
+pub fn parse_fts_query(query: str) -> ParsedFTSQuery {
+    let q = query.trim()
+    if q.is_empty() { return ParsedFTSQuery {} }
+
+    let raw_terms: Vec<str> = []
+    let raw_seen: Set<str> = Set.new()
+    let fts_tokens: Vec<str> = []
+    let fts_seen: Set<str> = Set.new()
+    let single_cjk: Vec<str> = []
+    let single_seen: Set<str> = Set.new()
+
+    // Collect whitespace-delimited raw terms (lowercased, stripping surrounding quotes).
+    let low_q = std.text.ascii_lower_str(q)
+    let ws_pos: u64 = 0u64
+    while ws_pos < low_q.len() {
+        while ws_pos < low_q.len() {
+            let b = low_q.byte(ws_pos)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                ws_pos += 1u64
+            } else {
+                break
+            }
+        }
+        let start = ws_pos
+        while ws_pos < low_q.len() {
+            let b = low_q.byte(ws_pos)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                break
+            }
+            ws_pos += 1u64
+        }
+        if ws_pos > start {
+            let field = low_q[start..ws_pos].clone()
+            let stripped = field.replace("\"", "")
+            if !stripped.is_empty() {
+                add_unique_str(mut raw_terms, mut raw_seen, stripped)
+            }
+        }
+    }
+
+    // Tokenize query, handling balanced `"quoted phrases"` cleanly without FTS5 syntax injection.
+    let ascii_buf = std.text.Builder.new()
+    let han_buf: Vec<u32> = []
+    let pos: u64 = 0u64
+    while pos < q.len() {
+        let b0 = q.byte(pos)
+        if b0 == 34u8 {
+            flush_query_ascii(mut ascii_buf, mut fts_tokens, mut fts_seen, mut raw_terms, mut raw_seen)
+            flush_query_han(mut han_buf, mut fts_tokens, mut fts_seen, mut single_cjk, mut single_seen, mut raw_terms, mut raw_seen)
+            let next_quote = q.find_from("\"", pos + 1u64) catch { NotFound => 0u64 }
+            if next_quote > pos {
+                let inner = q[pos + 1u64..next_quote]
+                tokenize_quoted_phrase(
+                    inner,
+                    mut fts_tokens,
+                    mut fts_seen,
+                    mut single_cjk,
+                    mut single_seen,
+                    mut raw_terms,
+                    mut raw_seen,
+                )
+                pos = next_quote + 1u64
+                continue
+            }
+            // Unmatched quote: ignore the quote character and continue parsing normally.
+            pos += 1u64
+            continue
+        }
+        let dec = std.text.decode_char(q, pos)
+        if dec.len == 0u64 { break }
+        let cp: u32 = dec.c
+        if is_ascii_alnum_cp(cp) {
+            flush_query_han(mut han_buf, mut fts_tokens, mut fts_seen, mut single_cjk, mut single_seen, mut raw_terms, mut raw_seen)
+            let _ = ascii_buf.push_scalar(cp)
+        } else if is_cjk_unified(cp) {
+            flush_query_ascii(mut ascii_buf, mut fts_tokens, mut fts_seen, mut raw_terms, mut raw_seen)
+            han_buf.push(cp)
+        } else {
+            flush_query_ascii(mut ascii_buf, mut fts_tokens, mut fts_seen, mut raw_terms, mut raw_seen)
+            flush_query_han(mut han_buf, mut fts_tokens, mut fts_seen, mut single_cjk, mut single_seen, mut raw_terms, mut raw_seen)
+        }
+        pos += dec.len
+    }
+    flush_query_ascii(mut ascii_buf, mut fts_tokens, mut fts_seen, mut raw_terms, mut raw_seen)
+    flush_query_han(mut han_buf, mut fts_tokens, mut fts_seen, mut single_cjk, mut single_seen, mut raw_terms, mut raw_seen)
+
+    // Sort raw_terms longest-first by char count (stable insertion sort; tiny list).
+    let ri: u64 = 1u64
+    while ri < raw_terms.len() {
+        let cur = raw_terms[ri].clone()
+        let cur_chars = std.text.char_count(cur)
+        let k = ri
+        while k > 0u64 && std.text.char_count(raw_terms[k - 1u64]) < cur_chars {
+            let prev = raw_terms[k - 1u64].clone()
+            raw_terms[k] = move prev
+            k -= 1u64
+        }
+        raw_terms[k] = move cur
+        ri += 1u64
+    }
+
+    let base_fts_expr = std.text.join(fts_tokens, " ")
+    let all_fts: Vec<str> = []
+    if !base_fts_expr.is_empty() {
+        all_fts.push(base_fts_expr.clone())
+    }
+    for sc in single_cjk {
+        if !sc.is_empty() {
+            all_fts.push(quote_fts_token(sc, true))
+        }
+    }
+    let fts_expr = std.text.join(all_fts, " ")
+
+    ParsedFTSQuery {
+        fts_expr
+        base_fts_expr
+        single_cjk_terms: single_cjk
+        raw_terms
+    }
+}
+
+/// Builds a safe SQLite FTS5 MATCH expression supporting multi-term AND, quoted phrases,
+/// CJK bigrams + 1-char CJK prefix, CamelCase splitting, and ASCII prefix `*` matching.
+pub fn build_fts_query(query: str) -> str {
+    parse_fts_query(query).fts_expr
+}
+
+/// Truncates `s` to at most `max_bytes` bytes on a valid UTF-8 character boundary.
+pub fn trim_utf8_prefix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    if max_bytes == 0u64 { return "" }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0u64..cut].clone()
+}
+
+/// Takes the trailing `max_bytes` bytes of `s` starting on a valid UTF-8 character boundary.
+pub fn trim_utf8_suffix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    if max_bytes == 0u64 { return "" }
+    let start = s.len() - max_bytes
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1u64
+    }
+    s[start..s.len()].clone()
+}
+
+/// Collapses whitespace and caps `s` to `max_bytes` by keeping head + `"\n...\n"` + tail.
+pub fn cap_head_tail(s: str, max_bytes: u64) -> str {
+    let clean = collapse_whitespace(s)
+    if clean.len() <= max_bytes { return clean }
+    if max_bytes <= 32u64 { return truncate_chars(clean, 200u64) }
+    let half = max_bytes / 2u64 - 16u64
+    let head = trim_utf8_prefix(clean, half)
+    let tail = trim_utf8_suffix(clean, half)
+    "$head\n...\n$tail"
+}
+
+/// Bounded text accumulator: lossless up to `limit` bytes; upon overflow keeps the
+/// opening ~limit/2 bytes plus a rolling tail of the most recent ~limit/2 bytes.
+pub struct HeadTailBuf {
+    pub limit: u64
+    pub turn_cap: u64
+    priv overflow: bool
+    priv head: std.text.Builder
+    priv tail_turns: Vec<str>
+    priv tail_bytes: u64
+}
+
+pub fn HeadTailBuf.new(limit: u64, turn_cap: u64) -> HeadTailBuf {
+    let lim = if limit == 0u64 { MAX_INDEXED_USER_BYTES } else { limit }
+    HeadTailBuf {
+        limit: lim
+        turn_cap
+        overflow: false
+        head: std.text.Builder.new()
+        tail_turns: []
+        tail_bytes: 0u64
+    }
+}
+
+pub fn HeadTailBuf.for_user() -> HeadTailBuf {
+    HeadTailBuf.new(MAX_INDEXED_USER_BYTES, MAX_SINGLE_USER_TURN_BYTES)
+}
+
+pub fn HeadTailBuf.for_agent() -> HeadTailBuf {
+    HeadTailBuf.new(MAX_INDEXED_AGENT_BYTES, MAX_SINGLE_AGENT_TURN_BYTES)
+}
+
+pub fn HeadTailBuf.is_empty(b: HeadTailBuf) -> bool {
+    b.head.is_empty() && b.tail_turns.is_empty()
+}
+
+priv fn HeadTailBuf.tail_limit(b: HeadTailBuf) -> u64 {
+    let used = b.head.len() + 5u64
+    if b.limit <= used + 64u64 { return 64u64 }
+    b.limit - used
+}
+
+priv fn HeadTailBuf.push_tail(mut b: HeadTailBuf, chunk: str) {
+    if chunk.is_empty() { return }
+    let tl = b.tail_limit()
+    if chunk.len() > tl {
+        let trimmed = trim_utf8_suffix(chunk, tl)
+        if trimmed.is_empty() { return }
+        b.tail_turns.clear()
+        b.tail_bytes = trimmed.len()
+        b.tail_turns.push(trimmed)
+        return
+    }
+    if !b.tail_turns.is_empty() {
+        b.tail_bytes += 1u64
+    }
+    let chunk_len = chunk.len()
+    b.tail_turns.push(chunk.clone())
+    b.tail_bytes += chunk_len
+
+    let drop_count: u64 = 0u64
+    let rem_turns = b.tail_turns.len()
+    while rem_turns > 1u64 && b.tail_bytes > tl {
+        let dropped_len = b.tail_turns[drop_count].len()
+        drop_count += 1u64
+        rem_turns -= 1u64
+        b.tail_bytes -= dropped_len + 1u64
+    }
+    if drop_count > 0u64 {
+        let kept: Vec<str> = Vec.with_capacity(rem_turns)
+        let idx = drop_count
+        while idx < b.tail_turns.len() {
+            kept.push(b.tail_turns[idx].clone())
+            idx += 1u64
+        }
+        b.tail_turns = kept
+    }
+    if b.tail_turns.len() == 1u64 && b.tail_bytes > tl {
+        let trimmed = trim_utf8_suffix(b.tail_turns[0u64], tl)
+        b.tail_bytes = trimmed.len()
+        b.tail_turns[0u64] = move trimmed
+    }
+}
+
+pub fn HeadTailBuf.add(mut b: HeadTailBuf, raw: str) {
+    let chunk = collapse_whitespace(raw)
+    if chunk.is_empty() { return }
+    if b.turn_cap > 0u64 && chunk.len() > b.turn_cap {
+        chunk = cap_head_tail(chunk, b.turn_cap)
+    }
+
+    if !b.overflow {
+        let need = if b.head.is_empty() { chunk.len() } else { chunk.len() + 1u64 }
+        if b.head.len() + need <= b.limit {
+            if !b.head.is_empty() {
+                b.head.push_byte(10u8)
+            }
+            b.head.push_str(chunk)
+            return
+        }
+
+        // Transition to head + rolling tail without dropping overflowed turns.
+        let prev = b.head.to_str()
+        let head_limit = if b.limit > 160u64 { b.limit / 2u64 - 16u64 } else { b.limit / 2u64 }
+        let kept_head = trim_utf8_prefix(prev, head_limit)
+        let spill = if kept_head.len() < prev.len() {
+            prev[kept_head.len()..prev.len()].trim()
+        } else {
+            ""
+        }
+        b.head.clear()
+        b.head.push_str(kept_head)
+        b.overflow = true
+        if !spill.is_empty() {
+            for ln in spill.lines() {
+                let t = ln.trim()
+                if !t.is_empty() {
+                    b.push_tail(t)
+                }
+            }
+        }
+        b.push_tail(chunk)
+        return
+    }
+
+    b.push_tail(chunk)
+}
+
+pub fn HeadTailBuf.to_str(b: HeadTailBuf) -> str {
+    if !b.overflow || b.tail_turns.is_empty() {
+        return b.head.to_str()
+    }
+    if b.head.is_empty() {
+        return std.text.join(b.tail_turns, "\n")
+    }
+    let out = std.text.Builder.new()
+    out.reserve(b.head.len() + 5u64 + b.tail_bytes)
+    out.push_str(b.head.to_str())
+    out.push_str("\n...\n")
+    let i: u64 = 0u64
+    while i < b.tail_turns.len() {
+        if i > 0u64 { out.push_byte(10u8) }
+        out.push_str(b.tail_turns[i])
+        i += 1u64
+    }
+    out.finish()
+}
+
+priv fn has_ascii_lower_letter(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if is_ascii_lower_byte(s.byte(i)) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Finds `lower_term` inside `text` case-insensitively (ASCII) or exact (UTF-8 / CJK)
+/// without allocating a lowercased copy of `text`.
+pub fn index_lower_term(text: str, lower_term: str) -> Option<u64> {
+    let n = lower_term.len()
+    if n == 0u64 { return .Some(0u64) }
+    if text.len() < n { return .None }
+    if !has_ascii_lower_letter(lower_term) {
+        return match (try text.find(lower_term)) {
+            .Ok(ix) => .Some(ix)
+            .Err(_) => .None
+        }
+    }
+    let c0 = lower_term.byte(0u64)
+    let has_upper0 = is_ascii_lower_byte(c0)
+    let u0 = if has_upper0 { c0 - 32u8 } else { c0 }
+    let limit = text.len() - n
+    let i: u64 = 0u64
+    while i <= limit {
+        let b = text.byte(i)
+        if b != c0 && (!has_upper0 || b != u0) {
+            i += 1u64
+            continue
+        }
+        let matched = true
+        let j: u64 = 1u64
+        while j < n {
+            let tb = std.text.ascii_lower(text.byte(i + j))
+            if tb != lower_term.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn contains_lower_term(text: str, lower_term: str) -> bool {
+    index_lower_term(text, lower_term).is_some()
+}
+
+/// Finds the earliest byte index in `text` matching any non-empty term in `terms`.
+pub fn find_earliest_term_byte(text: str, terms: [str]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for t in terms {
+        if t.is_empty() { continue }
+        if index_lower_term(text, t) is .Some(pos) {
+            match best {
+                .None => best = .Some(pos)
+                .Some(b) => if pos < b { best = .Some(pos) }
+            }
+        }
+    }
+    best
+}
+
+/// Extracts a compact UTF-8-safe snippet window centered around `byte_idx`.
+pub fn extract_snippet_window(text: str, byte_idx: u64, max_chars: u64) -> str {
+    if text.is_empty() || max_chars == 0u64 { return "" }
+    if byte_idx >= text.len() {
+        return truncate_chars(collapse_whitespace(text), max_chars)
+    }
+    let start_byte = text.floor_char_boundary(byte_idx)
+    let back: u64 = 0u64
+    while back < 14u64 && start_byte > 0u64 {
+        start_byte = std.text.char_start_before(text, start_byte)
+        back += 1u64
+    }
+    let prefix_dots = start_byte > 0u64
+
+    let end_byte = start_byte
+    let fwd: u64 = 0u64
+    while fwd < max_chars && end_byte < text.len() {
+        let dec = std.text.decode_char(text, end_byte)
+        if dec.len == 0u64 { break }
+        end_byte += dec.len
+        fwd += 1u64
+    }
+
+    let snip = collapse_whitespace(text[start_byte..end_byte])
+    if snip.is_empty() { return "" }
+    let out = if prefix_dots { "…$snip" } else { snip }
+    if end_byte < text.len() { "$out…" } else { out }
+}
+
+/// Finds the best matching span in `text` for `query` and returns a compact excerpt.
+pub fn build_match_snippet(text: str, query: str, max_chars: u64) -> str {
+    if text.is_empty() || max_chars == 0u64 { return "" }
+    let parsed = parse_fts_query(query)
+    if find_earliest_term_byte(text, parsed.raw_terms.view_of()) is .Some(idx) {
+        return extract_snippet_window(text, idx, max_chars)
+    }
+    truncate_chars(collapse_whitespace(text), max_chars)
+}
+
+/// Grouped text fields of a search hit for prioritized snippet extraction.
+pub struct HitSnippetFields {
+    pub user_raw: str = ""
+    pub agent_raw: str = ""
+    pub title: str = ""
+    pub meta: str = ""
+}
+
+/// Chooses the highest-priority matched field (`"user"` > `"agent"` > `"title"` > `"meta"`)
+/// and extracts a compact snippet window around the earliest matching term.
+pub fn build_hit_snippet(
+    fields: HitSnippetFields,
+    raw_terms: [str],
+    max_chars: u64,
+) -> (str, str) {
+    if !fields.user_raw.trim().is_empty() {
+        if find_earliest_term_byte(fields.user_raw, raw_terms) is .Some(idx) {
+            return ("user", extract_snippet_window(fields.user_raw, idx, max_chars))
+        }
+    }
+    if !fields.agent_raw.trim().is_empty() {
+        if find_earliest_term_byte(fields.agent_raw, raw_terms) is .Some(idx) {
+            return ("agent", extract_snippet_window(fields.agent_raw, idx, max_chars))
+        }
+    }
+    if !fields.title.trim().is_empty() {
+        if find_earliest_term_byte(fields.title, raw_terms) is .Some(idx) {
+            return ("title", extract_snippet_window(fields.title, idx, max_chars))
+        }
+    }
+    if !fields.meta.trim().is_empty() {
+        if find_earliest_term_byte(fields.meta, raw_terms) is .Some(idx) {
+            return ("meta", extract_snippet_window(fields.meta, idx, max_chars))
+        }
+    }
+    let u = collapse_whitespace(fields.user_raw)
+    if !u.is_empty() {
+        return ("user", truncate_chars(u, max_chars))
+    }
+    ("", "")
+}
