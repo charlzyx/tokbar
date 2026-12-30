@@ -1,8 +1,1659 @@
-/// On-demand session preview loader — owned and completed by search-engine worker.
+/// On-demand conversational preview loader and bounded streaming body extractors
+/// across all 15 supported local AI coding agents.
 namespace tokbar
 
+priv const STREAM_READ_CHUNK_BYTES: u64 = 65_536u64
+priv const STREAM_MAX_LINE_BYTES: u64 = 16_777_216u64
+priv const MAX_JSON_FILE_BYTES: u64 = 16_777_216u64
+priv const ZSTD_MAX_DECODE_WINDOW: u64 = 8_388_608u64
+priv const ZSTD_MAX_DECODE_OUT: u64 = 536_870_912u64
+
+fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0u64 { return true }
+    if hay.len < needle.len { return false }
+    std.bytes.find(hay, 0u64, hay.len, needle) < hay.len
+}
+
+fn hash64_str(s: str) -> u64 {
+    let h = std.hash.Xxh64.new(0u64)
+    let raw = std.bytes.of_str(s)
+    h.update(raw.view_of())
+    h.finish()
+}
+
+fn path_parent_opt(p: str) -> Option<str> {
+    (try std.path.parent(p)).ok()
+}
+
+priv fn json_kind_opt(c: std.json.Cursor) -> Option<std.json.Kind> {
+    (try c.kind()).ok()
+}
+
+priv fn json_as_str_opt(c: std.json.Cursor) -> Option<str> {
+    (try c.as_str()).ok()
+}
+
+priv fn json_as_i64_opt(c: std.json.Cursor) -> Option<i64> {
+    (try c.as_i64()).ok()
+}
+
+priv fn json_str_or(c: std.json.Cursor, key: str, fallback: str) -> str {
+    match (try c.str_or(key, fallback)).ok() {
+        .Some(v) => v
+        .None => fallback.clone()
+    }
+}
+
+priv fn json_i64_or(c: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    match (try c.i64_or(key, fallback)).ok() {
+        .Some(v) => v
+        .None => fallback
+    }
+}
+
+priv fn json_bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    match (try c.bool_or(key, fallback)).ok() {
+        .Some(v) => v
+        .None => fallback
+    }
+}
+
+priv fn json_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    match (try c.opt_field(key)).ok() {
+        .Some(opt_c) => opt_c
+        .None => .None
+    }
+}
+
+priv fn json_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    match (try c.next_elem()).ok() {
+        .Some(opt_c) => opt_c
+        .None => .None
+    }
+}
+
+fn owned_val_to_str(v: view bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(b) => std.text.from_utf8_lossy(b.view_of())
+        .Int(n) => std.text.show(n)
+        .Real(f) => std.text.show(f)
+        _ => ""
+    }
+}
+
+fn owned_val_to_i64(v: view bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(n) => n
+        .Real(f) => f.to_i64()
+        .Text(b) => {
+            let s = std.text.from_utf8_lossy(b.view_of())
+            match (try std.text.parse_i64(s.trim())).ok() {
+                .Some(n) => n
+                .None => 0
+            }
+        }
+        _ => 0
+    }
+}
+
+fn owned_val_to_f64(v: view bsqlite.OwnedVal) -> f64 {
+    match v {
+        .Real(f) => f
+        .Int(n) => n.to_f64()
+        _ => 0.0
+    }
+}
+
+fn owned_val_to_blob(v: view bsqlite.OwnedVal) -> Vec<u8> {
+    match v {
+        .Blob(b) => b.clone()
+        .Text(b) => b.clone()
+        _ => []
+    }
+}
+
+fn row_str(row: view bsqlite.OutRow, col: u64) -> str {
+    match row.vals.get_view(col) {
+        .Some(v) => owned_val_to_str(v)
+        .None => ""
+    }
+}
+
+fn row_i64(row: view bsqlite.OutRow, col: u64) -> i64 {
+    match row.vals.get_view(col) {
+        .Some(v) => owned_val_to_i64(v)
+        .None => 0
+    }
+}
+
+fn row_f64(row: view bsqlite.OutRow, col: u64) -> f64 {
+    match row.vals.get_view(col) {
+        .Some(v) => owned_val_to_f64(v)
+        .None => 0.0
+    }
+}
+
+fn row_blob(row: view bsqlite.OutRow, col: u64) -> Vec<u8> {
+    match row.vals.get_view(col) {
+        .Some(v) => owned_val_to_blob(v)
+        .None => []
+    }
+}
+
+fn stat_plain_file(path: str) -> Option<(i64, i64)> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    match (try std.sys.Fs.stat(path)).ok() {
+        .Some(st) => {
+            if st.kind is .Dir { return .None }
+            .Some((st.modified.ns, st.len.to_i64()))
+        }
+        .None => .None
+    }
+}
+
+fn stat_db_stamp(db_path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let .Some((mt, sz)) = stat_plain_file(db_path) else { return .None }
+    let wal_mt = 0
+    let wal_sz = 0
+    if stat_plain_file("$db_path-wal") is .Some((wm, ws)) {
+        wal_mt = wm
+        wal_sz = ws
+    }
+    .Some(FileStamp {
+        mtime_nano: mt
+        size: sz
+        wal_mtime_nano: wal_mt
+        wal_size: wal_sz
+    })
+}
+
+/// Strips `<external_system_instructions>...</external_system_instructions>` blocks from Agy user turns.
+pub fn clean_agy_user_body(s: str) -> str {
+    let cur = s.clone()
+    let open_tag = "<external_system_instructions>"
+    let close_tag = "</external_system_instructions>"
+    while true {
+        let .Some(start) = (try cur.find(open_tag)).ok() else { break }
+        let .Some(end_pos) = (try cur.find_from(close_tag, start)).ok() else {
+            cur = cur[0u64..start].clone()
+            break
+        }
+        let before = cur[0u64..start]
+        let after = cur[end_pos + close_tag.len()..cur.len()]
+        cur = "$before\n$after"
+    }
+    cur.trim()
+}
+
+/// Unwraps `<USER_REQUEST>...</USER_REQUEST>` and strips `<ADDITIONAL_METADATA>` from live Agy transcripts.
+pub fn unwrap_agy_user_request(content: str) -> str {
+    let cleaned = clean_agy_user_body(content)
+    let open_req = "<USER_REQUEST>"
+    let close_req = "</USER_REQUEST>"
+    if (try cleaned.find(open_req)).ok() is .Some(start) {
+        let body_start = start + open_req.len()
+        if (try cleaned.find_from(close_req, body_start)).ok() is .Some(end_pos) {
+            return cleaned[body_start..end_pos].trim()
+        }
+        return cleaned[body_start..cleaned.len()].trim()
+    }
+    if (try cleaned.find("<ADDITIONAL_METADATA>")).ok() is .Some(meta_idx) {
+        return cleaned[0u64..meta_idx].trim()
+    }
+    cleaned.trim()
+}
+
+/// Computes `<agy_parent>/brain/<session_id>/.system_generated/logs/transcript.jsonl`.
+pub fn agy_transcript_path(source_path: str, session_id: str) -> str {
+    if source_path.is_empty() || session_id.is_empty() { return "" }
+    let .Some(conv_dir) = path_parent_opt(source_path) else { return "" }
+    let .Some(app_dir) = path_parent_opt(conv_dir) else { return "" }
+    if app_dir.is_empty() || app_dir == "." || app_dir == "/" { return "" }
+    "$app_dir/brain/$session_id/.system_generated/logs/transcript.jsonl"
+}
+
+/// Returns true for Codex synthetic system prompt preambles that should be excluded from search/preview.
+pub fn is_codex_system_preamble(txt: str) -> bool {
+    txt.starts_with("# AGENTS.md instructions")
+        || txt.starts_with("<environment_context>")
+        || txt.starts_with("<permissions instructions>")
+        || txt.starts_with("<INSTRUCTIONS>")
+        || txt.starts_with("<user_instructions>")
+        || txt.starts_with("<collaboration_mode>")
+        || txt.starts_with("<skills_instructions>")
+        || txt.starts_with("<turn_aborted>")
+}
+
+priv fn strip_cursor_user_tags(s: str) -> str {
+    let open_q = "<user_query>"
+    let close_q = "</user_query>"
+    if (try s.find(open_q)).ok() is .Some(idx) {
+        let body_start = idx + open_q.len()
+        if (try s.find_from(close_q, body_start)).ok() is .Some(end_pos) {
+            return s[body_start..end_pos].trim()
+        }
+        return s[body_start..s.len()].trim()
+    }
+    let open_i = "<user_info>"
+    let close_i = "</user_info>"
+    if s.starts_with(open_i) {
+        if (try s.find(close_i)).ok() is .Some(end_pos) {
+            return s[end_pos + close_i.len()..s.len()].trim()
+        }
+        return ""
+    }
+    s.trim()
+}
+
+/// Extracts text from a JSON `content` value (either a plain string or an array of `{type, text}` blocks).
+priv fn extract_content_text_cursor(c: std.json.Cursor) -> str {
+    let .Some(k) = json_kind_opt(c) else { return "" }
+    match k {
+        .Str => {
+            let .Some(s) = json_as_str_opt(c) else { return "" }
+            s.trim()
+        }
+        .Array => {
+            let arr = c
+            let out = std.text.Builder.new()
+            while true {
+                let .Some(el) = json_next_elem(mut arr) else { break }
+                if !(json_kind_opt(el) is .Some(.Object)) { continue }
+                let typ = json_str_or(el, "type", "")
+                if typ.is_empty() || typ == "text" || typ == "input_text" || typ == "output_text" {
+                    let trimmed = json_str_or(el, "text", "").trim()
+                    if !trimmed.is_empty() {
+                        if !out.is_empty() { out.push_byte(10u8) }
+                        out.push_str(trimmed)
+                    }
+                }
+            }
+            out.finish()
+        }
+        _ => ""
+    }
+}
+
+/// Streams a regular file line-by-line in 64 KiB chunks with bounded memory.
+/// Returns early when `on_line` returns `false`. Lines exceeding 16 MiB are safely skipped.
+fn stream_file_lines(path: str, on_line: |[u8]| -> bool from { on_line }) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let .Ok(fd) = (try std.sys.Fs.open(path, .Read)) else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let chunk = std.bytes.Bytes.with_capacity(STREAM_READ_CHUNK_BYTES)
+    let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let skip_long = false
+    let offset: u64 = 0u64
+    let keep_going = true
+
+    while keep_going {
+        chunk.clear()
+        let .Some(n) = (try std.sys.Fs.read_at(fd, offset, STREAM_READ_CHUNK_BYTES, mut chunk)).ok() else { break }
+        if n == 0u64 { break }
+        offset += n
+
+        let data = chunk.view_of()
+        let pos: u64 = 0u64
+        while pos < data.len && keep_going {
+            let nl = std.bytes.find_byte(data, pos, data.len, 10u8)
+            if nl < data.len {
+                if !skip_long {
+                    let piece_len = nl - pos
+                    if line_buf.len() + piece_len <= STREAM_MAX_LINE_BYTES {
+                        if line_buf.is_empty() {
+                            keep_going = on_line(data[pos..nl])
+                        } else {
+                            line_buf.push_bytes(data[pos..nl])
+                            keep_going = on_line(line_buf.view_of())
+                            line_buf.clear()
+                        }
+                    } else {
+                        line_buf.clear()
+                    }
+                } else {
+                    skip_long = false
+                    line_buf.clear()
+                }
+                pos = nl + 1u64
+            } else {
+                if !skip_long {
+                    let rem = data.len - pos
+                    if line_buf.len() + rem <= STREAM_MAX_LINE_BYTES {
+                        line_buf.push_bytes(data[pos..data.len])
+                    } else {
+                        line_buf.clear()
+                        skip_long = true
+                    }
+                }
+                pos = data.len
+            }
+        }
+    }
+
+    if keep_going && !skip_long && !line_buf.is_empty() {
+        let _ = on_line(line_buf.view_of())
+    }
+}
+
+/// Streams a Zstandard-compressed `.zst` file line-by-line with bounded window memory.
+fn stream_zstd_lines(path: str, on_line: |[u8]| -> bool from { on_line }) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let .Ok(fd) = (try std.sys.Fs.open(path, .Read)) else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let opts = std.compress.zstd.DecodeOptions.strict_window(ZSTD_MAX_DECODE_OUT, ZSTD_MAX_DECODE_WINDOW)
+    let dec = std.compress.zstd.Decoder.with_options(opts)
+    let comp_buf = std.bytes.Bytes.with_capacity(STREAM_READ_CHUNK_BYTES)
+    let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let skip_long = false
+    let keep_going = true
+    let offset: u64 = 0u64
+
+    while keep_going {
+        comp_buf.clear()
+        let .Some(n) = (try std.sys.Fs.read_at(fd, offset, STREAM_READ_CHUNK_BYTES, mut comp_buf)).ok() else { break }
+        if n == 0u64 { break }
+        offset += n
+
+        let feed = comp_buf.view_of()
+        let feed_pos: u64 = 0u64
+        while feed_pos < feed.len && keep_going {
+            let drain_res = try {
+                dec.drain_with(feed[feed_pos..feed.len], STREAM_READ_CHUNK_BYTES) { plain =>
+                    let pos: u64 = 0u64
+                    while pos < plain.len && keep_going {
+                        let nl = std.bytes.find_byte(plain, pos, plain.len, 10u8)
+                        if nl < plain.len {
+                            if !skip_long {
+                                let piece_len = nl - pos
+                                if line_buf.len() + piece_len <= STREAM_MAX_LINE_BYTES {
+                                    if line_buf.is_empty() {
+                                        keep_going = on_line(plain[pos..nl])
+                                    } else {
+                                        line_buf.push_bytes(plain[pos..nl])
+                                        keep_going = on_line(line_buf.view_of())
+                                        line_buf.clear()
+                                    }
+                                } else {
+                                    line_buf.clear()
+                                }
+                            } else {
+                                skip_long = false
+                                line_buf.clear()
+                            }
+                            pos = nl + 1u64
+                        } else {
+                            if !skip_long {
+                                let rem = plain.len - pos
+                                if line_buf.len() + rem <= STREAM_MAX_LINE_BYTES {
+                                    line_buf.push_bytes(plain[pos..plain.len])
+                                } else {
+                                    line_buf.clear()
+                                    skip_long = true
+                                }
+                            }
+                            pos = plain.len
+                        }
+                    }
+                }?
+            }
+            match drain_res {
+                .Ok((consumed, produced)) => {
+                    feed_pos += consumed
+                    if consumed == 0u64 && produced == 0u64 { break }
+                }
+                .Err(_) => {
+                    keep_going = false
+                    break
+                }
+            }
+        }
+    }
+
+    if keep_going {
+        let fin_res = try {
+            dec.finish_with { plain =>
+                let pos: u64 = 0u64
+                while pos < plain.len && keep_going {
+                    let nl = std.bytes.find_byte(plain, pos, plain.len, 10u8)
+                    if nl < plain.len {
+                        if !skip_long {
+                            let piece_len = nl - pos
+                            if line_buf.len() + piece_len <= STREAM_MAX_LINE_BYTES {
+                                if line_buf.is_empty() {
+                                    keep_going = on_line(plain[pos..nl])
+                                } else {
+                                    line_buf.push_bytes(plain[pos..nl])
+                                    keep_going = on_line(line_buf.view_of())
+                                    line_buf.clear()
+                                }
+                            } else {
+                                line_buf.clear()
+                            }
+                        } else {
+                            skip_long = false
+                            line_buf.clear()
+                        }
+                        pos = nl + 1u64
+                    } else {
+                        if !skip_long {
+                            let rem = plain.len - pos
+                            if line_buf.len() + rem <= STREAM_MAX_LINE_BYTES {
+                                line_buf.push_bytes(plain[pos..plain.len])
+                            } else {
+                                line_buf.clear()
+                                skip_long = true
+                            }
+                        }
+                        pos = plain.len
+                    }
+                }
+            }?
+        }
+        if fin_res is .Ok(_) && keep_going && !skip_long && !line_buf.is_empty() {
+            let tail_copy = line_buf.view_of().to_vec()
+            let _ = on_line(tail_copy.view_of())
+        }
+    }
+}
+
+priv fn read_file_bounded_bytes(path: str, max_bytes: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    (try std.sys.Fs.read_regular_bounded(path, max_bytes)).ok()
+}
+
+/// Column mapping for querying Antigravity `conversations_fts_content` (or fallback `conversations_fts`).
+struct AgyFTSLayout {
+    table: str = ""
+    conv_col: str = ""
+    chunk_col: str = ""
+    step_col: str = ""
+    user_col: str = ""
+    agent_col: str = ""
+    has_chunk: bool = false
+    has_step: bool = false
+}
+
+fn detect_agy_fts_layout(mut db: bsqlite.Database) -> Option<AgyFTSLayout> needs { std.sys.Fs } {
+    // Prefer the regular shadow table `conversations_fts_content` so bsqlite never hits
+    // unsupported FTS5 `prefix = '1 2 3'` / `UNINDEXED` virtual table DDL.
+    if (try db.query("PRAGMA table_info(conversations_fts_content)")).ok() is .Some(ti) {
+        let cols: Set<str> = Set.new()
+        let i: u64 = 0u64
+        while i < ti.len() {
+            if ti.get(i) is .Some(r) {
+                let name = std.text.ascii_lower_str(row_str(r, 1u64))
+                if !name.is_empty() { let _ = cols.insert(name) }
+            }
+            i += 1u64
+        }
+        if cols.contains("c14") {
+            return .Some(AgyFTSLayout {
+                table: "conversations_fts_content"
+                conv_col: "c0"
+                chunk_col: "c1"
+                step_col: "c3"
+                user_col: "c13"
+                agent_col: "c14"
+                has_chunk: true
+                has_step: true
+            })
+        }
+        if cols.contains("c4") {
+            return .Some(AgyFTSLayout {
+                table: "conversations_fts_content"
+                conv_col: "c0"
+                chunk_col: "c1"
+                step_col: "c2"
+                user_col: "c3"
+                agent_col: "c4"
+                has_chunk: true
+                has_step: true
+            })
+        }
+        if cols.contains("c3") {
+            return .Some(AgyFTSLayout {
+                table: "conversations_fts_content"
+                conv_col: "c0"
+                chunk_col: "c1"
+                step_col: ""
+                user_col: "c2"
+                agent_col: "c3"
+                has_chunk: true
+                has_step: false
+            })
+        }
+        if cols.contains("c2") {
+            return .Some(AgyFTSLayout {
+                table: "conversations_fts_content"
+                conv_col: "c0"
+                chunk_col: ""
+                step_col: ""
+                user_col: "c1"
+                agent_col: "c2"
+                has_chunk: false
+                has_step: false
+            })
+        }
+    }
+
+    if (try db.query("PRAGMA table_info(conversations_fts)")).ok() is .Some(ti2) {
+        let cols2: Set<str> = Set.new()
+        let i: u64 = 0u64
+        while i < ti2.len() {
+            if ti2.get(i) is .Some(r) {
+                let name = std.text.ascii_lower_str(row_str(r, 1u64))
+                if !name.is_empty() { let _ = cols2.insert(name) }
+            }
+            i += 1u64
+        }
+        if cols2.contains("conversation_id") && cols2.contains("user_body") && cols2.contains("agent_body") {
+            let hc = cols2.contains("chunk_index")
+            let hs = hc && cols2.contains("chunk_last_step")
+            return .Some(AgyFTSLayout {
+                table: "conversations_fts"
+                conv_col: "conversation_id"
+                chunk_col: if hc { "chunk_index" } else { "" }
+                step_col: if hs { "chunk_last_step" } else { "" }
+                user_col: "user_body"
+                agent_col: "agent_body"
+                has_chunk: hc
+                has_step: hs
+            })
+        }
+    }
+    .None
+}
+
+// ============================= BODY EXTRACTORS =============================
+
+/// Extracts user & agent bodies from a live Antigravity `transcript.jsonl`.
+pub fn extract_agy_transcript_bodies(path: str) -> (str, str) needs { std.sys.Fs } {
+    if path.is_empty() { return ("", "") }
+    let user_b = HeadTailBuf.for_user()
+    let agent_b = HeadTailBuf.for_agent()
+
+    let user_tag = b"\"USER_INPUT\""
+    let planner_tag = b"\"PLANNER_RESPONSE\""
+    let content_tag = b"\"content\""
+
+    stream_file_lines(path) { line =>
+        if line.len > 0u64 {
+            let is_user = bytes_contains(line, user_tag)
+            let is_planner = !is_user && bytes_contains(line, planner_tag) && bytes_contains(line, content_tag)
+            if is_user || is_planner {
+                let cur = std.json.Cursor.new(line)
+                let typ = json_str_or(cur, "type", "")
+                let content = json_str_or(cur, "content", "")
+                if !content.is_empty() {
+                    if typ == "USER_INPUT" {
+                        let u = unwrap_agy_user_request(content)
+                        if !u.is_empty() { user_b.add(u) }
+                    } else if typ == "PLANNER_RESPONSE" {
+                        agent_b.add(content)
+                    }
+                }
+            }
+        }
+        true
+    }
+    (user_b.to_str(), agent_b.to_str())
+}
+
+pub fn extract_pi_bodies(path: str) -> (str, str) needs { std.sys.Fs } {
+    if path.is_empty() { return ("", "") }
+    let user_b = HeadTailBuf.for_user()
+    let agent_b = HeadTailBuf.for_agent()
+    let msg_tag = b"\"message\""
+    let user_tag = b"\"user\""
+    let asst_tag = b"\"assistant\""
+
+    stream_file_lines(path) { line =>
+        if line.len > 0u64 && bytes_contains(line, msg_tag) && (bytes_contains(line, user_tag) || bytes_contains(line, asst_tag)) {
+            let cur = std.json.Cursor.new(line)
+            if json_str_or(cur, "type", "") == "message" {
+                if json_opt_field(cur, "message") is .Some(msg) {
+                    let role = json_str_or(msg, "role", "")
+                    if role == "user" || role == "assistant" {
+                        if json_opt_field(msg, "content") is .Some(cont) {
+                            let txt = extract_content_text_cursor(cont)
+                            if role == "user" { user_b.add(txt) } else { agent_b.add(txt) }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+    (user_b.to_str(), agent_b.to_str())
+}
+
+pub fn extract_claude_bodies(path: str) -> (str, str) needs { std.sys.Fs } {
+    if path.is_empty() { return ("", "") }
+    let user_b = HeadTailBuf.for_user()
+    let agent_b = HeadTailBuf.for_agent()
+    let msg_tag = b"\"message\""
+    let user_tag = b"\"user\""
+    let asst_tag = b"\"assistant\""
+    let sidechain_true = b"\"isSidechain\":true"
+    let meta_true = b"\"isMeta\":true"
+
+    stream_file_lines(path) { line =>
+        if line.len > 0u64
+            && bytes_contains(line, msg_tag)
+            && (bytes_contains(line, user_tag) || bytes_contains(line, asst_tag))
+            && !bytes_contains(line, sidechain_true)
+            && !bytes_contains(line, meta_true)
+        {
+            let cur = std.json.Cursor.new(line)
+            let is_meta = json_bool_or(cur, "isMeta", false)
+            let is_side = json_bool_or(cur, "isSidechain", false)
+            let typ = json_str_or(cur, "type", "")
+            if !is_meta && !is_side && (typ == "user" || typ == "assistant") {
+                if json_opt_field(cur, "message") is .Some(msg) {
+                    if json_opt_field(msg, "content") is .Some(cont) {
+                        let txt = extract_content_text_cursor(cont)
+                        if typ == "user" { user_b.add(txt) } else { agent_b.add(txt) }
+                    }
+                }
+            }
+        }
+        true
+    }
+    (user_b.to_str(), agent_b.to_str())
+}
+
+priv fn codex_add_unique(mut buf: HeadTailBuf, mut seen: Set<u64>, raw: str) {
+    let norm = collapse_whitespace(raw)
+    if norm.is_empty() || is_codex_system_preamble(norm) { return }
+    let h = hash64_str(norm)
+    if seen.insert(h) {
+        buf.add(norm)
+    }
+}
+
+priv fn codex_process_body_line(
+    line: [u8],
+    mut user_b: HeadTailBuf,
+    mut agent_b: HeadTailBuf,
+    mut seen_user: Set<u64>,
+    mut seen_agent: Set<u64>,
+) {
+    let user_msg_tag = b"\"user_message\""
+    let agent_msg_tag = b"\"agent_message\""
+    let resp_item_tag = b"\"response_item\""
+    let msg_type_tag = b"\"message\""
+    if line.len == 0u64 { return }
+    if !(bytes_contains(line, user_msg_tag)
+        || bytes_contains(line, agent_msg_tag)
+        || (bytes_contains(line, resp_item_tag) && bytes_contains(line, msg_type_tag)))
+    {
+        return
+    }
+    let cur = std.json.Cursor.new(line)
+    let typ = json_str_or(cur, "type", "")
+    let .Some(pl) = json_opt_field(cur, "payload") else { return }
+    let ptype = json_str_or(pl, "type", "")
+    if typ == "event_msg" && ptype == "user_message" {
+        codex_add_unique(mut user_b, mut seen_user, json_str_or(pl, "message", ""))
+    } else if typ == "event_msg" && ptype == "agent_message" {
+        codex_add_unique(mut agent_b, mut seen_agent, json_str_or(pl, "message", ""))
+    } else if typ == "response_item" && ptype == "message" {
+        let role = json_str_or(pl, "role", "")
+        if role == "user" || role == "assistant" {
+            if json_opt_field(pl, "content") is .Some(cont) {
+                let txt = extract_content_text_cursor(cont)
+                if role == "user" {
+                    codex_add_unique(mut user_b, mut seen_user, txt)
+                } else {
+                    codex_add_unique(mut agent_b, mut seen_agent, txt)
+                }
+            }
+        }
+    }
+}
+
+pub fn extract_codex_bodies(path: str) -> (str, str) needs { std.sys.Fs } {
+    if path.is_empty() { return ("", "") }
+    let user_b = HeadTailBuf.for_user()
+    let agent_b = HeadTailBuf.for_agent()
+    let seen_user: Set<u64> = Set.new()
+    let seen_agent: Set<u64> = Set.new()
+
+    if path.ends_with(".zst") {
+        stream_zstd_lines(path) { line =>
+            codex_process_body_line(line, mut user_b, mut agent_b, mut seen_user, mut seen_agent)
+            true
+        }
+    } else {
+        stream_file_lines(path) { line =>
+            codex_process_body_line(line, mut user_b, mut agent_b, mut seen_user, mut seen_agent)
+            true
+        }
+    }
+    (user_b.to_str(), agent_b.to_str())
+}
+
+pub fn extract_opencode_bodies(db_path: str, session_id: str) -> (str, str) needs { std.sys.Fs } {
+    if db_path.is_empty() || session_id.is_empty() { return ("", "") }
+    let .Ok(db) = (try bsqlite.Database.open(db_path)) else { return ("", "") }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(2000))
+
+    let user_b = HeadTailBuf.for_user()
+    let agent_b = HeadTailBuf.for_agent()
+
+    let sql1 = "SELECT m.type, p.data FROM session_message m JOIN session_part p ON p.message_id = m.id WHERE m.session_id = ?1 AND p.type = 'text' ORDER BY m.time_created ASC, p.ordinal ASC"
+    if (try db.query_params(sql1, [bsqlite.OwnedVal.text(session_id)])).ok() is .Some(rows) {
+        let i: u64 = 0u64
+        while i < rows.len() {
+            if rows.get(i) is .Some(r) {
+                let role = row_str(r, 0u64)
+                let data_b = std.bytes.of_str(row_str(r, 1u64))
+                let cur = std.json.Cursor.new(data_b.view_of())
+                let txt = json_str_or(cur, "text", "")
+                if role == "user" {
+                    user_b.add(txt)
+                } else if role == "assistant" {
+                    agent_b.add(txt)
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    // Fallback for OpenCode session_v2 records where message text lives directly on session_message.data.
+    let need_user = user_b.is_empty()
+    let need_agent = agent_b.is_empty()
+    if need_user || need_agent {
+        let sql2 = "SELECT type, data FROM session_message WHERE session_id = ?1 AND type IN ('user', 'assistant') ORDER BY time_created ASC"
+        if (try db.query_params(sql2, [bsqlite.OwnedVal.text(session_id)])).ok() is .Some(rows2) {
+            let i: u64 = 0u64
+            while i < rows2.len() {
+                if rows2.get(i) is .Some(r) {
+                    let role = row_str(r, 0u64)
+                    let data_b = std.bytes.of_str(row_str(r, 1u64))
+                    let cur = std.json.Cursor.new(data_b.view_of())
+                    let trimmed = json_str_or(cur, "text", "").trim()
+                    if trimmed.is_empty() {
+                        if json_opt_field(cur, "content") is .Some(cont) {
+                            trimmed = extract_content_text_cursor(cont)
+                        }
+                    }
+                    if !trimmed.is_empty() {
+                        if role == "user" && need_user {
+                            user_b.add(trimmed)
+                        } else if role == "assistant" && need_agent {
+                            agent_b.add(trimmed)
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    (user_b.to_str(), agent_b.to_str())
+}
+
+priv fn extract_cursor_store_bodies(db_path: str) -> (str, str) needs { std.sys.Fs } {
+    let .Ok(db) = (try bsqlite.Database.open(db_path)) else { return ("", "") }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(2000))
+
+    let user_b = HeadTailBuf.for_user()
+    let agent_b = HeadTailBuf.for_agent()
+
+    if (try db.query("SELECT data FROM blobs")).ok() is .Some(rows) {
+        let i: u64 = 0u64
+        while i < rows.len() {
+            if rows.get(i) is .Some(r) {
+                let raw = row_blob(r, 0u64)
+                let cur = std.json.Cursor.new(raw.view_of())
+                if json_kind_opt(cur) is .Some(.Object) {
+                    let role = json_str_or(cur, "role", "")
+                    if role == "user" || role == "assistant" {
+                        if json_opt_field(cur, "content") is .Some(cont) {
+                            let txt = extract_content_text_cursor(cont)
+                            if role == "user" {
+                                user_b.add(strip_cursor_user_tags(txt))
+                            } else {
+                                agent_b.add(txt)
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    (user_b.to_str(), agent_b.to_str())
+}
+
+pub fn extract_cursor_bodies(db_path: str, session_id: str) -> (str, str) needs { std.sys.Fs } {
+    if db_path.is_empty() { return ("", "") }
+    if db_path.ends_with("store.db") {
+        return extract_cursor_store_bodies(db_path)
+    }
+    if session_id.is_empty() { return ("", "") }
+    let .Ok(db) = (try bsqlite.Database.open(db_path)) else { return ("", "") }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(2000))
+
+    let user_b = HeadTailBuf.for_user()
+    let agent_b = HeadTailBuf.for_agent()
+    let pat = "bubbleId:$session_id:%"
+    if (try db.query_params("SELECT key, value FROM cursorDiskKV WHERE key LIKE ?1", [bsqlite.OwnedVal.text(pat)])).ok() is .Some(rows) {
+        let i: u64 = 0u64
+        while i < rows.len() {
+            if rows.get(i) is .Some(r) {
+                let k = row_str(r, 0u64)
+                let rest = match (try k.strip_prefix("bubbleId:")).ok() {
+                    .Some(s) => s
+                    .None => k
+                }
+                if !rest.contains("/") {
+                    let raw = row_blob(r, 1u64)
+                    let cur = std.json.Cursor.new(raw.view_of())
+                    let typ = json_i64_or(cur, "type", 0)
+                    let txt = json_str_or(cur, "text", "")
+                    if !txt.trim().is_empty() {
+                        if typ == 1 { user_b.add(txt) } else if typ == 2 { agent_b.add(txt) }
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    (user_b.to_str(), agent_b.to_str())
+}
+
+priv fn extract_copilot_response_text(c: std.json.Cursor) -> str {
+    if !(json_kind_opt(c) is .Some(.Array)) { return "" }
+    let arr = c
+    let out = std.text.Builder.new()
+    while true {
+        let .Some(el) = json_next_elem(mut arr) else { break }
+        if !(json_kind_opt(el) is .Some(.Object)) { continue }
+        if json_str_or(el, "kind", "") == "toolInvocationSerialized" { continue }
+        if json_opt_field(el, "value") is .Some(val_c) {
+            if json_kind_opt(val_c) is .Some(.Str) {
+                if json_as_str_opt(val_c) is .Some(s) {
+                    let trimmed = s.trim()
+                    if !trimmed.is_empty() {
+                        if !out.is_empty() { out.push_byte(10u8) }
+                        out.push_str(trimmed)
+                    }
+                }
+            }
+        }
+    }
+    out.finish()
+}
+
+priv struct CopilotTurnPair {
+    user_text: str = ""
+    resp_text: str = ""
+}
+
+priv fn append_copilot_requests_array(c: std.json.Cursor, mut reqs: Vec<CopilotTurnPair>) {
+    if !(json_kind_opt(c) is .Some(.Array)) { return }
+    let arr = c
+    while true {
+        let .Some(el) = json_next_elem(mut arr) else { break }
+        if !(json_kind_opt(el) is .Some(.Object)) { continue }
+        let u_text = ""
+        if json_opt_field(el, "message") is .Some(mc) {
+            u_text = json_str_or(mc, "text", "").trim()
+        }
+        let r_text = ""
+        if json_opt_field(el, "response") is .Some(rc) {
+            r_text = extract_copilot_response_text(rc)
+        }
+        reqs.push(CopilotTurnPair { user_text: u_text, resp_text: r_text })
+    }
+}
+
+priv fn load_copilot_turns(path: str) -> Vec<CopilotTurnPair> needs { std.sys.Fs } {
+    let reqs: Vec<CopilotTurnPair> = []
+    if path.is_empty() { return reqs }
+    if path.ends_with(".json") {
+        let .Some(raw) = read_file_bounded_bytes(path, MAX_JSON_FILE_BYTES) else { return reqs }
+        let cur = std.json.Cursor.new(raw.view_of())
+        if json_opt_field(cur, "requests") is .Some(rc) {
+            append_copilot_requests_array(rc, mut reqs)
+        }
+        return reqs
+    }
+
+    stream_file_lines(path) { line =>
+        if line.len > 0u64 {
+            let cur = std.json.Cursor.new(line)
+            let kind = json_i64_or(cur, "kind", -1)
+            if json_opt_field(cur, "v") is .Some(vc) {
+                let k_len: u64 = 0u64
+                let k0 = ""
+                let k1_idx: i64 = -1
+                let k2 = ""
+                if json_opt_field(cur, "k") is .Some(kc) {
+                    if json_kind_opt(kc) is .Some(.Array) {
+                        let karr = kc
+                        while true {
+                            let .Some(el) = json_next_elem(mut karr) else { break }
+                            if k_len == 0u64 {
+                                if json_as_str_opt(el) is .Some(s) { k0 = s }
+                            } else if k_len == 1u64 {
+                                if json_as_i64_opt(el) is .Some(n) { k1_idx = n }
+                            } else if k_len == 2u64 {
+                                if json_as_str_opt(el) is .Some(s) { k2 = s }
+                            }
+                            k_len += 1u64
+                        }
+                    }
+                }
+                if kind == 0 && k_len == 0u64 {
+                    if json_opt_field(vc, "requests") is .Some(rc) {
+                        append_copilot_requests_array(rc, mut reqs)
+                    }
+                } else if k_len == 1u64 && k0 == "requests" {
+                    append_copilot_requests_array(vc, mut reqs)
+                } else if k_len >= 3u64 && k0 == "requests" && k2 == "response" && k1_idx >= 0 {
+                    let ix = k1_idx.to_u64()
+                    if ix < reqs.len() {
+                        let txt = extract_copilot_response_text(vc)
+                        if !txt.is_empty() {
+                            let prev = reqs[ix]
+                            let combined = if prev.resp_text.is_empty() { txt } else { "${prev.resp_text}\n$txt" }
+                            reqs[ix] = CopilotTurnPair { user_text: prev.user_text.clone(), resp_text: combined }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+    reqs
+}
+
+pub fn extract_copilot_bodies(path: str) -> (str, str) needs { std.sys.Fs } {
+    let reqs = load_copilot_turns(path)
+    let user_b = HeadTailBuf.for_user()
+    let agent_b = HeadTailBuf.for_agent()
+    for r in reqs {
+        user_b.add(r.user_text)
+        agent_b.add(r.resp_text)
+    }
+    (user_b.to_str(), agent_b.to_str())
+}
+
+priv fn extract_zed_role_text(c: std.json.Cursor) -> str {
+    let .Some(cont) = json_opt_field(c, "content") else { return "" }
+    if !(json_kind_opt(cont) is .Some(.Array)) { return "" }
+    let arr = cont
+    let out = std.text.Builder.new()
+    while true {
+        let .Some(el) = json_next_elem(mut arr) else { break }
+        if !(json_kind_opt(el) is .Some(.Object)) { continue }
+        let txt = json_str_or(el, "Text", "").trim()
+        if !txt.is_empty() {
+            if !out.is_empty() { out.push_byte(10u8) }
+            out.push_str(txt)
+        }
+    }
+    out.finish()
+}
+
+priv fn load_zed_turns_raw(db_path: str, session_id: str, max_turns: u64, truncate_len: u64) -> Vec<PreviewTurn> needs { std.sys.Fs } {
+    let turns: Vec<PreviewTurn> = []
+    if db_path.is_empty() || session_id.is_empty() { return turns }
+    let .Ok(db) = (try bsqlite.Database.open(db_path)) else { return turns }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(2000))
+
+    let .Some(rows) = (try db.query_params(
+        "SELECT coalesce(data_type, ''), data FROM threads WHERE id = ?1 LIMIT 1",
+        [bsqlite.OwnedVal.text(session_id)],
+    )).ok() else { return turns }
+    let .Some(r) = rows.get(0u64) else { return turns }
+    let dtype = row_str(r, 0u64)
+    let blob = row_blob(r, 1u64)
+    let raw: Vec<u8> = if dtype == "zstd" {
+        let .Some(dec_bytes) = (try std.compress.zstd.decompress(blob.view_of(), MAX_JSON_FILE_BYTES)).ok() else { return turns }
+        dec_bytes
+    } else {
+        blob
+    }
+
+    let cur = std.json.Cursor.new(raw.view_of())
+    let .Some(msgs) = json_opt_field(cur, "messages") else { return turns }
+    if !(json_kind_opt(msgs) is .Some(.Array)) { return turns }
+    let arr = msgs
+    while turns.len() < max_turns {
+        let .Some(el) = json_next_elem(mut arr) else { break }
+        if !(json_kind_opt(el) is .Some(.Object)) { continue }
+        if json_opt_field(el, "User") is .Some(uc) {
+            let txt = collapse_whitespace(extract_zed_role_text(uc))
+            if !txt.is_empty() {
+                let final_txt = if truncate_len > 0u64 { truncate_chars(txt, truncate_len) } else { txt }
+                turns.push(PreviewTurn { role: "user", text: final_txt })
+            }
+            continue
+        }
+        if json_opt_field(el, "Agent") is .Some(ac) {
+            let txt = collapse_whitespace(extract_zed_role_text(ac))
+            if !txt.is_empty() {
+                let final_txt = if truncate_len > 0u64 { truncate_chars(txt, truncate_len) } else { txt }
+                turns.push(PreviewTurn { role: "assistant", text: final_txt })
+            }
+        }
+    }
+    turns
+}
+
+pub fn extract_zed_bodies(db_path: str, session_id: str) -> (str, str) needs { std.sys.Fs } {
+    let turns = load_zed_turns_raw(db_path, session_id, 400u64, 0u64)
+    let user_b = HeadTailBuf.for_user()
+    let agent_b = HeadTailBuf.for_agent()
+    for t in turns {
+        if t.role == "user" { user_b.add(t.text) } else { agent_b.add(t.text) }
+    }
+    (user_b.to_str(), agent_b.to_str())
+}
+
+pub fn extract_gemini_bodies(path: str) -> (str, str) needs { std.sys.Fs } {
+    let .Some(raw) = read_file_bounded_bytes(path, MAX_JSON_FILE_BYTES) else { return ("", "") }
+    let cur = std.json.Cursor.new(raw.view_of())
+    let .Some(msgs) = json_opt_field(cur, "messages") else { return ("", "") }
+    if !(json_kind_opt(msgs) is .Some(.Array)) { return ("", "") }
+
+    let user_b = HeadTailBuf.for_user()
+    let agent_b = HeadTailBuf.for_agent()
+    let arr = msgs
+    while true {
+        let .Some(el) = json_next_elem(mut arr) else { break }
+        if !(json_kind_opt(el) is .Some(.Object)) { continue }
+        let typ = json_str_or(el, "type", "")
+        if json_opt_field(el, "content") is .Some(cont) {
+            let txt = extract_content_text_cursor(cont)
+            if typ == "user" { user_b.add(txt) } else { agent_b.add(txt) }
+        }
+    }
+    (user_b.to_str(), agent_b.to_str())
+}
+
+priv fn load_cline_turns_raw(ui_path: str, max_turns: u64, truncate_len: u64) -> Vec<PreviewTurn> needs { std.sys.Fs } {
+    let turns: Vec<PreviewTurn> = []
+    if ui_path.is_empty() { return turns }
+
+    // Prefer sibling api_conversation_history.json when present.
+    if path_parent_opt(ui_path) is .Some(dir) {
+        if !dir.is_empty() {
+            let hist_path = std.path.join(dir, "api_conversation_history.json")
+            if read_file_bounded_bytes(hist_path, MAX_JSON_FILE_BYTES) is .Some(raw_h) {
+                let hc = std.json.Cursor.new(raw_h.view_of())
+                if json_kind_opt(hc) is .Some(.Array) {
+                    let arr = hc
+                    while turns.len() < max_turns {
+                        let .Some(el) = json_next_elem(mut arr) else { break }
+                        if !(json_kind_opt(el) is .Some(.Object)) { continue }
+                        let role = json_str_or(el, "role", "")
+                        if role != "user" && role != "assistant" { continue }
+                        if json_opt_field(el, "content") is .Some(cont) {
+                            let txt = collapse_whitespace(extract_content_text_cursor(cont))
+                            if !txt.is_empty() {
+                                let final_txt = if truncate_len > 0u64 { truncate_chars(txt, truncate_len) } else { txt }
+                                turns.push(PreviewTurn { role, text: final_txt })
+                            }
+                        }
+                    }
+                    if !turns.is_empty() { return turns }
+                }
+            }
+        }
+    }
+
+    let .Some(raw) = read_file_bounded_bytes(ui_path, MAX_JSON_FILE_BYTES) else { return turns }
+    let cur = std.json.Cursor.new(raw.view_of())
+    if !(json_kind_opt(cur) is .Some(.Array)) { return turns }
+    let arr = cur
+    while turns.len() < max_turns {
+        let .Some(el) = json_next_elem(mut arr) else { break }
+        if !(json_kind_opt(el) is .Some(.Object)) { continue }
+        let say = json_str_or(el, "say", "")
+        if say == "api_req_started" { continue }
+        let txt = collapse_whitespace(json_str_or(el, "text", ""))
+        if txt.is_empty() { continue }
+        let role = if say == "user_feedback" || (say == "text" && turns.is_empty()) { "user" } else { "assistant" }
+        let final_txt = if truncate_len > 0u64 { truncate_chars(txt, truncate_len) } else { txt }
+        turns.push(PreviewTurn { role, text: final_txt })
+    }
+    turns
+}
+
+pub fn extract_cline_bodies(ui_path: str) -> (str, str) needs { std.sys.Fs } {
+    let turns = load_cline_turns_raw(ui_path, 400u64, 0u64)
+    let user_b = HeadTailBuf.for_user()
+    let agent_b = HeadTailBuf.for_agent()
+    for t in turns {
+        if t.role == "user" { user_b.add(t.text) } else { agent_b.add(t.text) }
+    }
+    (user_b.to_str(), agent_b.to_str())
+}
+
+pub fn extract_generic_jsonl_bodies(path: str) -> (str, str) needs { std.sys.Fs } {
+    if path.is_empty() { return ("", "") }
+    if path.ends_with(".json") { return extract_gemini_bodies(path) }
+    let user_b = HeadTailBuf.for_user()
+    let agent_b = HeadTailBuf.for_agent()
+    stream_file_lines(path) { line =>
+        if line.len > 0u64 {
+            let cur = std.json.Cursor.new(line)
+            if json_opt_field(cur, "message") is .Some(msg) {
+                let role = json_str_or(msg, "role", "")
+                if role == "user" || role == "assistant" {
+                    if json_opt_field(msg, "content") is .Some(cont) {
+                        let txt = extract_content_text_cursor(cont)
+                        if role == "user" { user_b.add(txt) } else { agent_b.add(txt) }
+                    }
+                }
+            }
+        }
+        true
+    }
+    (user_b.to_str(), agent_b.to_str())
+}
+
+pub fn extract_amp_bodies(path: str) -> (str, str) needs { std.sys.Fs } {
+    let .Some(raw) = read_file_bounded_bytes(path, MAX_JSON_FILE_BYTES) else { return ("", "") }
+    let cur = std.json.Cursor.new(raw.view_of())
+    let .Some(msgs) = json_opt_field(cur, "messages") else { return ("", "") }
+    if !(json_kind_opt(msgs) is .Some(.Array)) { return ("", "") }
+
+    let user_b = HeadTailBuf.for_user()
+    let agent_b = HeadTailBuf.for_agent()
+    let arr = msgs
+    while true {
+        let .Some(el) = json_next_elem(mut arr) else { break }
+        if !(json_kind_opt(el) is .Some(.Object)) { continue }
+        let role = json_str_or(el, "role", "")
+        if role != "user" && role != "assistant" { continue }
+        if json_opt_field(el, "content") is .Some(cont) {
+            let txt = extract_content_text_cursor(cont)
+            if role == "user" { user_b.add(txt) } else { agent_b.add(txt) }
+        }
+    }
+    (user_b.to_str(), agent_b.to_str())
+}
+
+/// Dispatches streaming body extraction for any non-Agy source.
+fn extract_session_bodies(src: SourceKey, source_path: str, session_id: str) -> (str, str) needs { std.sys.Fs } {
+    if source_path.is_empty() { return ("", "") }
+    match src {
+        .OMP | .Pi => extract_pi_bodies(source_path)
+        .Claude => extract_claude_bodies(source_path)
+        .Codex => extract_codex_bodies(source_path)
+        .OpenCode => extract_opencode_bodies(source_path, session_id)
+        .Cursor => extract_cursor_bodies(source_path, session_id)
+        .Copilot => extract_copilot_bodies(source_path)
+        .Zed => extract_zed_bodies(source_path, session_id)
+        .Gemini => extract_gemini_bodies(source_path)
+        .Cline | .Roo => extract_cline_bodies(source_path)
+        .Qwen | .Droid => extract_generic_jsonl_bodies(source_path)
+        .Amp => extract_amp_bodies(source_path)
+        _ => ("", "")
+    }
+}
+
+// ============================= PREVIEW LOADERS =============================
+
+priv fn load_agy_transcript_preview(path: str, max_turns: u64) -> Vec<PreviewTurn> needs { std.sys.Fs } {
+    let turns: Vec<PreviewTurn> = []
+    if path.is_empty() { return turns }
+    let user_tag = b"\"USER_INPUT\""
+    let planner_tag = b"\"PLANNER_RESPONSE\""
+    let content_tag = b"\"content\""
+
+    stream_file_lines(path) { line =>
+        if turns.len() >= max_turns { return false }
+        if line.len > 0u64 {
+            let is_user = bytes_contains(line, user_tag)
+            let is_planner = !is_user && bytes_contains(line, planner_tag) && bytes_contains(line, content_tag)
+            if is_user || is_planner {
+                let cur = std.json.Cursor.new(line)
+                let typ = json_str_or(cur, "type", "")
+                let content = json_str_or(cur, "content", "")
+                if !content.is_empty() {
+                    if typ == "USER_INPUT" {
+                        let txt = collapse_whitespace(unwrap_agy_user_request(content))
+                        if !txt.is_empty() {
+                            turns.push(PreviewTurn { role: "user", text: truncate_chars(txt, 360u64) })
+                        }
+                    } else if typ == "PLANNER_RESPONSE" {
+                        let txt = collapse_whitespace(content)
+                        if !txt.is_empty() {
+                            turns.push(PreviewTurn { role: "assistant", text: truncate_chars(txt, 420u64) })
+                        }
+                    }
+                }
+            }
+        }
+        turns.len() < max_turns
+    }
+    turns
+}
+
+priv fn load_agy_preview(s: SessionInfo, max_turns: u64) -> Vec<PreviewTurn> needs { std.sys.Fs } {
+    if s.source_path.is_empty() || s.session_id.is_empty() { return [] }
+    let tr_path = agy_transcript_path(s.source_path, s.session_id)
+    if !tr_path.is_empty() {
+        let tr_turns = load_agy_transcript_preview(tr_path, max_turns)
+        if !tr_turns.is_empty() { return tr_turns }
+    }
+
+    let candidates: Vec<str> = []
+    if path_parent_opt(s.source_path) is .Some(conv_dir) {
+        if path_parent_opt(conv_dir) is .Some(app_dir) {
+            if !app_dir.is_empty() {
+                candidates.push(std.path.join(app_dir, "conversation_summaries.db"))
+            }
+        }
+        if !conv_dir.is_empty() {
+            candidates.push(std.path.join(conv_dir, "conversation_summaries.db"))
+        }
+    }
+
+    for sum_db in candidates {
+        if stat_plain_file(sum_db) is .None { continue }
+        let .Ok(db) = (try bsqlite.Database.open(sum_db)) else { continue }
+        defer bsqlite.Database.close(move db)
+        db.set_busy_timeout(std.time.millis(2000))
+
+        // Fast PK check in conversation_summaries if table exists.
+        if (try db.query_params("SELECT 1 FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1", [bsqlite.OwnedVal.text(s.session_id)])).ok() is .Some(chk) {
+            if chk.is_empty() { continue }
+        }
+
+        let .Some(lay) = detect_agy_fts_layout(mut db) else { continue }
+        let sql = if lay.has_chunk {
+            "SELECT coalesce(${lay.chunk_col}, 0), coalesce(${lay.user_col}, ''), coalesce(${lay.agent_col}, '') FROM ${lay.table} WHERE ${lay.conv_col} = ?1 AND ${lay.chunk_col} >= 0 ORDER BY ${lay.chunk_col} ASC"
+        } else {
+            "SELECT 0, coalesce(${lay.user_col}, ''), coalesce(${lay.agent_col}, '') FROM ${lay.table} WHERE ${lay.conv_col} = ?1"
+        }
+        let .Some(rows) = (try db.query_params(sql, [bsqlite.OwnedVal.text(s.session_id)])).ok() else { continue }
+        let u_parts: Vec<str> = []
+        let a_parts: Vec<str> = []
+        let i: u64 = 0u64
+        while i < rows.len() {
+            if rows.get(i) is .Some(r) {
+                let u = collapse_whitespace(clean_agy_user_body(row_str(r, 1u64)))
+                if !u.is_empty() && u_parts.len() < 4u64 { u_parts.push(u) }
+                let a = collapse_whitespace(row_str(r, 2u64))
+                if !a.is_empty() && a_parts.len() < 4u64 { a_parts.push(a) }
+            }
+            i += 1u64
+        }
+        let turns: Vec<PreviewTurn> = []
+        if !u_parts.is_empty() {
+            turns.push(PreviewTurn { role: "user", text: truncate_chars(std.text.join(u_parts, " "), 420u64) })
+        }
+        if !a_parts.is_empty() && turns.len() < max_turns {
+            turns.push(PreviewTurn { role: "assistant", text: truncate_chars(std.text.join(a_parts, " "), 520u64) })
+        }
+        if !turns.is_empty() { return turns }
+    }
+    []
+}
+
+priv fn load_pi_preview(path: str, max_turns: u64) -> Vec<PreviewTurn> needs { std.sys.Fs } {
+    let turns: Vec<PreviewTurn> = []
+    if path.is_empty() { return turns }
+    stream_file_lines(path) { line =>
+        if turns.len() >= max_turns { return false }
+        if line.len > 0u64 {
+            let cur = std.json.Cursor.new(line)
+            if json_str_or(cur, "type", "") == "message" {
+                if json_opt_field(cur, "message") is .Some(msg) {
+                    let role = json_str_or(msg, "role", "")
+                    if role == "user" || role == "assistant" {
+                        if json_opt_field(msg, "content") is .Some(cont) {
+                            let txt = collapse_whitespace(extract_content_text_cursor(cont))
+                            if !txt.is_empty() {
+                                turns.push(PreviewTurn { role, text: truncate_chars(txt, 320u64) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        turns.len() < max_turns
+    }
+    turns
+}
+
+priv fn load_claude_preview(path: str, max_turns: u64) -> Vec<PreviewTurn> needs { std.sys.Fs } {
+    let turns: Vec<PreviewTurn> = []
+    if path.is_empty() { return turns }
+    stream_file_lines(path) { line =>
+        if turns.len() >= max_turns { return false }
+        if line.len > 0u64 {
+            let cur = std.json.Cursor.new(line)
+            let is_meta = json_bool_or(cur, "isMeta", false)
+            let is_side = json_bool_or(cur, "isSidechain", false)
+            let typ = json_str_or(cur, "type", "")
+            if !is_meta && !is_side && (typ == "user" || typ == "assistant") {
+                if json_opt_field(cur, "message") is .Some(msg) {
+                    if json_opt_field(msg, "content") is .Some(cont) {
+                        let txt = collapse_whitespace(extract_content_text_cursor(cont))
+                        if !txt.is_empty() {
+                            turns.push(PreviewTurn { role: typ, text: truncate_chars(txt, 320u64) })
+                        }
+                    }
+                }
+            }
+        }
+        turns.len() < max_turns
+    }
+    turns
+}
+
+priv fn codex_add_preview_turn(mut turns: Vec<PreviewTurn>, mut seen: Set<u64>, role: str, raw: str) {
+    let txt = collapse_whitespace(raw)
+    if txt.is_empty() || is_codex_system_preamble(txt) { return }
+    let h = hash64_str("$role\x00$txt")
+    if seen.insert(h) {
+        turns.push(PreviewTurn { role: role.clone(), text: truncate_chars(txt, 320u64) })
+    }
+}
+
+priv fn codex_process_preview_line(line: [u8], mut turns: Vec<PreviewTurn>, mut seen: Set<u64>) {
+    if line.len == 0u64 { return }
+    let cur = std.json.Cursor.new(line)
+    let typ = json_str_or(cur, "type", "")
+    let .Some(pl) = json_opt_field(cur, "payload") else { return }
+    let ptype = json_str_or(pl, "type", "")
+    if typ == "event_msg" && ptype == "user_message" {
+        codex_add_preview_turn(mut turns, mut seen, "user", json_str_or(pl, "message", ""))
+    } else if typ == "event_msg" && ptype == "agent_message" {
+        codex_add_preview_turn(mut turns, mut seen, "assistant", json_str_or(pl, "message", ""))
+    } else if typ == "response_item" && ptype == "message" {
+        let role = json_str_or(pl, "role", "")
+        if role == "user" || role == "assistant" {
+            if json_opt_field(pl, "content") is .Some(cont) {
+                codex_add_preview_turn(mut turns, mut seen, role, extract_content_text_cursor(cont))
+            }
+        }
+    }
+}
+
+priv fn load_codex_preview(path: str, max_turns: u64) -> Vec<PreviewTurn> needs { std.sys.Fs } {
+    let turns: Vec<PreviewTurn> = []
+    if path.is_empty() { return turns }
+    let seen: Set<u64> = Set.new()
+    if path.ends_with(".zst") {
+        stream_zstd_lines(path) { line =>
+            if turns.len() >= max_turns { return false }
+            codex_process_preview_line(line, mut turns, mut seen)
+            turns.len() < max_turns
+        }
+    } else {
+        stream_file_lines(path) { line =>
+            if turns.len() >= max_turns { return false }
+            codex_process_preview_line(line, mut turns, mut seen)
+            turns.len() < max_turns
+        }
+    }
+    turns
+}
+
+priv fn load_opencode_preview(db_path: str, session_id: str, max_turns: u64) -> Vec<PreviewTurn> needs { std.sys.Fs } {
+    let turns: Vec<PreviewTurn> = []
+    if db_path.is_empty() || session_id.is_empty() { return turns }
+    let .Ok(db) = (try bsqlite.Database.open(db_path)) else { return turns }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(2000))
+
+    let sql1 = "SELECT m.type, p.data FROM session_message m JOIN session_part p ON p.message_id = m.id WHERE m.session_id = ?1 AND p.type = 'text' ORDER BY m.time_created ASC, p.ordinal ASC LIMIT ?2"
+    if (try db.query_params(sql1, [bsqlite.OwnedVal.text(session_id), .Int((max_turns * 2u64).to_i64())])).ok() is .Some(rows) {
+        let i: u64 = 0u64
+        while i < rows.len() && turns.len() < max_turns {
+            if rows.get(i) is .Some(r) {
+                let role = row_str(r, 0u64)
+                let data_b = std.bytes.of_str(row_str(r, 1u64))
+                let cur = std.json.Cursor.new(data_b.view_of())
+                let txt = collapse_whitespace(json_str_or(cur, "text", ""))
+                if !txt.is_empty() {
+                    turns.push(PreviewTurn { role, text: truncate_chars(txt, 320u64) })
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    if turns.is_empty() {
+        let sql2 = "SELECT type, data FROM session_message WHERE session_id = ?1 AND type IN ('user', 'assistant') ORDER BY time_created ASC LIMIT ?2"
+        if (try db.query_params(sql2, [bsqlite.OwnedVal.text(session_id), .Int((max_turns * 4u64).to_i64())])).ok() is .Some(rows2) {
+            let i: u64 = 0u64
+            while i < rows2.len() && turns.len() < max_turns {
+                if rows2.get(i) is .Some(r) {
+                    let role = row_str(r, 0u64)
+                    let data_b = std.bytes.of_str(row_str(r, 1u64))
+                    let cur = std.json.Cursor.new(data_b.view_of())
+                    let txt = json_str_or(cur, "text", "").trim()
+                    if txt.is_empty() {
+                        if json_opt_field(cur, "content") is .Some(cont) {
+                            txt = extract_content_text_cursor(cont)
+                        }
+                    }
+                    let clean = collapse_whitespace(txt)
+                    if !clean.is_empty() {
+                        turns.push(PreviewTurn { role, text: truncate_chars(clean, 320u64) })
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    turns
+}
+
+priv struct CursorBubbleItem {
+    ts: i64 = 0
+    role: str = ""
+    text: str = ""
+}
+
+priv fn load_cursor_preview(db_path: str, session_id: str, max_turns: u64) -> Vec<PreviewTurn> needs { std.sys.Fs } {
+    let turns: Vec<PreviewTurn> = []
+    if db_path.is_empty() { return turns }
+    let .Ok(db) = (try bsqlite.Database.open(db_path)) else { return turns }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(2000))
+
+    if db_path.ends_with("store.db") {
+        if (try db.query("SELECT data FROM blobs")).ok() is .Some(rows) {
+            let i: u64 = 0u64
+            while i < rows.len() && turns.len() < max_turns {
+                if rows.get(i) is .Some(r) {
+                    let raw = row_blob(r, 0u64)
+                    let cur = std.json.Cursor.new(raw.view_of())
+                    if json_kind_opt(cur) is .Some(.Object) {
+                        let role = json_str_or(cur, "role", "")
+                        if role == "user" || role == "assistant" {
+                            if json_opt_field(cur, "content") is .Some(cont) {
+                                let txt = extract_content_text_cursor(cont)
+                                let norm = if role == "user" { strip_cursor_user_tags(txt) } else { txt }
+                                let clean = collapse_whitespace(norm)
+                                if !clean.is_empty() {
+                                    turns.push(PreviewTurn { role, text: truncate_chars(clean, 420u64) })
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+        return turns
+    }
+
+    if session_id.is_empty() { return turns }
+    let pat = "bubbleId:$session_id:%"
+    let items: Vec<CursorBubbleItem> = []
+    if (try db.query_params("SELECT key, value FROM cursorDiskKV WHERE key LIKE ?1", [bsqlite.OwnedVal.text(pat)])).ok() is .Some(rows) {
+        let i: u64 = 0u64
+        while i < rows.len() {
+            if rows.get(i) is .Some(r) {
+                let k = row_str(r, 0u64)
+                let rest = match (try k.strip_prefix("bubbleId:")).ok() {
+                    .Some(s) => s
+                    .None => k
+                }
+                if !rest.contains("/") {
+                    let raw = row_blob(r, 1u64)
+                    let cur = std.json.Cursor.new(raw.view_of())
+                    let txt = collapse_whitespace(json_str_or(cur, "text", ""))
+                    if !txt.is_empty() {
+                        let typ = json_i64_or(cur, "type", 0)
+                        let role = if typ == 1 { "user" } else { "assistant" }
+                        let ts = json_i64_or(cur, "completedMs", 0)
+                        if ts > 1_000_000_000_000 { ts = ts / 1000 }
+                        if ts == 0 {
+                            let ca = json_str_or(cur, "createdAt", "")
+                            if !ca.is_empty() {
+                                if (try std.time.parse_rfc3339(ca)).ok() is .Some(t) {
+                                    ts = t.ns / 1_000_000_000
+                                }
+                            }
+                        }
+                        items.push(CursorBubbleItem { ts, role, text: txt })
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    std.sort.sort_by_key(mut items) { it => it.ts }
+    for it in items {
+        turns.push(PreviewTurn { role: it.role.clone(), text: truncate_chars(it.text, 420u64) })
+        if turns.len() >= max_turns { break }
+    }
+    turns
+}
+
+priv fn load_copilot_preview(path: str, max_turns: u64) -> Vec<PreviewTurn> needs { std.sys.Fs } {
+    let reqs = load_copilot_turns(path)
+    let turns: Vec<PreviewTurn> = []
+    for r in reqs {
+        let u = collapse_whitespace(r.user_text)
+        if !u.is_empty() {
+            turns.push(PreviewTurn { role: "user", text: truncate_chars(u, 420u64) })
+            if turns.len() >= max_turns { break }
+        }
+        let a = collapse_whitespace(r.resp_text)
+        if !a.is_empty() {
+            turns.push(PreviewTurn { role: "assistant", text: truncate_chars(a, 420u64) })
+            if turns.len() >= max_turns { break }
+        }
+    }
+    turns
+}
+
+priv fn load_gemini_preview(path: str, max_turns: u64) -> Vec<PreviewTurn> needs { std.sys.Fs } {
+    let turns: Vec<PreviewTurn> = []
+    let .Some(raw) = read_file_bounded_bytes(path, MAX_JSON_FILE_BYTES) else { return turns }
+    let cur = std.json.Cursor.new(raw.view_of())
+    let .Some(msgs) = json_opt_field(cur, "messages") else { return turns }
+    if !(json_kind_opt(msgs) is .Some(.Array)) { return turns }
+    let arr = msgs
+    while turns.len() < max_turns {
+        let .Some(el) = json_next_elem(mut arr) else { break }
+        if !(json_kind_opt(el) is .Some(.Object)) { continue }
+        let typ = json_str_or(el, "type", "")
+        if json_opt_field(el, "content") is .Some(cont) {
+            let txt = collapse_whitespace(extract_content_text_cursor(cont))
+            if !txt.is_empty() {
+                let role = if typ == "user" { "user" } else { "assistant" }
+                turns.push(PreviewTurn { role, text: truncate_chars(txt, 420u64) })
+            }
+        }
+    }
+    turns
+}
+
+priv fn load_generic_jsonl_preview(path: str, max_turns: u64) -> Vec<PreviewTurn> needs { std.sys.Fs } {
+    if path.is_empty() { return [] }
+    if path.ends_with(".json") { return load_gemini_preview(path, max_turns) }
+    let turns: Vec<PreviewTurn> = []
+    stream_file_lines(path) { line =>
+        if turns.len() >= max_turns { return false }
+        if line.len > 0u64 {
+            let cur = std.json.Cursor.new(line)
+            if json_opt_field(cur, "message") is .Some(msg) {
+                let role = json_str_or(msg, "role", "")
+                if role == "user" || role == "assistant" {
+                    if json_opt_field(msg, "content") is .Some(cont) {
+                        let txt = collapse_whitespace(extract_content_text_cursor(cont))
+                        if !txt.is_empty() {
+                            turns.push(PreviewTurn { role, text: truncate_chars(txt, 420u64) })
+                        }
+                    }
+                }
+            }
+        }
+        turns.len() < max_turns
+    }
+    turns
+}
+
+priv fn load_amp_preview(path: str, max_turns: u64) -> Vec<PreviewTurn> needs { std.sys.Fs } {
+    let turns: Vec<PreviewTurn> = []
+    let .Some(raw) = read_file_bounded_bytes(path, MAX_JSON_FILE_BYTES) else { return turns }
+    let cur = std.json.Cursor.new(raw.view_of())
+    let .Some(msgs) = json_opt_field(cur, "messages") else { return turns }
+    if !(json_kind_opt(msgs) is .Some(.Array)) { return turns }
+    let arr = msgs
+    while turns.len() < max_turns {
+        let .Some(el) = json_next_elem(mut arr) else { break }
+        if !(json_kind_opt(el) is .Some(.Object)) { continue }
+        let role = json_str_or(el, "role", "")
+        if role != "user" && role != "assistant" { continue }
+        if json_opt_field(el, "content") is .Some(cont) {
+            let txt = collapse_whitespace(extract_content_text_cursor(cont))
+            if !txt.is_empty() {
+                turns.push(PreviewTurn { role, text: truncate_chars(txt, 420u64) })
+            }
+        }
+    }
+    turns
+}
+
+/// Loads up to `max_turns` user/assistant conversation excerpts on demand for any local AI agent session.
 pub fn load_session_preview(session: SessionInfo, max_turns: u64) -> Vec<PreviewTurn> needs { std.sys.Fs, std.sys.Clock } {
-    let _ = session
-    let _ = max_turns
+    let _ = std.sys.Clock.now()
+    let cap = if max_turns == 0u64 { 8u64 } else { max_turns }
+    let turns: Vec<PreviewTurn> = match session.source {
+        .Agy => load_agy_preview(session, cap)
+        .OMP | .Pi => load_pi_preview(session.source_path, cap)
+        .Claude => load_claude_preview(session.source_path, cap)
+        .Codex => load_codex_preview(session.source_path, cap)
+        .OpenCode => load_opencode_preview(session.source_path, session.session_id, cap)
+        .Cursor => load_cursor_preview(session.source_path, session.session_id, cap)
+        .Copilot => load_copilot_preview(session.source_path, cap)
+        .Zed => load_zed_turns_raw(session.source_path, session.session_id, cap, 420u64)
+        .Gemini => load_gemini_preview(session.source_path, cap)
+        .Cline | .Roo => load_cline_turns_raw(session.source_path, cap, 420u64)
+        .Qwen | .Droid => load_generic_jsonl_preview(session.source_path, cap)
+        .Amp => load_amp_preview(session.source_path, cap)
+        .All => []
+    }
+    if !turns.is_empty() { return turns }
+    let p = session.preview.trim()
+    if !p.is_empty() {
+        return [PreviewTurn { role: "user", text: truncate_chars(p, 500u64) }]
+    }
+    let t = session.title.trim()
+    if !t.is_empty() {
+        return [PreviewTurn { role: "title", text: t }]
+    }
     []
 }

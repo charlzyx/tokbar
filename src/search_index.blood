@@ -1,10 +1,25 @@
-/// Persistent FTS5 + BM25 search index — owned and completed by search-engine worker.
+/// Persistent SQLite FTS5 + BM25 search index for all local AI coding agent sessions.
+/// Implements v4 search features: CJK bigrams, CamelCase splitting, HeadTailBuf,
+/// multi-chunk Antigravity `conversations_fts_content` aggregation, live `transcript.jsonl`
+/// fallback, deduplicated `conv_key` sync, and bounded-memory streaming `index_body_batch`.
 namespace tokbar
 
+priv const SEARCH_SCHEMA_VERSION: str = "4"
+priv const AGY_LIVE_WINDOW_SEC: i64 = 3600
+priv const AGY_SYNC_BODY_BATCH_CAP: u64 = 250u64
+priv const AGY_CONTENT_PAGE_SIZE: i64 = 256
+priv const AGY_STAMP_PAGE_SIZE: i64 = 2000
+
 pub linear struct SearchIndex {
+    priv db: bsqlite.Database
     pub db_path: str
     pub indexed_bodies: i64
     pub total_docs: i64
+    priv is_mem: bool
+    priv stats_loaded: bool
+    priv last_synced_version: u64
+    priv last_synced_agy_stamp: str
+    priv agy_dirs: Vec<str>
 }
 
 pub fn default_search_index_path(home: str) -> str {
@@ -12,43 +27,1859 @@ pub fn default_search_index_path(home: str) -> str {
     "$home/Library/Caches/TokBar/search_index_blood_v1.sqlite"
 }
 
-pub fn open_search_index(db_path: str) -> SearchIndex needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    SearchIndex { db_path: db_path.clone(), indexed_bodies: 0, total_docs: 0 }
+priv fn init_search_schema(mut db: bsqlite.Database, is_mem: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.set_busy_timeout(std.time.millis(5000))
+    let _ = db.exec("PRAGMA cache_size = -4096;")?
+    if !is_mem {
+        let _ = db.exec("PRAGMA journal_mode = WAL;")?
+        let _ = db.exec("PRAGMA synchronous = NORMAL;")?
+    }
+
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS index_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);")?
+
+    let existing_ver = ""
+    if (try db.query("SELECT v FROM index_meta WHERE k = 'schema_version'")) is .Ok(rows) {
+        if rows.get(0u64) is .Some(r) {
+            existing_ver = row_str(r, 0u64)
+        }
+    }
+    if !existing_ver.is_empty() && existing_ver != SEARCH_SCHEMA_VERSION {
+        let _ = db.exec("DROP TABLE IF EXISTS sessions_fts;")?
+        let _ = db.exec("DROP TABLE IF EXISTS sessions_body;")?
+        let _ = db.exec("DROP TABLE IF EXISTS sessions_doc;")?
+        let _ = db.exec("DELETE FROM index_meta WHERE k = 'agy_summary_stamp';")?
+        if !is_mem {
+            let _ = db.exec("VACUUM;")?
+        }
+    }
+
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS sessions_doc (
+            doc_id            INTEGER PRIMARY KEY,
+            conv_key          TEXT UNIQUE NOT NULL,
+            source            TEXT NOT NULL,
+            session_id        TEXT NOT NULL,
+            title             TEXT NOT NULL,
+            preview           TEXT NOT NULL,
+            cwd               TEXT NOT NULL,
+            model             TEXT NOT NULL,
+            source_path       TEXT NOT NULL,
+            source_mtime_nano INTEGER NOT NULL DEFAULT 0,
+            source_size       INTEGER NOT NULL DEFAULT 0,
+            responses         INTEGER NOT NULL,
+            input_tok         INTEGER NOT NULL,
+            output_tok        INTEGER NOT NULL,
+            cache_read        INTEGER NOT NULL,
+            cache_write       INTEGER NOT NULL,
+            total_only        INTEGER NOT NULL,
+            total_tokens      INTEGER NOT NULL,
+            first_ts          INTEGER NOT NULL,
+            last_ts           INTEGER NOT NULL,
+            meta_sig          TEXT NOT NULL,
+            body_stamp        TEXT NOT NULL,
+            body_indexed      INTEGER NOT NULL DEFAULT 0
+        );
+    """)?
+
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS sessions_body (
+            doc_id    INTEGER PRIMARY KEY,
+            user_raw  TEXT NOT NULL,
+            agent_raw TEXT NOT NULL
+        );
+    """)?
+
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_doc_sync ON sessions_doc(conv_key, doc_id, meta_sig, body_stamp, body_indexed);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_doc_body ON sessions_doc(body_indexed, last_ts DESC);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_doc_ts ON sessions_doc(last_ts DESC, total_tokens DESC);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_doc_tokens ON sessions_doc(total_tokens DESC, last_ts DESC);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_doc_source_ts ON sessions_doc(source, last_ts DESC, total_tokens DESC);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_doc_source_tokens ON sessions_doc(source, total_tokens DESC, last_ts DESC);")?
+
+    // CRITICAL bsqlite rule: NEVER use UNINDEXED in FTS5 DDL; join via rowid = sessions_doc.doc_id.
+    let _ = db.exec("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+            user_text,
+            agent_text,
+            title_text,
+            meta_text,
+            tokenize='unicode61 remove_diacritics 2',
+            content='',
+            contentless_delete=1
+        );
+    """)?
+
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO index_meta(k, v) VALUES ('schema_version', ?1)",
+        [bsqlite.OwnedVal.text(SEARCH_SCHEMA_VERSION)],
+    )?
 }
 
-pub fn SearchIndex.close(move idx: SearchIndex) {
-    let SearchIndex { db_path, indexed_bodies, total_docs } = move idx
+pub fn open_search_index(db_path: str) -> SearchIndex needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let effective = if db_path.is_empty() { ":memory:" } else { db_path.clone() }
+    let is_mem = effective == ":memory:" || effective.contains(":memory:")
+    let db = if is_mem {
+        bsqlite.Database.open_memory_rw()?
+    } else {
+        bsqlite.Database.open_rw(effective)?
+    }
+    errdefer bsqlite.Database.close(move db)
+
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    init_search_schema(mut db, is_mem)?
+    let (indexed_bodies, total_docs) = query_doc_counts(mut db)?
+
+    SearchIndex {
+        db: move db
+        db_path: effective
+        indexed_bodies
+        total_docs
+        is_mem
+        stats_loaded: true
+        last_synced_version: 0u64
+        last_synced_agy_stamp: ""
+        agy_dirs: []
+    }
+}
+
+priv fn query_doc_counts(mut db: bsqlite.Database) -> (i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT coalesce(sum(CASE WHEN body_indexed > 0 THEN 1 ELSE 0 END), 0), count(*) FROM sessions_doc")?
+    let indexed = 0
+    let total = 0
+    if rows.get(0u64) is .Some(r) {
+        indexed = row_i64(r, 0u64)
+        total = row_i64(r, 1u64)
+    }
+    (indexed, total)
+}
+
+pub fn SearchIndex.close(move idx: SearchIndex) needs { std.sys.Fs } {
+    let SearchIndex {
+        db,
+        db_path,
+        indexed_bodies,
+        total_docs,
+        is_mem,
+        stats_loaded,
+        last_synced_version,
+        last_synced_agy_stamp,
+        agy_dirs,
+    } = move idx
     let _ = db_path
     let _ = indexed_bodies
     let _ = total_docs
+    let _ = is_mem
+    let _ = stats_loaded
+    let _ = last_synced_version
+    let _ = last_synced_agy_stamp
+    let _ = agy_dirs
+    bsqlite.Database.close(move db)
+}
+
+priv fn SearchIndex.refresh_stats(mut idx: SearchIndex) -> (i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (indexed, total) = query_doc_counts(mut idx.db)?
+    idx.indexed_bodies = indexed
+    idx.total_docs = total
+    idx.stats_loaded = true
+    (indexed, total)
 }
 
 pub fn SearchIndex.stats(idx: SearchIndex) -> (i64, i64) {
     (idx.indexed_bodies, idx.total_docs)
 }
 
+// ============================= METADATA & STAMPS =============================
+
+fn build_meta_text(s: SessionInfo) -> str {
+    let parts: Vec<str> = []
+    if !s.cwd.is_empty() { parts.push(s.cwd.clone()) }
+    if !s.model.is_empty() { parts.push(s.model.clone()) }
+    if !s.session_id.is_empty() { parts.push(s.session_id.clone()) }
+    let src_code = s.source.code()
+    if !src_code.is_empty() && !(s.source is .All) {
+        parts.push(src_code)
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn compute_meta_sig(s: SessionInfo) -> str {
+    let h = std.hash.Xxh64.new(0u64)
+    let nul: [u8; 1] = [0u8]
+    let fields: Vec<str> = [
+        s.title.clone(),
+        s.preview.clone(),
+        s.cwd.clone(),
+        s.model.clone(),
+        std.text.show(s.responses),
+        std.text.show(s.total_tokens),
+        std.text.show(s.last_ts),
+        s.source_path.clone(),
+    ]
+    for f in fields {
+        let fb = std.bytes.of_str(f)
+        h.update(fb.view_of())
+        h.update(nul)
+    }
+    let out = std.text.Builder.new()
+    out.push_hex(h.finish(), 16u64, .Lower)
+    out.finish()
+}
+
+priv fn session_body_stamp(s: SessionInfo) -> str needs { std.sys.Fs } {
+    match s.source {
+        .OMP | .Pi | .Claude | .Codex => {
+            if s.source_mtime_nano != 0 || s.source_size != 0 {
+                return "${s.source_mtime_nano}:${s.source_size}"
+            }
+            if !s.source_path.is_empty() {
+                if stat_plain_file(s.source_path) is .Some((mt, sz)) {
+                    return "$mt:$sz"
+                }
+            }
+        }
+        _ => ()
+    }
+    "ts:${s.last_ts}:tok:${s.total_tokens}"
+}
+
+/// Deduplicates sessions by `conv_key` so overlapping Codex `sessions/` + `archived_sessions/`
+/// never cause a UNIQUE constraint error on `sessions_doc.conv_key`.
+priv fn dedup_sessions_by_key(sessions: [SessionInfo]) -> Vec<SessionInfo> {
+    let pos_by_key: Map<str, u64> = Map.new()
+    let out: Vec<SessionInfo> = Vec.with_capacity(sessions.len)
+    for s in sessions {
+        if s.conv_key.is_empty() { continue }
+        match pos_by_key.get_view(s.conv_key) {
+            .None => {
+                let ix = out.len()
+                pos_by_key.insert(s.conv_key.clone(), ix)
+                out.push(s.clone())
+            }
+            .Some(ix) => {
+                let cur = out[ix]
+                let better = s.last_ts > cur.last_ts
+                    || (s.last_ts == cur.last_ts && s.total_tokens > cur.total_tokens)
+                    || (s.last_ts == cur.last_ts && s.total_tokens == cur.total_tokens && cur.title.is_empty() && !s.title.is_empty())
+                if better {
+                    out[ix] = s.clone()
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_agy_summary_dbs(agy_dirs: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for dir in agy_dirs {
+        if dir.is_empty() { continue }
+        let cands: Vec<str> = []
+        if path_parent_opt(dir) is .Some(parent) {
+            if !parent.is_empty() {
+                cands.push(std.path.join(parent, "conversation_summaries.db"))
+            }
+        }
+        cands.push(std.path.join(dir, "conversation_summaries.db"))
+        for db_path in cands {
+            if seen.insert(db_path.clone()) {
+                if stat_plain_file(db_path) is .Some(_) {
+                    out.push(db_path.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn agy_summaries_stamp_and_mtime(agy_dirs: [str]) -> (str, i64) needs { std.sys.Fs } {
+    let dbs = collect_agy_summary_dbs(agy_dirs)
+    if dbs.is_empty() { return ("", 0) }
+    let parts: Vec<str> = []
+    let max_mtime = 0
+    for db_path in dbs {
+        if stat_db_stamp(db_path) is .Some(st) {
+            parts.push("$db_path:${st.mtime_nano}:${st.size}:${st.wal_mtime_nano}:${st.wal_size}")
+            if st.mtime_nano > max_mtime { max_mtime = st.mtime_nano }
+            if st.wal_mtime_nano > max_mtime { max_mtime = st.wal_mtime_nano }
+        }
+    }
+    (std.text.join(parts, "|"), max_mtime)
+}
+
+@derive(Copy)
+priv struct AgyStampAgg {
+    count: i64 = 0
+    max_chunk: i64 = 0
+    max_last_step: i64 = 0
+    sum_last_step: i64 = 0
+}
+
+priv fn AgyStampAgg.to_stamp(a: AgyStampAgg) -> str {
+    "fts2:${a.count}:${a.max_chunk}:${a.max_last_step}:${a.sum_last_step}"
+}
+
+priv fn AgyStampAgg.better_than(a: AgyStampAgg, b: AgyStampAgg) -> bool {
+    if a.count != b.count { return a.count > b.count }
+    if a.max_last_step != b.max_last_step { return a.max_last_step > b.max_last_step }
+    a.sum_last_step > b.sum_last_step
+}
+
+/// Pass 1: Lightweight metadata-only keyset scan of `conversations_fts_content`
+/// (`c0`, `c1`, `c3` only — zero body text allocated!) to find changed Agy sessions.
+priv fn read_agy_fts_stamps(agy_dirs: [str]) -> Option<Map<str, str>> needs { std.sys.Fs } {
+    let dbs = collect_agy_summary_dbs(agy_dirs)
+    if dbs.is_empty() { return .None }
+
+    let best: Map<str, AgyStampAgg> = Map.new()
+    let any_db = false
+
+    for db_path in dbs {
+        let .Ok(db) = (try bsqlite.Database.open(db_path)) else { continue }
+        defer bsqlite.Database.close(move db)
+        db.set_busy_timeout(std.time.millis(2000))
+
+        let .Some(lay) = detect_agy_fts_layout(mut db) else { return .None }
+        if !lay.has_chunk || !lay.has_step { return .None }
+        any_db = true
+
+        let id_col = if lay.table == "conversations_fts_content" { "id" } else { "rowid" }
+        let sql = "SELECT $id_col, ${lay.conv_col}, coalesce(${lay.chunk_col}, 0), coalesce(${lay.step_col}, 0) FROM ${lay.table} WHERE $id_col > ?1 ORDER BY $id_col ASC LIMIT ?2"
+
+        let per_db: Map<str, AgyStampAgg> = Map.new()
+        let last_id = -9_000_000_000_000_000_000
+        while true {
+            let .Some(rows) = (try db.query_params(sql, [.Int(last_id), .Int(AGY_STAMP_PAGE_SIZE)])).ok() else { return .None }
+            if rows.is_empty() { break }
+            let i: u64 = 0u64
+            while i < rows.len() {
+                if rows.get(i) is .Some(r) {
+                    let rid = row_i64(r, 0u64)
+                    if rid > last_id { last_id = rid }
+                    let cid = row_str(r, 1u64)
+                    let cidx = row_i64(r, 2u64)
+                    let last_step = row_i64(r, 3u64)
+                    if !cid.is_empty() && cidx >= 0 {
+                        let agg = match per_db.get_view(cid) {
+                            .Some(v) => v.to_owned()
+                            .None => AgyStampAgg {}
+                        }
+                        agg.count += 1
+                        if cidx > agg.max_chunk { agg.max_chunk = cidx }
+                        if last_step > agg.max_last_step { agg.max_last_step = last_step }
+                        agg.sum_last_step += last_step
+                        per_db.insert(cid, move agg)
+                    }
+                }
+                i += 1u64
+            }
+            if rows.len().to_i64() < AGY_STAMP_PAGE_SIZE { break }
+        }
+
+        let keys = per_db.keys_view()
+        for cid in keys {
+            if per_db.get_view(cid) is .Some(agg_v) {
+                let agg = agg_v.to_owned()
+                let keep = match best.get_view(cid) {
+                    .None => true
+                    .Some(prev_v) => agg.better_than(prev_v.to_owned())
+                }
+                if keep {
+                    best.insert(cid.clone(), move agg)
+                }
+            }
+        }
+    }
+
+    if !any_db { return .None }
+    let out: Map<str, str> = Map.new()
+    let all_keys = best.keys_view()
+    for cid in all_keys {
+        if best.get_view(cid) is .Some(agg_v) {
+            out.insert(cid.clone(), agg_v.to_owned().to_stamp())
+        }
+    }
+    .Some(out)
+}
+
+priv struct AgyChunk {
+    chunk_idx: i64 = 0
+    last_step: i64 = 0
+    seq: u64 = 0u64
+    u_body: str = ""
+    a_body: str = ""
+}
+
+priv struct AgyFTSRecord {
+    user_raw: str = ""
+    agent_raw: str = ""
+    raw_bytes: u64 = 0u64
+    stamp: str = ""
+}
+
+/// Pass 2: Reads and chronologically assembles ALL multi-chunk rows from Antigravity's
+/// `conversations_fts_content` shadow table for the bounded `needed_ids` set using
+/// keyset pagination so peak memory stays strictly bounded.
+priv fn read_agy_fts_bodies(agy_dirs: [str], needed_ids: Set<str>) -> Map<str, AgyFTSRecord> needs { std.sys.Fs } {
+    let out: Map<str, AgyFTSRecord> = Map.new()
+    if needed_ids.is_empty() { return out }
+    let dbs = collect_agy_summary_dbs(agy_dirs)
+    if dbs.is_empty() { return out }
+
+    for db_path in dbs {
+        let .Ok(db) = (try bsqlite.Database.open(db_path)) else { continue }
+        defer bsqlite.Database.close(move db)
+        db.set_busy_timeout(std.time.millis(2000))
+
+        let .Some(lay) = detect_agy_fts_layout(mut db) else { continue }
+        let id_col = if lay.table == "conversations_fts_content" { "id" } else { "rowid" }
+        let chunk_expr = if lay.has_chunk { "coalesce(${lay.chunk_col}, 0)" } else { "0" }
+        let step_expr = if lay.has_step { "coalesce(${lay.step_col}, 0)" } else { "0" }
+        let sql = "SELECT $id_col, ${lay.conv_col}, $chunk_expr, $step_expr, coalesce(${lay.user_col}, ''), coalesce(${lay.agent_col}, '') FROM ${lay.table} WHERE $id_col > ?1 ORDER BY $id_col ASC LIMIT ?2"
+
+        let per_db: Map<str, Vec<AgyChunk>> = Map.new()
+        let seq: u64 = 0u64
+        let last_id = -9_000_000_000_000_000_000
+
+        while true {
+            let .Some(rows) = (try db.query_params(sql, [.Int(last_id), .Int(AGY_CONTENT_PAGE_SIZE)])).ok() else { break }
+            if rows.is_empty() { break }
+            let i: u64 = 0u64
+            while i < rows.len() {
+                if rows.get(i) is .Some(r) {
+                    let rid = row_i64(r, 0u64)
+                    if rid > last_id { last_id = rid }
+                    let cid = row_str(r, 1u64)
+                    let cidx = row_i64(r, 2u64)
+                    let last_step = row_i64(r, 3u64)
+                    if !cid.is_empty() && (!lay.has_chunk || cidx >= 0) && needed_ids.contains(cid) {
+                        let u_raw = row_str(r, 4u64)
+                        let a_raw = row_str(r, 5u64)
+                        if !u_raw.is_empty() || !a_raw.is_empty() || lay.has_step {
+                            seq += 1u64
+                            // Cap individual oversized chunks immediately so a single giant row never spikes RAM.
+                            let u_capped = if u_raw.len() > MAX_INDEXED_USER_BYTES * 2u64 {
+                                cap_head_tail(u_raw, MAX_INDEXED_USER_BYTES * 2u64)
+                            } else {
+                                u_raw
+                            }
+                            let a_capped = if a_raw.len() > MAX_INDEXED_AGENT_BYTES * 2u64 {
+                                cap_head_tail(a_raw, MAX_INDEXED_AGENT_BYTES * 2u64)
+                            } else {
+                                a_raw
+                            }
+                            let ch = AgyChunk {
+                                chunk_idx: cidx
+                                last_step
+                                seq
+                                u_body: u_capped
+                                a_body: a_capped
+                            }
+                            let list = match per_db.remove(cid) {
+                                .Some(existing_list) => existing_list
+                                .None => []
+                            }
+                            list.push(move ch)
+                            per_db.insert(cid, move list)
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            if rows.len().to_i64() < AGY_CONTENT_PAGE_SIZE { break }
+        }
+
+        let cids: Vec<str> = []
+        for k in per_db.keys_view() {
+            cids.push(k.clone())
+        }
+        for cid in cids {
+            let .Some(chunks) = per_db.remove(cid) else { continue }
+            if chunks.len() > 1u64 {
+                std.sort.sort_by_key(mut chunks) { ch => (ch.chunk_idx, ch.seq) }
+            }
+            let u_buf = HeadTailBuf.for_user()
+            let a_buf = HeadTailBuf.for_agent()
+            let agg = AgyStampAgg {}
+            let h = std.hash.Xxh64.new(0u64)
+            let raw_bytes: u64 = 0u64
+
+            for ch in chunks {
+                agg.count += 1
+                if ch.chunk_idx > agg.max_chunk { agg.max_chunk = ch.chunk_idx }
+                if ch.last_step > agg.max_last_step { agg.max_last_step = ch.last_step }
+                agg.sum_last_step += ch.last_step
+                raw_bytes += ch.u_body.len() + ch.a_body.len()
+                if !lay.has_step {
+                    let b_idx = std.bytes.of_str(std.text.show(ch.chunk_idx))
+                    let b_u = std.bytes.of_str(ch.u_body)
+                    let b_a = std.bytes.of_str(ch.a_body)
+                    h.update(b_idx.view_of())
+                    h.update(b_u.view_of())
+                    h.update(b_a.view_of())
+                }
+                let cleaned = clean_agy_user_body(ch.u_body)
+                if !cleaned.is_empty() {
+                    for ln in cleaned.lines() {
+                        if !ln.trim().is_empty() {
+                            u_buf.add(ln)
+                        }
+                    }
+                }
+                if !ch.a_body.trim().is_empty() {
+                    a_buf.add(ch.a_body)
+                }
+            }
+
+            let u_str = u_buf.to_str()
+            let a_str = a_buf.to_str()
+            if u_str.is_empty() && a_str.is_empty() && !lay.has_step { continue }
+
+            let stamp = if lay.has_step {
+                agg.to_stamp()
+            } else {
+                let hb = std.text.Builder.new()
+                hb.push_hex(h.finish(), 16u64, .Lower)
+                "fts:${agg.count}:${agg.max_chunk}:${hb.finish()}"
+            }
+            let rec = AgyFTSRecord {
+                user_raw: u_str
+                agent_raw: a_str
+                raw_bytes
+                stamp
+            }
+            let keep = match out.get_view(cid) {
+                .None => true
+                .Some(prev_v) => rec.raw_bytes > prev_v.raw_bytes
+            }
+            if keep {
+                out.insert(cid.clone(), move rec)
+            }
+        }
+    }
+    out
+}
+
+priv struct ExistingDocRow {
+    doc_id: i64 = 0
+    meta_sig: str = ""
+    body_stamp: str = ""
+    body_indexed: i64 = 0
+}
+
+priv struct AgyPlan {
+    use_fts: bool = false
+    use_tr: bool = false
+    deferred: bool = false
+    tr_path: str = ""
+    body_stamp: str = ""
+    body_change: bool = false
+}
+
+priv struct AgyNeededCandidate {
+    session_id: str = ""
+    last_ts: i64 = 0
+}
+
+priv fn load_existing_docs(mut db: bsqlite.Database) -> Map<str, ExistingDocRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let existing: Map<str, ExistingDocRow> = Map.new()
+    let last_id = -9_000_000_000_000_000_000
+    while true {
+        let rows = db.query_params(
+            "SELECT doc_id, conv_key, meta_sig, body_stamp, body_indexed FROM sessions_doc WHERE doc_id > ?1 ORDER BY doc_id ASC LIMIT 2000",
+            [.Int(last_id)],
+        )?
+        if rows.is_empty() { break }
+        let i: u64 = 0u64
+        while i < rows.len() {
+            if rows.get(i) is .Some(r) {
+                let doc_id = row_i64(r, 0u64)
+                if doc_id > last_id { last_id = doc_id }
+                let ck = row_str(r, 1u64)
+                let er = ExistingDocRow {
+                    doc_id
+                    meta_sig: row_str(r, 2u64)
+                    body_stamp: row_str(r, 3u64)
+                    body_indexed: row_i64(r, 4u64)
+                }
+                existing.insert(ck, move er)
+            }
+            i += 1u64
+        }
+        if rows.len() < 2000u64 { break }
+    }
+    existing
+}
+
+priv fn read_existing_body(mut db: bsqlite.Database, doc_id: i64) -> (str, str) needs { std.sys.Fs } {
+    if (try db.query_params("SELECT user_raw, agent_raw FROM sessions_body WHERE doc_id = ?1", [.Int(doc_id)])) is .Ok(rows) {
+        if rows.get(0u64) is .Some(r) {
+            return (row_str(r, 0u64), row_str(r, 1u64))
+        }
+    }
+    ("", "")
+}
+
+/// Incrementally synchronizes `snap.sessions` metadata + bounded incremental Agy bodies
+/// (multi-chunk `conversations_fts_content` + live `transcript.jsonl` fallback) in one transaction.
 pub fn SearchIndex.sync_snapshot(mut idx: SearchIndex, snap: Snapshot, agy_dirs: [str]) -> (i64, i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let _ = snap
-    let _ = agy_dirs
-    (idx.indexed_bodies, idx.total_docs)
+    // Remember agy_dirs for deferred Agy body batches if needed.
+    idx.agy_dirs.clear()
+    for d in agy_dirs {
+        if !d.is_empty() { idx.agy_dirs.push(d.clone()) }
+    }
+
+    let (cur_agy_stamp, agy_db_max_mtime) = agy_summaries_stamp_and_mtime(agy_dirs)
+    if snap.data_version != 0u64
+        && idx.last_synced_version == snap.data_version
+        && idx.last_synced_agy_stamp == cur_agy_stamp
+    {
+        return idx.stats()
+    }
+
+    let stored_agy_stamp = ""
+    if (try idx.db.query("SELECT v FROM index_meta WHERE k = 'agy_summary_stamp'")) is .Ok(mrows) {
+        if mrows.get(0u64) is .Some(r) {
+            stored_agy_stamp = row_str(r, 0u64)
+        }
+    }
+    let agy_summary_changed = !cur_agy_stamp.is_empty() && cur_agy_stamp != stored_agy_stamp
+
+    let existing = load_existing_docs(mut idx.db)?
+    let sessions = dedup_sessions_by_key(snap.sessions.view_of())
+
+    let now_unix = std.sys.Clock.wall().ns / 1_000_000_000
+    let meta_sigs: Vec<str> = Vec.with_capacity(sessions.len())
+    let body_stamps: Vec<str> = Vec.with_capacity(sessions.len())
+    let seen: Set<str> = Set.new()
+    let needed_agy_set: Set<str> = Set.new()
+    let needed_agy_list: Vec<AgyNeededCandidate> = []
+    let has_agy = false
+    let has_diff = false
+
+    for s in sessions {
+        let _ = seen.insert(s.conv_key.clone())
+        let ms = compute_meta_sig(s)
+        let bs = session_body_stamp(s)
+        meta_sigs.push(ms.clone())
+        body_stamps.push(bs.clone())
+
+        if s.source is .Agy { has_agy = true }
+        match existing.get_view(s.conv_key) {
+            .None => {
+                has_diff = true
+                if s.source is .Agy && !s.session_id.is_empty() {
+                    if needed_agy_set.insert(s.session_id.clone()) {
+                        needed_agy_list.push(AgyNeededCandidate { session_id: s.session_id.clone(), last_ts: s.last_ts })
+                    }
+                }
+            }
+            .Some(ex_v) => {
+                if s.source is .Agy {
+                    if ex_v.body_indexed != 1 {
+                        has_diff = true
+                        if !s.session_id.is_empty() && needed_agy_set.insert(s.session_id.clone()) {
+                            needed_agy_list.push(AgyNeededCandidate { session_id: s.session_id.clone(), last_ts: s.last_ts })
+                        }
+                    }
+                    if ex_v.meta_sig != ms {
+                        has_diff = true
+                        if !s.session_id.is_empty() && !ex_v.body_stamp.starts_with("fts") {
+                            if needed_agy_set.insert(s.session_id.clone()) {
+                                needed_agy_list.push(AgyNeededCandidate { session_id: s.session_id.clone(), last_ts: s.last_ts })
+                            }
+                        }
+                    }
+                } else {
+                    if ex_v.meta_sig != ms || ex_v.body_stamp != bs {
+                        has_diff = true
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_diff {
+        for ck in existing.keys_view() {
+            if !seen.contains(ck) {
+                has_diff = true
+                break
+            }
+        }
+    }
+
+    // Pass 1: Lightweight metadata-only scan of Agy `conversations_fts_content` stamps.
+    let agy_stamps: Map<str, str> = Map.new()
+    let used_fast_stamps = false
+    if agy_dirs.len > 0u64 && has_agy {
+        if agy_summary_changed || stored_agy_stamp.is_empty() {
+            if read_agy_fts_stamps(agy_dirs) is .Some(stamps) {
+                used_fast_stamps = true
+                agy_stamps = stamps
+                for s in sessions {
+                    if !(s.source is .Agy) || s.session_id.is_empty() { continue }
+                    if agy_stamps.get_view(s.session_id) is .Some(fts_stamp_v) {
+                        let fts_stamp = fts_stamp_v.to_owned()
+                        let need = match existing.get_view(s.conv_key) {
+                            .None => true
+                            .Some(ex_v) => ex_v.body_stamp != fts_stamp || ex_v.body_indexed != 1
+                        }
+                        if need && needed_agy_set.insert(s.session_id.clone()) {
+                            needed_agy_list.push(AgyNeededCandidate { session_id: s.session_id.clone(), last_ts: s.last_ts })
+                        }
+                    }
+                }
+            } else {
+                // Schema without chunk_last_step: check all Agy sessions.
+                for s in sessions {
+                    if s.source is .Agy && !s.session_id.is_empty() {
+                        if needed_agy_set.insert(s.session_id.clone()) {
+                            needed_agy_list.push(AgyNeededCandidate { session_id: s.session_id.clone(), last_ts: s.last_ts })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Bound Agy body reads per sync_snapshot to newest AGY_SYNC_BODY_BATCH_CAP sessions
+    // so even a 3,000-session cold start stays strictly under ~20MB RAM; any excess
+    // sessions are marked body_indexed=0 and smoothly indexed by index_body_batch!
+    let batch_agy_ids: Set<str> = Set.new()
+    let deferred_agy_ids: Set<str> = Set.new()
+    if !needed_agy_list.is_empty() {
+        if needed_agy_list.len() > AGY_SYNC_BODY_BATCH_CAP {
+            std.sort.sort_by_key(mut needed_agy_list) { c => 0 - c.last_ts }
+        }
+        let ci: u64 = 0u64
+        while ci < needed_agy_list.len() {
+            let sid = needed_agy_list[ci].session_id.clone()
+            if ci < AGY_SYNC_BODY_BATCH_CAP {
+                let _ = batch_agy_ids.insert(sid)
+            } else {
+                let _ = deferred_agy_ids.insert(sid)
+            }
+            ci += 1u64
+        }
+    }
+
+    // Pass 2: Read full multi-chunk bodies ONLY for `batch_agy_ids`.
+    let agy_bodies: Map<str, AgyFTSRecord> = if agy_dirs.len > 0u64 && !batch_agy_ids.is_empty() {
+        read_agy_fts_bodies(agy_dirs, batch_agy_ids)
+    } else {
+        Map.new()
+    }
+
+    // Build per-session Agy sync plans (including live transcript.jsonl fallback).
+    let agy_plans: Map<u64, AgyPlan> = Map.new()
+    let si: u64 = 0u64
+    while si < sessions.len() {
+        let s = sessions[si]
+        if !(s.source is .Agy) {
+            si += 1u64
+            continue
+        }
+        let ex_opt = existing.get_view(s.conv_key)
+        let has_fts_body = agy_bodies.contains(s.session_id)
+        let fast_stamp = if used_fast_stamps {
+            match agy_stamps.get_view(s.session_id) {
+                .Some(v) => v.to_owned()
+                .None => ""
+            }
+        } else {
+            ""
+        }
+        let has_fast_fts = !fast_stamp.is_empty()
+        let has_fts = has_fts_body || has_fast_fts
+
+        let tr_path = ""
+        let tr_mtime = 0
+        let tr_size = 0
+        let has_tr = false
+        let check_tr = !s.source_path.is_empty()
+            && !s.session_id.is_empty()
+            && (now_unix - s.last_ts < AGY_LIVE_WINDOW_SEC
+                || (!has_fts && (!s.title.is_empty() || !s.preview.is_empty() || now_unix - s.last_ts < 86400)))
+        if check_tr {
+            let cand_tr = agy_transcript_path(s.source_path, s.session_id)
+            if stat_plain_file(cand_tr) is .Some((mt, sz)) {
+                if sz > 0 {
+                    tr_path = cand_tr
+                    tr_mtime = mt
+                    tr_size = sz
+                    has_tr = true
+                }
+            }
+        }
+
+        let tr_newer_than_db = has_tr && agy_db_max_mtime > 0 && tr_mtime > agy_db_max_mtime + 1_000_000_000
+        let tr_stamp = if has_tr { "tr:$tr_mtime:$tr_size" } else { "" }
+
+        let plan = AgyPlan {}
+        if deferred_agy_ids.contains(s.session_id) && !tr_newer_than_db {
+            plan.deferred = true
+            plan.body_stamp = if has_fast_fts { fast_stamp.clone() } else { body_stamps[si].clone() }
+            plan.body_change = true
+        } else if has_fts && !tr_newer_than_db {
+            if has_fts_body {
+                let rec_stamp = match agy_bodies.get_view(s.session_id) {
+                    .Some(rv) => rv.stamp.clone()
+                    .None => ""
+                }
+                plan.use_fts = true
+                plan.body_stamp = rec_stamp.clone()
+                plan.body_change = match ex_opt {
+                    .None => true
+                    .Some(ex_v) => ex_v.body_stamp != rec_stamp || ex_v.body_indexed != 1
+                }
+            } else {
+                plan.body_stamp = fast_stamp.clone()
+                plan.body_change = match ex_opt {
+                    .None => true
+                    .Some(ex_v) => ex_v.body_stamp != fast_stamp || ex_v.body_indexed != 1
+                }
+            }
+        } else if has_tr && (!has_fts || tr_newer_than_db) {
+            let keep_existing_fts = match ex_opt {
+                .Some(ex_v) => ex_v.body_stamp.starts_with("fts") && !tr_newer_than_db
+                .None => false
+            }
+            if keep_existing_fts {
+                let .Some(ex_v) = ex_opt else { si += 1u64; continue }
+                plan.body_stamp = ex_v.body_stamp.clone()
+                plan.body_change = ex_v.body_indexed != 1
+            } else {
+                plan.use_tr = true
+                plan.tr_path = tr_path.clone()
+                plan.body_stamp = tr_stamp.clone()
+                plan.body_change = match ex_opt {
+                    .None => true
+                    .Some(ex_v) => ex_v.body_stamp != tr_stamp || ex_v.body_indexed != 1
+                }
+            }
+        } else if ex_opt is .Some(ex_v) {
+            plan.body_stamp = ex_v.body_stamp.clone()
+            plan.body_change = ex_v.body_indexed != 1
+        } else {
+            plan.body_stamp = "prev:${body_stamps[si]}"
+            plan.body_change = true
+        }
+
+        body_stamps[si] = plan.body_stamp.clone()
+        if plan.body_change { has_diff = true }
+        agy_plans.insert(si, move plan)
+        si += 1u64
+    }
+
+    if !has_diff {
+        if agy_summary_changed && deferred_agy_ids.is_empty() {
+            let _ = idx.db.exec_params(
+                "INSERT OR REPLACE INTO index_meta(k, v) VALUES ('agy_summary_stamp', ?1)",
+                [bsqlite.OwnedVal.text(cur_agy_stamp)],
+            )?
+        }
+        idx.last_synced_version = snap.data_version
+        idx.last_synced_agy_stamp = cur_agy_stamp
+        return idx.stats()
+    }
+
+    // Apply all deletes, inserts, updates, body upserts, and FTS updates inside one transaction.
+    idx.db.transaction { db =>
+        // 1. Delete sessions no longer present in snapshot.
+        for ck in existing.keys_view() {
+            if !seen.contains(ck) {
+                if existing.get_view(ck) is .Some(ex_v) {
+                    let did = ex_v.doc_id
+                    let _ = db.exec_params("DELETE FROM sessions_fts WHERE rowid = ?1", [.Int(did)])?
+                    let _ = db.exec_params("DELETE FROM sessions_body WHERE doc_id = ?1", [.Int(did)])?
+                    let _ = db.exec_params("DELETE FROM sessions_doc WHERE doc_id = ?1", [.Int(did)])?
+                }
+            }
+        }
+
+        // 2. Insert or update changed sessions.
+        let i: u64 = 0u64
+        while i < sessions.len() {
+            let s = sessions[i]
+            let ms = meta_sigs[i].clone()
+            let cur_stamp = body_stamps[i].clone()
+            let ex_opt = existing.get_view(s.conv_key)
+
+            let skip = false
+            let user_raw = ""
+            let agent_raw = ""
+            let body_indexed: i64 = 1
+
+            if s.source is .Agy {
+                let plan = match agy_plans.get_view(i) {
+                    .Some(pv) => pv.to_owned()
+                    .None => AgyPlan {}
+                }
+                if ex_opt is .Some(ex_v) {
+                    if ex_v.meta_sig == ms && !plan.body_change {
+                        skip = true
+                    }
+                }
+                if !skip {
+                    if plan.deferred {
+                        if !s.preview.trim().is_empty() {
+                            user_raw = cap_head_tail(s.preview, MAX_INDEXED_USER_BYTES)
+                        }
+                        body_indexed = 0
+                    } else if plan.use_fts && plan.body_change {
+                        if agy_bodies.get_view(s.session_id) is .Some(rv) {
+                            user_raw = rv.user_raw.clone()
+                            agent_raw = rv.agent_raw.clone()
+                        }
+                        if user_raw.is_empty() && !s.preview.trim().is_empty() {
+                            user_raw = cap_head_tail(s.preview, MAX_INDEXED_USER_BYTES)
+                        }
+                        body_indexed = 1
+                    } else if plan.use_tr && plan.body_change {
+                        let (tu, ta) = extract_agy_transcript_bodies(plan.tr_path)
+                        user_raw = tu
+                        agent_raw = ta
+                        if user_raw.is_empty() && agent_raw.is_empty() {
+                            if ex_opt is .Some(ex_v) {
+                                let (pu, pa) = read_existing_body(mut db, ex_v.doc_id)
+                                user_raw = pu
+                                agent_raw = pa
+                            }
+                        }
+                        if user_raw.is_empty() && !s.preview.trim().is_empty() {
+                            user_raw = cap_head_tail(s.preview, MAX_INDEXED_USER_BYTES)
+                        }
+                        body_indexed = 1
+                    } else {
+                        if ex_opt is .Some(ex_v) {
+                            let (pu, pa) = read_existing_body(mut db, ex_v.doc_id)
+                            user_raw = pu
+                            agent_raw = pa
+                        }
+                        if user_raw.is_empty() && !s.preview.trim().is_empty() {
+                            user_raw = cap_head_tail(s.preview, MAX_INDEXED_USER_BYTES)
+                        }
+                        body_indexed = 1
+                    }
+                }
+            } else {
+                if ex_opt is .Some(ex_v) {
+                    if ex_v.meta_sig == ms && ex_v.body_stamp == cur_stamp {
+                        skip = true
+                    } else if ex_v.body_stamp == cur_stamp {
+                        let (pu, pa) = read_existing_body(mut db, ex_v.doc_id)
+                        user_raw = pu
+                        agent_raw = pa
+                        body_indexed = ex_v.body_indexed
+                    } else {
+                        if !s.preview.trim().is_empty() {
+                            user_raw = cap_head_tail(s.preview, MAX_INDEXED_USER_BYTES)
+                        }
+                        body_indexed = if s.source_path.is_empty() { 1 } else { 0 }
+                    }
+                } else {
+                    if !s.preview.trim().is_empty() {
+                        user_raw = cap_head_tail(s.preview, MAX_INDEXED_USER_BYTES)
+                    }
+                    body_indexed = if s.source_path.is_empty() { 1 } else { 0 }
+                }
+            }
+
+            if !skip {
+                let doc_id: i64 = 0
+                if ex_opt is .Some(ex_v) {
+                    doc_id = ex_v.doc_id
+                    let upd_sql = """
+                        UPDATE sessions_doc SET
+                            source = ?1, session_id = ?2, title = ?3, preview = ?4, cwd = ?5, model = ?6,
+                            source_path = ?7, source_mtime_nano = ?8, source_size = ?9,
+                            responses = ?10, input_tok = ?11, output_tok = ?12, cache_read = ?13,
+                            cache_write = ?14, total_only = ?15, total_tokens = ?16, first_ts = ?17, last_ts = ?18,
+                            meta_sig = ?19, body_stamp = ?20, body_indexed = ?21
+                        WHERE doc_id = ?22
+                    """
+                    let _ = db.exec_params(upd_sql, [
+                        bsqlite.OwnedVal.text(s.source.code()),
+                        bsqlite.OwnedVal.text(s.session_id),
+                        bsqlite.OwnedVal.text(s.title),
+                        bsqlite.OwnedVal.text(s.preview),
+                        bsqlite.OwnedVal.text(s.cwd),
+                        bsqlite.OwnedVal.text(s.model),
+                        bsqlite.OwnedVal.text(s.source_path),
+                        .Int(s.source_mtime_nano),
+                        .Int(s.source_size),
+                        .Int(s.responses),
+                        .Int(s.input),
+                        .Int(s.output),
+                        .Int(s.cache_read),
+                        .Int(s.cache_write),
+                        .Int(s.total_only),
+                        .Int(s.total_tokens),
+                        .Int(s.first_ts),
+                        .Int(s.last_ts),
+                        bsqlite.OwnedVal.text(ms),
+                        bsqlite.OwnedVal.text(cur_stamp),
+                        .Int(body_indexed),
+                        .Int(doc_id),
+                    ])?
+                    let _ = db.exec_params("DELETE FROM sessions_fts WHERE rowid = ?1", [.Int(doc_id)])?
+                } else {
+                    let ins_sql = """
+                        INSERT INTO sessions_doc(
+                            conv_key, source, session_id, title, preview, cwd, model,
+                            source_path, source_mtime_nano, source_size,
+                            responses, input_tok, output_tok, cache_read, cache_write,
+                            total_only, total_tokens, first_ts, last_ts, meta_sig, body_stamp, body_indexed
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                    """
+                    let _ = db.exec_params(ins_sql, [
+                        bsqlite.OwnedVal.text(s.conv_key),
+                        bsqlite.OwnedVal.text(s.source.code()),
+                        bsqlite.OwnedVal.text(s.session_id),
+                        bsqlite.OwnedVal.text(s.title),
+                        bsqlite.OwnedVal.text(s.preview),
+                        bsqlite.OwnedVal.text(s.cwd),
+                        bsqlite.OwnedVal.text(s.model),
+                        bsqlite.OwnedVal.text(s.source_path),
+                        .Int(s.source_mtime_nano),
+                        .Int(s.source_size),
+                        .Int(s.responses),
+                        .Int(s.input),
+                        .Int(s.output),
+                        .Int(s.cache_read),
+                        .Int(s.cache_write),
+                        .Int(s.total_only),
+                        .Int(s.total_tokens),
+                        .Int(s.first_ts),
+                        .Int(s.last_ts),
+                        bsqlite.OwnedVal.text(ms),
+                        bsqlite.OwnedVal.text(cur_stamp),
+                        .Int(body_indexed),
+                    ])?
+                    doc_id = db.last_insert_rowid()
+                }
+
+                let _ = db.exec_params(
+                    "INSERT OR REPLACE INTO sessions_body(doc_id, user_raw, agent_raw) VALUES (?1, ?2, ?3)",
+                    [.Int(doc_id), bsqlite.OwnedVal.text(user_raw), bsqlite.OwnedVal.text(agent_raw)],
+                )?
+
+                let _ = db.exec_params(
+                    "INSERT INTO sessions_fts(rowid, user_text, agent_text, title_text, meta_text) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    [
+                        .Int(doc_id),
+                        bsqlite.OwnedVal.text(segment_for_fts(user_raw)),
+                        bsqlite.OwnedVal.text(segment_for_fts(agent_raw)),
+                        bsqlite.OwnedVal.text(segment_for_fts(s.title)),
+                        bsqlite.OwnedVal.text(segment_for_fts(build_meta_text(s))),
+                    ],
+                )?
+            }
+            i += 1u64
+        }
+
+        if !cur_agy_stamp.is_empty() && deferred_agy_ids.is_empty() {
+            let _ = db.exec_params(
+                "INSERT OR REPLACE INTO index_meta(k, v) VALUES ('agy_summary_stamp', ?1)",
+                [bsqlite.OwnedVal.text(cur_agy_stamp)],
+            )?
+        }
+    }?
+
+    idx.last_synced_version = snap.data_version
+    idx.last_synced_agy_stamp = cur_agy_stamp
+    idx.refresh_stats()?
 }
 
+// ============================= STREAMING BODY BATCH =============================
+
+priv struct BodyJob {
+    doc_id: i64 = 0
+    source: SourceKey = .All
+    session_id: str = ""
+    title: str = ""
+    preview: str = ""
+    cwd: str = ""
+    model: str = ""
+    source_path: str = ""
+}
+
+/// Extracts full User + Agent text for at most `max_docs` unindexed sessions (newest first),
+/// streaming one file at a time and committing per batch so peak RSS stays strictly bounded.
+/// Returns `(processed, remaining)`.
 pub fn SearchIndex.index_body_batch(mut idx: SearchIndex, max_docs: u64) -> (i64, i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let _ = max_docs
-    let _ = idx.total_docs
-    (0, 0)
+    idx.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    if max_docs == 0u64 {
+        let (ib, td) = idx.refresh_stats()?
+        let rem = if td > ib { td - ib } else { 0 }
+        return (0, rem)
+    }
+
+    let rows = idx.db.query_params(
+        """
+        SELECT doc_id, source, session_id, title, preview, cwd, model, source_path
+        FROM sessions_doc
+        WHERE body_indexed = 0
+        ORDER BY last_ts DESC
+        LIMIT ?1
+        """,
+        [.Int(max_docs.to_i64())],
+    )?
+
+    if rows.is_empty() {
+        let (ib, td) = idx.refresh_stats()?
+        let rem = if td > ib { td - ib } else { 0 }
+        if rem == 0 && !idx.is_mem {
+            let _ = idx.db.exec("PRAGMA wal_checkpoint(TRUNCATE);")?
+        }
+        return (0, rem)
+    }
+
+    let jobs: Vec<BodyJob> = Vec.with_capacity(rows.len())
+    let agy_needed: Set<str> = Set.new()
+    let extra_agy_dirs: Vec<str> = idx.agy_dirs.clone()
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        if rows.get(ri) is .Some(r) {
+            let src = source_from_code(row_str(r, 1u64))
+            let sid = row_str(r, 2u64)
+            let sp = row_str(r, 7u64)
+            if src is .Agy && !sid.is_empty() {
+                let _ = agy_needed.insert(sid.clone())
+                if !sp.is_empty() {
+                    if (try std.path.parent(sp)) is .Ok(pdir) {
+                        if !extra_agy_dirs.contains(pdir) {
+                            extra_agy_dirs.push(pdir)
+                        }
+                    }
+                }
+            }
+            jobs.push(BodyJob {
+                doc_id: row_i64(r, 0u64)
+                source: src
+                session_id: sid
+                title: row_str(r, 3u64)
+                preview: row_str(r, 4u64)
+                cwd: row_str(r, 5u64)
+                model: row_str(r, 6u64)
+                source_path: sp
+            })
+        }
+        ri += 1u64
+    }
+
+    // Fetch any deferred Agy bodies in one bounded pass.
+    let agy_batch_bodies: Map<str, AgyFTSRecord> = if !agy_needed.is_empty() {
+        read_agy_fts_bodies(extra_agy_dirs.view_of(), agy_needed)
+    } else {
+        Map.new()
+    }
+
+    let processed: i64 = 0
+    idx.db.transaction { db =>
+        for j in jobs {
+            let user_raw = ""
+            let agent_raw = ""
+            if j.source is .Agy {
+                if agy_batch_bodies.get_view(j.session_id) is .Some(rv) {
+                    user_raw = rv.user_raw.clone()
+                    agent_raw = rv.agent_raw.clone()
+                } else {
+                    let tr_path = agy_transcript_path(j.source_path, j.session_id)
+                    if !tr_path.is_empty() {
+                        let (tu, ta) = extract_agy_transcript_bodies(tr_path)
+                        user_raw = tu
+                        agent_raw = ta
+                    }
+                }
+            } else {
+                let (u, a) = extract_session_bodies(j.source, j.source_path, j.session_id)
+                user_raw = u
+                agent_raw = a
+            }
+            if user_raw.is_empty() && !j.preview.trim().is_empty() {
+                user_raw = cap_head_tail(j.preview, MAX_INDEXED_USER_BYTES)
+            }
+
+            let _ = db.exec_params("UPDATE sessions_doc SET body_indexed = 1 WHERE doc_id = ?1", [.Int(j.doc_id)])?
+            let _ = db.exec_params(
+                "INSERT OR REPLACE INTO sessions_body(doc_id, user_raw, agent_raw) VALUES (?1, ?2, ?3)",
+                [.Int(j.doc_id), bsqlite.OwnedVal.text(user_raw), bsqlite.OwnedVal.text(agent_raw)],
+            )?
+            let _ = db.exec_params("DELETE FROM sessions_fts WHERE rowid = ?1", [.Int(j.doc_id)])?
+
+            let meta_str = build_meta_text(SessionInfo {
+                source: j.source
+                cwd: j.cwd.clone()
+                model: j.model.clone()
+                session_id: j.session_id.clone()
+            })
+            let _ = db.exec_params(
+                "INSERT INTO sessions_fts(rowid, user_text, agent_text, title_text, meta_text) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [
+                    .Int(j.doc_id),
+                    bsqlite.OwnedVal.text(segment_for_fts(user_raw)),
+                    bsqlite.OwnedVal.text(segment_for_fts(agent_raw)),
+                    bsqlite.OwnedVal.text(segment_for_fts(j.title)),
+                    bsqlite.OwnedVal.text(segment_for_fts(meta_str)),
+                ],
+            )?
+            processed += 1
+        }
+    }?
+
+    let (ib, td) = idx.refresh_stats()?
+    let remaining = if td > ib { td - ib } else { 0 }
+    if remaining == 0 && !idx.is_mem {
+        let _ = idx.db.exec("PRAGMA wal_checkpoint(TRUNCATE);")?
+    }
+    (processed, remaining)
 }
 
-pub fn SearchIndex.search(mut idx: SearchIndex, query: str, source: SourceKey, sort_mode: SearchSortMode, limit: u64, offset: u64) -> SearchResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let _ = query
-    let _ = source
-    let _ = sort_mode
-    let _ = limit
-    let _ = offset
+// ============================= SEARCH & RANKING =============================
+
+priv fn scan_session_from_row(r: view bsqlite.OutRow, col_off: u64) -> SessionInfo {
+    SessionInfo {
+        conv_key: row_str(r, col_off)
+        source: source_from_code(row_str(r, col_off + 1u64))
+        session_id: row_str(r, col_off + 2u64)
+        title: row_str(r, col_off + 3u64)
+        preview: row_str(r, col_off + 4u64)
+        cwd: row_str(r, col_off + 5u64)
+        model: row_str(r, col_off + 6u64)
+        source_path: row_str(r, col_off + 7u64)
+        source_mtime_nano: row_i64(r, col_off + 8u64)
+        source_size: row_i64(r, col_off + 9u64)
+        responses: row_i64(r, col_off + 10u64)
+        input: row_i64(r, col_off + 11u64)
+        output: row_i64(r, col_off + 12u64)
+        cache_read: row_i64(r, col_off + 13u64)
+        cache_write: row_i64(r, col_off + 14u64)
+        total_only: row_i64(r, col_off + 15u64)
+        total_tokens: row_i64(r, col_off + 16u64)
+        first_ts: row_i64(r, col_off + 17u64)
+        last_ts: row_i64(r, col_off + 18u64)
+    }
+}
+
+priv fn fetch_bodies_for_doc_ids(mut db: bsqlite.Database, doc_ids: [i64]) -> Map<i64, (str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<i64, (str, str)> = Map.new()
+    if doc_ids.len == 0u64 { return out }
+
+    let ph: Vec<str> = Vec.with_capacity(doc_ids.len)
+    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(doc_ids.len)
+    let i: u64 = 0u64
+    while i < doc_ids.len {
+        let pnum = i + 1u64
+        ph.push("?$pnum")
+        params.push(.Int(doc_ids[i]))
+        i += 1u64
+    }
+    let in_clause = std.text.join(ph, ",")
+    let sql = "SELECT doc_id, user_raw, agent_raw FROM sessions_body WHERE doc_id IN ($in_clause)"
+    let rows = db.query_params(sql, params.view_of())?
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        if rows.get(ri) is .Some(r) {
+            out.insert(row_i64(r, 0u64), (row_str(r, 1u64), row_str(r, 2u64)))
+        }
+        ri += 1u64
+    }
+    out
+}
+
+priv fn escape_sql_like(s: str) -> str {
+    let s1 = s.replace("\\", "\\\\")
+    let s2 = s1.replace("%", "\\%")
+    s2.replace("_", "\\_")
+}
+
+priv fn SearchIndex.search_browse(
+    mut idx: SearchIndex,
+    source: SourceKey,
+    sort_mode: SearchSortMode,
+    limit: u64,
+    offset: u64,
+    indexed_bodies: i64,
+    total_docs: i64,
+) -> SearchResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let filter_source = !(source is .All)
+    let total_matched = total_docs
+    if filter_source {
+        let crows = idx.db.query_params(
+            "SELECT count(*) FROM sessions_doc WHERE source = ?1",
+            [bsqlite.OwnedVal.text(source.code())],
+        )?
+        total_matched = if crows.get(0u64) is .Some(r) { row_i64(r, 0u64) } else { 0 }
+    }
+    if total_matched == 0 || offset.to_i64() >= total_matched {
+        return SearchResult {
+            hits: []
+            total_matched
+            indexed_bodies
+            total_docs
+        }
+    }
+
+    let order_by = if sort_mode is .Tokens {
+        "total_tokens DESC, last_ts DESC"
+    } else {
+        "last_ts DESC, total_tokens DESC"
+    }
+
+    let rows = if filter_source {
+        let sql = """
+            SELECT conv_key, source, session_id, title, preview, cwd, model,
+                   source_path, source_mtime_nano, source_size,
+                   responses, input_tok, output_tok, cache_read, cache_write,
+                   total_only, total_tokens, first_ts, last_ts
+            FROM sessions_doc
+            WHERE source = ?1
+            ORDER BY $order_by
+            LIMIT ?2 OFFSET ?3
+        """
+        idx.db.query_params(sql, [bsqlite.OwnedVal.text(source.code()), .Int(limit.to_i64()), .Int(offset.to_i64())])?
+    } else {
+        let sql = """
+            SELECT conv_key, source, session_id, title, preview, cwd, model,
+                   source_path, source_mtime_nano, source_size,
+                   responses, input_tok, output_tok, cache_read, cache_write,
+                   total_only, total_tokens, first_ts, last_ts
+            FROM sessions_doc
+            ORDER BY $order_by
+            LIMIT ?1 OFFSET ?2
+        """
+        idx.db.query_params(sql, [.Int(limit.to_i64()), .Int(offset.to_i64())])?
+    }
+
+    let hits: Vec<SearchHit> = Vec.with_capacity(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if rows.get(i) is .Some(r) {
+            hits.push(SearchHit { session: scan_session_from_row(r, 0u64) })
+        }
+        i += 1u64
+    }
+    SearchResult {
+        hits
+        total_matched
+        indexed_bodies
+        total_docs
+    }
+}
+
+priv struct FTSCandidate {
+    doc_id: i64 = 0
+    session: SessionInfo = SessionInfo {}
+    score: f64 = 0.0
+}
+
+priv fn sort_fts_candidates(mut cands: Vec<FTSCandidate>) {
+    // Stable insertion/merge-friendly sort on <=240 Top-K candidates:
+    // score ASC (more negative = better), then last_ts DESC, then total_tokens DESC.
+    let i: u64 = 1u64
+    while i < cands.len() {
+        let cur = cands[i].clone()
+        let k = i
+        while k > 0u64 {
+            let prev = cands[k - 1u64]
+            let prev_worse = if prev.score != cur.score {
+                prev.score > cur.score
+            } else if prev.session.last_ts != cur.session.last_ts {
+                prev.session.last_ts < cur.session.last_ts
+            } else {
+                prev.session.total_tokens < cur.session.total_tokens
+            }
+            if !prev_worse { break }
+            let moved_prev = prev.clone()
+            cands[k] = move moved_prev
+            k -= 1u64
+        }
+        cands[k] = move cur
+        i += 1u64
+    }
+}
+
+priv fn SearchIndex.search_fts(
+    mut idx: SearchIndex,
+    source: SourceKey,
+    fts_expr: str,
+    raw_terms: [str],
+    sort_mode: SearchSortMode,
+    limit: u64,
+    offset: u64,
+    indexed_bodies: i64,
+    total_docs: i64,
+) -> SearchResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let filter_source = !(source is .All)
+    let total_matched = 0
+    if filter_source {
+        let crows = idx.db.query_params(
+            "SELECT count(*) FROM sessions_fts JOIN sessions_doc d ON d.doc_id = sessions_fts.rowid WHERE sessions_fts MATCH ?1 AND d.source = ?2",
+            [bsqlite.OwnedVal.text(fts_expr), bsqlite.OwnedVal.text(source.code())],
+        )?
+        if crows.get(0u64) is .Some(r) { total_matched = row_i64(r, 0u64) }
+    } else {
+        let crows = idx.db.query_params(
+            "SELECT count(*) FROM sessions_fts WHERE sessions_fts MATCH ?1",
+            [bsqlite.OwnedVal.text(fts_expr)],
+        )?
+        if crows.get(0u64) is .Some(r) { total_matched = row_i64(r, 0u64) }
+    }
+
+    if total_matched == 0 || offset.to_i64() >= total_matched {
+        return SearchResult {
+            hits: []
+            total_matched
+            indexed_bodies
+            total_docs
+        }
+    }
+
+    let now_ts = (std.sys.Clock.wall().ns / 1_000_000_000).to_f64()
+    let first_term = if raw_terms.len > 0u64 { raw_terms[0u64].clone() } else { "" }
+
+    // Stage 1: Fast Top-K retrieval joining ONLY sessions_fts + compact sessions_doc (no body reads!).
+    // Weights match 4 FTS columns (user_text, agent_text, title_text, meta_text): User > Agent > Title > Meta.
+    let params: Vec<bsqlite.OwnedVal> = []
+    let p_idx: u64 = 1u64
+
+    let score_expr = if sort_mode is .Relevance {
+        let p_now = p_idx
+        p_idx += 1u64
+        params.push(.Real(now_ts))
+        "bm25(sessions_fts, 24.0, 12.0, 5.0, 1.0) - (0.35 / (1.0 + (CASE WHEN ?$p_now > d.last_ts THEN (?$p_now - d.last_ts) / 2592000.0 ELSE 0.0 END)))"
+    } else {
+        "bm25(sessions_fts, 24.0, 12.0, 5.0, 1.0)"
+    }
+
+    let p_match = p_idx
+    p_idx += 1u64
+    params.push(bsqlite.OwnedVal.text(fts_expr))
+
+    let where_sql = if filter_source {
+        let p_src = p_idx
+        p_idx += 1u64
+        params.push(bsqlite.OwnedVal.text(source.code()))
+        "sessions_fts MATCH ?$p_match AND d.source = ?$p_src"
+    } else {
+        "sessions_fts MATCH ?$p_match"
+    }
+
+    let order_sql = match sort_mode {
+        .Relevance => "rank_score ASC, d.last_ts DESC, d.total_tokens DESC"
+        .Recent => "d.last_ts DESC, rank_score ASC"
+        .Tokens => "d.total_tokens DESC, rank_score ASC"
+    }
+
+    let use_rerank_slice = sort_mode is .Relevance && !first_term.is_empty()
+    let sql_limit = if use_rerank_slice {
+        let want = limit + offset
+        if want < 240u64 { 240u64 } else { want }
+    } else {
+        limit
+    }
+    let sql_offset = if use_rerank_slice { 0u64 } else { offset }
+
+    let p_lim = p_idx
+    let p_off = p_idx + 1u64
+    params.push(.Int(sql_limit.to_i64()))
+    params.push(.Int(sql_offset.to_i64()))
+
+    let sql = """
+        SELECT d.doc_id, d.conv_key, d.source, d.session_id, d.title, d.preview, d.cwd, d.model,
+               d.source_path, d.source_mtime_nano, d.source_size,
+               d.responses, d.input_tok, d.output_tok, d.cache_read, d.cache_write,
+               d.total_only, d.total_tokens, d.first_ts, d.last_ts,
+               ($score_expr) AS rank_score
+        FROM sessions_fts
+        JOIN sessions_doc d ON d.doc_id = sessions_fts.rowid
+        WHERE $where_sql
+        ORDER BY $order_sql
+        LIMIT ?$p_lim OFFSET ?$p_off
+    """
+
+    let rows = idx.db.query_params(sql, params.view_of())?
+    let cands: Vec<FTSCandidate> = Vec.with_capacity(rows.len())
+    let doc_ids: Vec<i64> = Vec.with_capacity(rows.len())
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        if rows.get(ri) is .Some(r) {
+            let did = row_i64(r, 0u64)
+            let sess = scan_session_from_row(r, 1u64)
+            let score = row_f64(r, 20u64)
+            cands.push(FTSCandidate { doc_id: did, session: sess, score })
+            doc_ids.push(did)
+        }
+        ri += 1u64
+    }
+
+    if cands.is_empty() {
+        return SearchResult {
+            hits: []
+            total_matched
+            indexed_bodies
+            total_docs
+        }
+    }
+
+    // Stage 2: Load bodies ONLY for Top-K candidates, apply exact-phrase tier boost, and extract snippets.
+    let bodies = fetch_bodies_for_doc_ids(mut idx.db, doc_ids.view_of())?
+
+    if !first_term.is_empty() {
+        let ci: u64 = 0u64
+        while ci < cands.len() {
+            let c = cands[ci].clone()
+            let (u_raw, a_raw) = match bodies.get_view(c.doc_id) {
+                .Some(p) => (p.0.clone(), p.1.clone())
+                .None => ("", "")
+            }
+            if contains_lower_term(u_raw, first_term) {
+                c.score -= 12.0
+            } else if contains_lower_term(a_raw, first_term) {
+                c.score -= 6.0
+            } else if contains_lower_term(c.session.title, first_term) {
+                c.score -= 2.0
+            }
+            cands[ci] = move c
+            ci += 1u64
+        }
+        if sort_mode is .Relevance {
+            sort_fts_candidates(mut cands)
+        }
+    }
+
+    let start_ix = if use_rerank_slice { offset } else { 0u64 }
+    let end_ix = if start_ix + limit < cands.len() { start_ix + limit } else { cands.len() }
+
+    let hits: Vec<SearchHit> = []
+    if start_ix < end_ix {
+        let hi = start_ix
+        while hi < end_ix {
+            let c = cands[hi]
+            let (u_raw, a_raw) = match bodies.get_view(c.doc_id) {
+                .Some(p) => (p.0.clone(), p.1.clone())
+                .None => ("", "")
+            }
+            let (field, snippet) = build_hit_snippet(
+                HitSnippetFields {
+                    user_raw: u_raw
+                    agent_raw: a_raw
+                    title: c.session.title.clone()
+                    meta: build_meta_text(c.session)
+                },
+                raw_terms,
+                74u64,
+            )
+            hits.push(SearchHit {
+                session: c.session.clone()
+                score: c.score
+                match_field: field
+                match_snippet: snippet
+            })
+            hi += 1u64
+        }
+    }
+
+    SearchResult {
+        hits
+        total_matched
+        indexed_bodies
+        total_docs
+    }
+}
+
+priv fn SearchIndex.search_meta_like_fallback(
+    mut idx: SearchIndex,
+    source: SourceKey,
+    raw_terms: [str],
+    sort_mode: SearchSortMode,
+    limit: u64,
+    offset: u64,
+    indexed_bodies: i64,
+    total_docs: i64,
+) -> SearchResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let where_parts: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    let p_idx: u64 = 1u64
+
+    if !(source is .All) {
+        where_parts.push("source = ?$p_idx")
+        params.push(bsqlite.OwnedVal.text(source.code()))
+        p_idx += 1u64
+    }
+
+    let cols: Vec<str> = ["title", "preview", "cwd", "model", "session_id", "source"]
+    for rt in raw_terms {
+        let pat = "%${escape_sql_like(rt)}%"
+        let subs: Vec<str> = []
+        for col in cols {
+            subs.push("$col LIKE ?$p_idx ESCAPE '\\'")
+            params.push(bsqlite.OwnedVal.text(pat))
+            p_idx += 1u64
+        }
+        where_parts.push("(${std.text.join(subs, " OR ")})")
+    }
+    let where_sql = std.text.join(where_parts, " AND ")
+
+    let crows = idx.db.query_params("SELECT count(*) FROM sessions_doc WHERE $where_sql", params.view_of())?
+    let total_matched = if crows.get(0u64) is .Some(r) { row_i64(r, 0u64) } else { 0 }
+    if total_matched == 0 || offset.to_i64() >= total_matched {
+        return SearchResult {
+            hits: []
+            total_matched
+            indexed_bodies
+            total_docs
+        }
+    }
+
+    let order_sql = if sort_mode is .Tokens {
+        "total_tokens DESC, last_ts DESC"
+    } else {
+        "last_ts DESC, total_tokens DESC"
+    }
+    let p_lim = p_idx
+    let p_off = p_idx + 1u64
+    let q_params = params.clone()
+    q_params.push(.Int(limit.to_i64()))
+    q_params.push(.Int(offset.to_i64()))
+
+    let sql = """
+        SELECT doc_id, conv_key, source, session_id, title, preview, cwd, model,
+               source_path, source_mtime_nano, source_size,
+               responses, input_tok, output_tok, cache_read, cache_write,
+               total_only, total_tokens, first_ts, last_ts
+        FROM sessions_doc
+        WHERE $where_sql
+        ORDER BY $order_sql
+        LIMIT ?$p_lim OFFSET ?$p_off
+    """
+    let rows = idx.db.query_params(sql, q_params.view_of())?
+    let doc_ids: Vec<i64> = Vec.with_capacity(rows.len())
+    let sessions: Vec<SessionInfo> = Vec.with_capacity(rows.len())
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        if rows.get(ri) is .Some(r) {
+            doc_ids.push(row_i64(r, 0u64))
+            sessions.push(scan_session_from_row(r, 1u64))
+        }
+        ri += 1u64
+    }
+
+    let bodies = fetch_bodies_for_doc_ids(mut idx.db, doc_ids.view_of())?
+    let hits: Vec<SearchHit> = Vec.with_capacity(sessions.len())
+    let hi: u64 = 0u64
+    while hi < sessions.len() {
+        let s = sessions[hi]
+        let (u_raw, a_raw) = match bodies.get_view(doc_ids[hi]) {
+            .Some(p) => (p.0.clone(), p.1.clone())
+            .None => ("", "")
+        }
+        let (field, snippet) = build_hit_snippet(
+            HitSnippetFields {
+                user_raw: u_raw
+                agent_raw: a_raw
+                title: s.title.clone()
+                meta: build_meta_text(s)
+            },
+            raw_terms,
+            74u64,
+        )
+        hits.push(SearchHit {
+            session: s.clone()
+            score: 0.0
+            match_field: field
+            match_snippet: snippet
+        })
+        hi += 1u64
+    }
+    SearchResult {
+        hits
+        total_matched
+        indexed_bodies
+        total_docs
+    }
+}
+
+priv fn SearchIndex.search_body_like_fallback(
+    mut idx: SearchIndex,
+    source: SourceKey,
+    raw_terms: [str],
+    sort_mode: SearchSortMode,
+    limit: u64,
+    offset: u64,
+    indexed_bodies: i64,
+    total_docs: i64,
+) -> SearchResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let where_parts: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    let p_idx: u64 = 1u64
+
+    if !(source is .All) {
+        where_parts.push("d.source = ?$p_idx")
+        params.push(bsqlite.OwnedVal.text(source.code()))
+        p_idx += 1u64
+    }
+
+    let cols: Vec<str> = ["b.user_raw", "b.agent_raw", "d.title", "d.cwd", "d.model", "d.session_id", "d.source"]
+    for rt in raw_terms {
+        let pat = "%${escape_sql_like(rt)}%"
+        let subs: Vec<str> = []
+        for col in cols {
+            subs.push("$col LIKE ?$p_idx ESCAPE '\\'")
+            params.push(bsqlite.OwnedVal.text(pat))
+            p_idx += 1u64
+        }
+        where_parts.push("(${std.text.join(subs, " OR ")})")
+    }
+    let where_sql = std.text.join(where_parts, " AND ")
+
+    let crows = idx.db.query_params(
+        "SELECT count(*) FROM sessions_doc d LEFT JOIN sessions_body b ON b.doc_id = d.doc_id WHERE $where_sql",
+        params.view_of(),
+    )?
+    let total_matched = if crows.get(0u64) is .Some(r) { row_i64(r, 0u64) } else { 0 }
+    if total_matched == 0 || offset.to_i64() >= total_matched {
+        return SearchResult {
+            hits: []
+            total_matched
+            indexed_bodies
+            total_docs
+        }
+    }
+
+    let order_sql = if sort_mode is .Tokens {
+        "d.total_tokens DESC, d.last_ts DESC"
+    } else {
+        "d.last_ts DESC, d.total_tokens DESC"
+    }
+    let p_lim = p_idx
+    let p_off = p_idx + 1u64
+    let q_params = params.clone()
+    q_params.push(.Int(limit.to_i64()))
+    q_params.push(.Int(offset.to_i64()))
+
+    let sql = """
+        SELECT d.conv_key, d.source, d.session_id, d.title, d.preview, d.cwd, d.model,
+               d.source_path, d.source_mtime_nano, d.source_size,
+               d.responses, d.input_tok, d.output_tok, d.cache_read, d.cache_write,
+               d.total_only, d.total_tokens, d.first_ts, d.last_ts,
+               coalesce(b.user_raw, ''), coalesce(b.agent_raw, '')
+        FROM sessions_doc d
+        LEFT JOIN sessions_body b ON b.doc_id = d.doc_id
+        WHERE $where_sql
+        ORDER BY $order_sql
+        LIMIT ?$p_lim OFFSET ?$p_off
+    """
+    let rows = idx.db.query_params(sql, q_params.view_of())?
+    let hits: Vec<SearchHit> = Vec.with_capacity(rows.len())
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        if rows.get(ri) is .Some(r) {
+            let s = scan_session_from_row(r, 0u64)
+            let u_raw = row_str(r, 19u64)
+            let a_raw = row_str(r, 20u64)
+            let (field, snippet) = build_hit_snippet(
+            HitSnippetFields {
+                user_raw: u_raw
+                agent_raw: a_raw
+                title: s.title.clone()
+                meta: build_meta_text(s)
+            },
+            raw_terms,
+            74u64,
+        )
+            hits.push(SearchHit {
+                session: s
+                score: 0.0
+                match_field: field
+                match_snippet: snippet
+            })
+        }
+        ri += 1u64
+    }
+    SearchResult {
+        hits
+        total_matched
+        indexed_bodies
+        total_docs
+    }
+}
+
+/// Queries the SQLite FTS5 index with BM25 weighting prioritizing User > Agent > Title > Meta,
+/// supporting empty-query browse mode, source filtering, all 3 sort modes, pagination, and snippets.
+pub fn SearchIndex.search(
+    mut idx: SearchIndex,
+    query: str,
+    source: SourceKey,
+    sort_mode: SearchSortMode,
+    limit: u64,
+    offset: u64,
+) -> SearchResult needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let cap = if limit == 0u64 { 200u64 } else { limit }
+    let (indexed_bodies, total_docs) = if idx.stats_loaded {
+        (idx.indexed_bodies, idx.total_docs)
+    } else {
+        idx.refresh_stats()?
+    }
+
+    let q_trim = query.trim()
+    if q_trim.is_empty() {
+        return idx.search_browse(source, sort_mode, cap, offset, indexed_bodies, total_docs)?
+    }
+
+    let parsed = parse_fts_query(q_trim)
+    if !parsed.fts_expr.is_empty() {
+        let fts_res = try idx.search_fts(
+            source,
+            parsed.fts_expr,
+            parsed.raw_terms.view_of(),
+            sort_mode,
+            cap,
+            offset,
+            indexed_bodies,
+            total_docs,
+        )
+        if fts_res is .Ok(res) {
+            if res.total_matched > 0 { return res }
+        }
+        // Fast metadata-only substring fallback ONLY for pure-ASCII mid-word suffix queries.
+        if !parsed.raw_terms.is_empty() && !contains_cjk_run(q_trim, 2u64) {
+            return idx.search_meta_like_fallback(
+                source,
+                parsed.raw_terms.view_of(),
+                sort_mode,
+                cap,
+                offset,
+                indexed_bodies,
+                total_docs,
+            )?
+        }
+        return SearchResult {
+            hits: []
+            total_matched: 0
+            indexed_bodies
+            total_docs
+        }
+    }
+
+    // Punctuation-only query fallback when no word/CJK FTS tokens exist.
+    if !parsed.raw_terms.is_empty() {
+        return idx.search_body_like_fallback(
+            source,
+            parsed.raw_terms.view_of(),
+            sort_mode,
+            cap,
+            offset,
+            indexed_bodies,
+            total_docs,
+        )?
+    }
+
     SearchResult {
         hits: []
         total_matched: 0
-        indexed_bodies: idx.indexed_bodies
-        total_docs: idx.total_docs
+        indexed_bodies
+        total_docs
     }
 }

@@ -1,0 +1,856 @@
+/// Comprehensive unit & integration tests for TokBar's Blood search engine:
+/// segmentation, HeadTailBuf, snippets, FTS5 + BM25 ranking, multi-chunk Agy aggregation,
+/// live transcript.jsonl fallback, Codex zstd streaming & dedup, contentless delete/re-index,
+/// all agent preview loaders, and <5ms query latency benchmark.
+namespace tokbar
+
+test "segment_for_fts: CamelCase, acronym, digit, underscore, and CJK bigrams" {
+    assert segment_for_fts("MermaidRenderer") == "mermaidrenderer mermaid renderer"
+    assert segment_for_fts("HTTPServer") == "httpserver http server"
+    assert segment_for_fts("HTML5Parser") == "html5parser html 5 parser"
+    assert segment_for_fts("camel_case") == "camel case"
+
+    let seg = segment_for_fts("Codex菜单栏搜索cmd+k")
+    let want: Vec<str> = ["codex", "菜单", "单栏", "栏搜", "搜索", "索", "cmd", "k"]
+    for p in want {
+        assert seg.contains(p)
+    }
+
+    let q1 = parse_fts_query("codex菜单栏")
+    assert q1.fts_expr.contains("\"codex\"*")
+    assert q1.fts_expr.contains("\"菜单\"")
+    assert q1.fts_expr.contains("\"单栏\"")
+    assert q1.single_cjk_terms.is_empty()
+
+    let q_single = parse_fts_query("热")
+    assert q_single.base_fts_expr.is_empty()
+    assert q_single.single_cjk_terms.len() == 1u64
+    assert q_single.single_cjk_terms[0u64] == "热"
+    assert q_single.fts_expr == "\"热\"*"
+    assert q_single.raw_terms.len() == 1u64
+
+    let q_phrase = build_fts_query("\"hello world\"")
+    assert q_phrase == "\"hello world\""
+
+    let q_camel = build_fts_query("MermaidRenderer")
+    assert q_camel == "\"mermaid\" \"renderer\"*"
+
+    let q_html = build_fts_query("HTML5Parser")
+    assert q_html == "\"html\" \"5\" \"parser\"*"
+
+    // Syntax injection characters must always produce safe quoted FTS5 expressions.
+    let q_inj = build_fts_query("foo OR bar NOT (title:baz) \"unclosed * ^")
+    assert !q_inj.is_empty()
+    assert q_inj.contains("\"foo\"*")
+    assert q_inj.contains("\"baz\"*")
+
+    // Snippet extraction centers around hit for both CJK and case-insensitive ASCII.
+    let snip_cjk = build_match_snippet("前面有很多背景说明文字，后来发现渲染列表的时候感觉蛮卡的，希望优化一下性能。", "感觉蛮卡的", 32u64)
+    assert snip_cjk.contains("感觉蛮卡的")
+    let snip_ascii = build_match_snippet("We investigated NativeMermaidRenderer performance regressions across views.", "mermaidrenderer", 40u64)
+    assert snip_ascii.contains("MermaidRenderer")
+}
+
+test "HeadTailBuf preserves head, rolling tail, single-turn cap, and UTF-8 boundaries" {
+    // 1. Lossless below limit
+    let small = HeadTailBuf.new(2048u64, 512u64)
+    small.add("第一轮提问：菜单栏布局")
+    small.add("第二轮提问：热力图配色")
+    let small_out = small.to_str()
+    assert small_out.contains("第一轮提问：菜单栏布局")
+    assert small_out.contains("第二轮提问：热力图配色")
+    assert !small_out.contains("\n...\n")
+
+    // 2. Overflow preserves opening head and final rolling tail while staying bounded & valid UTF-8
+    let buf = HeadTailBuf.new(512u64, 180u64)
+    buf.add("开场关键词：纯原生渲染调研")
+    let i: u64 = 0u64
+    while i < 30u64 {
+        buf.add("中间填充轮次_$i 这是一段很长的中文与ASCII混合填充内容_filler_padding_text")
+        i += 1u64
+    }
+    buf.add("最终提问：感觉蛮卡的，需要优化滚动性能")
+    let out = buf.to_str()
+    assert out.contains("开场关键词")
+    assert out.contains("\n...\n")
+    assert out.contains("感觉蛮卡的，需要优化滚动性能")
+    assert out.len() <= 560u64
+    // Verify valid UTF-8 round-trip via decode_char over entire buffer.
+    let pos: u64 = 0u64
+    while pos < out.len() {
+        let dec = std.text.decode_char(out, pos)
+        assert dec.len > 0u64
+        pos += dec.len
+    }
+    assert pos == out.len()
+}
+
+priv fn write_omp_jsonl(path: str, id: str, title: str, cwd: str, u1: str, u2: str, a2: str, ts: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sb = std.text.Builder.new()
+    sb.push_str("{\"type\":\"title\",\"v\":1,\"title\":\"$title\"}\n")
+    sb.push_str("{\"type\":\"session\",\"version\":3,\"id\":\"$id\",\"timestamp\":\"$ts\",\"cwd\":\"$cwd\"}\n")
+    sb.push_str("{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"$ts\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"$u1\"}]}}\n")
+    sb.push_str("{\"type\":\"message\",\"id\":\"m2\",\"timestamp\":\"$ts\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-4\",\"content\":[{\"type\":\"text\",\"text\":\"好的，收到。\"}]}}\n")
+    sb.push_str("{\"type\":\"message\",\"id\":\"m3\",\"timestamp\":\"$ts\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"$u2\"}]}}\n")
+    sb.push_str("{\"type\":\"message\",\"id\":\"m4\",\"timestamp\":\"$ts\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-4\",\"content\":[{\"type\":\"text\",\"text\":\"$a2\"}]}}\n")
+    std.sys.Fs.write(path, std.bytes.of_str(sb.finish()))?
+}
+
+test "SearchIndex BM25 priority (user > agent > title > meta), sort modes, pagination, and persistence" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("tokbar-search-bm25")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let omp_dir = "$dir/omp"
+        std.sys.Fs.make_dir_all(omp_dir)?
+
+        let p_meta = "$omp_dir/s_meta.jsonl"
+        let p_title = "$omp_dir/s_title.jsonl"
+        let p_agent = "$omp_dir/s_agent.jsonl"
+        let p_user = "$omp_dir/s_user.jsonl"
+
+        write_omp_jsonl(p_meta, "id-meta", "普通配置任务", "$dir/菜单栏热力图项目", "初始化项目", "看下构建状态", "构建完成。", "2026-12-10T13:04:00Z")?
+        write_omp_jsonl(p_title, "id-title", "重构菜单栏热力图布局", "/Users/dev/app", "调整网格颜色", "再微调圆角", "圆角已改成 3px。", "2026-12-10T13:03:00Z")?
+        write_omp_jsonl(p_agent, "id-agent", "日常研发会话", "/Users/dev/app", "看下这个接口", "帮我梳理改动", "我已经完成菜单栏热力图的夜间配色和悬停详情修复。", "2026-12-10T13:02:00Z")?
+        write_omp_jsonl(p_user, "id-user", "日常讨论", "/Users/dev/app", "先聊聊需求", "请帮我检查菜单栏热力图点击为什么不刷新", "排查完是刷新信号没触发，已修复。", "2026-12-10T13:01:00Z")?
+
+        // Create OpenCode SQLite DB whose deep assistant turn mentions "codex菜单栏搜索".
+        let oc_db_path = "$dir/opencode.db"
+        {
+            let oc_db = bsqlite.Database.open_rw(oc_db_path)?
+            defer bsqlite.Database.close(move oc_db)
+            let _ = oc_db.exec("""
+                CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT, model TEXT, time_updated INTEGER);
+                CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+                CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT);
+                INSERT INTO session_v2 VALUES ('oc-deep', 'Misc task', '/Users/dev/oc', 'gpt-5', 1700000000);
+                INSERT INTO session_message VALUES ('m-u1', 'oc-deep', 'user', 1000, '{}');
+                INSERT INTO session_message VALUES ('m-a1', 'oc-deep', 'assistant', 2000, '{"modelID":"gpt-5"}');
+                INSERT INTO session_part VALUES ('m-u1', 'oc-deep', 0, 'text', '{"text":"hello"}');
+                INSERT INTO session_part VALUES ('m-a1', 'oc-deep', 0, 'text', '{"text":"我们已经接入codex菜单栏搜索索引，欢迎试用"}');
+            """)?
+        }
+
+        // Meta/title have NEWER last_ts and MORE tokens so ONLY BM25 priority ranks user > agent > title > meta!
+        let snap = Snapshot {
+            data_version: 1u64
+            sessions: [
+                SessionInfo { conv_key: "omp:id-meta", source: .OMP, session_id: "id-meta", title: "普通配置任务", cwd: "$dir/菜单栏热力图项目", source_path: p_meta, total_tokens: 9000, last_ts: 1765371840 },
+                SessionInfo { conv_key: "omp:id-title", source: .OMP, session_id: "id-title", title: "重构菜单栏热力图布局", cwd: "/Users/dev/app", source_path: p_title, total_tokens: 8000, last_ts: 1765371780 },
+                SessionInfo { conv_key: "omp:id-agent", source: .OMP, session_id: "id-agent", title: "日常研发会话", cwd: "/Users/dev/app", source_path: p_agent, total_tokens: 5000, last_ts: 1765371720 },
+                SessionInfo { conv_key: "omp:id-user", source: .OMP, session_id: "id-user", title: "日常讨论", cwd: "/Users/dev/app", source_path: p_user, total_tokens: 3000, last_ts: 1765371660 },
+                SessionInfo { conv_key: "opencode:oc-deep", source: .OpenCode, session_id: "oc-deep", title: "Misc task", cwd: "/Users/dev/oc", model: "gpt-5", source_path: oc_db_path, total_tokens: 15000, last_ts: 1765370000 },
+            ]
+        }
+
+        let idx_path = "$dir/search_index_blood_v1.sqlite"
+        {
+            let idx = open_search_index(idx_path)?
+            defer SearchIndex.close(move idx)
+
+            let (ib0, td0) = idx.sync_snapshot(snap, [])?
+            assert td0 == 5
+            assert ib0 == 0
+
+            let (proc, rem) = idx.index_body_batch(20u64)?
+            assert proc == 5
+            assert rem == 0
+
+            // 1. Relevance mode strictly ranks user > agent > title > meta!
+            let res = idx.search("菜单栏热力图", .All, .Relevance, 20u64, 0u64)?
+            assert res.total_matched == 4
+            assert res.hits.len() == 4u64
+            assert res.hits[0u64].session.session_id == "id-user"
+            assert res.hits[1u64].session.session_id == "id-agent"
+            assert res.hits[2u64].session.session_id == "id-title"
+            assert res.hits[3u64].session.session_id == "id-meta"
+            assert res.hits[0u64].match_field == "user"
+            assert res.hits[0u64].match_snippet.contains("菜单栏热力图")
+            assert res.hits[1u64].match_field == "agent"
+            assert res.hits[2u64].match_field == "title"
+            assert res.hits[3u64].match_field == "meta"
+
+            // 2. Recent mode orders by last_ts DESC (id-meta newest!)
+            let res_recent = idx.search("菜单栏热力图", .All, .Recent, 20u64, 0u64)?
+            assert res_recent.hits[0u64].session.session_id == "id-meta"
+            assert res_recent.hits[3u64].session.session_id == "id-user"
+
+            // 3. Tokens mode orders by total_tokens DESC
+            let res_tokens = idx.search("菜单栏热力图", .All, .Tokens, 20u64, 0u64)?
+            assert res_tokens.hits[0u64].session.session_id == "id-meta"
+
+            // 4. Pagination (offset + limit)
+            let page2 = idx.search("菜单栏热力图", .All, .Relevance, 2u64, 2u64)?
+            assert page2.total_matched == 4
+            assert page2.hits.len() == 2u64
+            assert page2.hits[0u64].session.session_id == "id-title"
+            assert page2.hits[1u64].session.session_id == "id-meta"
+
+            // 5. Empty-query browse mode + source filtering
+            let browse_all = idx.search("", .All, .Tokens, 10u64, 0u64)?
+            assert browse_all.total_matched == 5
+            assert browse_all.hits[0u64].session.session_id == "oc-deep"
+            let browse_oc = idx.search("", .OpenCode, .Recent, 10u64, 0u64)?
+            assert browse_oc.total_matched == 1
+            assert browse_oc.hits[0u64].session.session_id == "oc-deep"
+
+            // 6. Mixed ASCII+CJK without spaces hits OpenCode agent body
+            let mixed = idx.search("codex菜单栏搜索", .All, .Relevance, 10u64, 0u64)?
+            assert mixed.total_matched == 1
+            assert mixed.hits[0u64].session.session_id == "oc-deep"
+            assert mixed.hits[0u64].match_field == "agent"
+
+            // 7. 1-char CJK ("热" and trailing char "图") hits FTS5 directly
+            let r_single = idx.search("热", .All, .Relevance, 10u64, 0u64)?
+            assert r_single.total_matched == 4
+            let r_trail = idx.search("图", .All, .Relevance, 10u64, 0u64)?
+            assert r_trail.total_matched == 4
+
+            // 8. Injection query must not fail SQL
+            let r_inj = idx.search("foo OR bar NOT (user_text:x) \"unmatched *", .All, .Relevance, 10u64, 0u64)?
+            assert r_inj.total_matched == 0
+        }
+
+        // 9. Verify persistence after close & reopen
+        let idx2 = open_search_index(idx_path)?
+        defer SearchIndex.close(move idx2)
+        let (ib2, td2) = idx2.stats()
+        assert ib2 == 5
+        assert td2 == 5
+        let res2 = idx2.search("菜单栏热力图", .All, .Relevance, 10u64, 0u64)?
+        assert res2.total_matched == 4
+        assert res2.hits[0u64].session.session_id == "id-user"
+    }
+}
+
+test "SearchIndex Agy multi-chunk conversations_fts_content, CamelCase, webview, and late chunk sync" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("tokbar-agy-chunks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let app_dir = "$dir/antigravity-cli"
+        let conv_dir = "$app_dir/conversations"
+        std.sys.Fs.make_dir_all(conv_dir)?
+
+        // Create production-layout `conversations_fts_content` shadow table (c0..c14)
+        // matching Antigravity's real DB (c0=conv_id, c1=chunk_index, c3=chunk_last_step, c13=user_body, c14=agent_body).
+        let sum_db_path = "$app_dir/conversation_summaries.db"
+        {
+            let db = bsqlite.Database.open_rw(sum_db_path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("""
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    workspace_uris TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE conversations_fts_content (
+                    id INTEGER PRIMARY KEY,
+                    c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14
+                );
+                INSERT INTO conversation_summaries VALUES ('conv-chunked', '处理工单#81', '处理工单#81', '["file:///Users/dev/popleap"]');
+                INSERT INTO conversation_summaries VALUES ('conv-delayed', '延迟入库会话', '延迟入库会话', '["file:///Users/dev/popleap"]');
+                INSERT INTO conversations_fts_content(c0, c1, c3, c13, c14) VALUES ('conv-chunked', -1, 0, '', '');
+                INSERT INTO conversations_fts_content(c0, c1, c3, c13, c14) VALUES (
+                    'conv-chunked', 0, 120,
+                    '<external_system_instructions>secret_noise_token_xyz</external_system_instructions>' || char(10) ||
+                    '第一轮很长的用户描述：为什么这个预览是 webview 呢，我要的是纯原生渲染方案，帮忙调研开源的 SwiftUI Markdown 渲染库并且对比性能表现与内存占用。',
+                    '第一轮回复：已调研完成，开始替换。'
+                );
+                INSERT INTO conversations_fts_content(c0, c1, c3, c13, c14) VALUES (
+                    'conv-chunked', 1, 240,
+                    '感觉蛮卡的，行内代码块样式也有点细节问题',
+                    '定位到两个核心根因：NativeMermaidRenderer 和 highlight.min.js'
+                );
+            """)?
+        }
+
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let s_chunked = SessionInfo {
+            conv_key: "agy:$conv_dir/conv-chunked.db"
+            source: .Agy
+            session_id: "conv-chunked"
+            title: "处理工单#81"
+            preview: "处理工单#81"
+            cwd: "/Users/dev/popleap"
+            source_path: "$conv_dir/conv-chunked.db"
+            total_tokens: 50000
+            last_ts: now - 7200
+        }
+        let s_delayed = SessionInfo {
+            conv_key: "agy:$conv_dir/conv-delayed.db"
+            source: .Agy
+            session_id: "conv-delayed"
+            title: "延迟入库会话"
+            preview: "延迟入库会话"
+            cwd: "/Users/dev/popleap"
+            source_path: "$conv_dir/conv-delayed.db"
+            total_tokens: 12000
+            last_ts: now - 7200
+        }
+        let snap = Snapshot {
+            data_version: 1u64
+            sessions: [s_chunked.clone(), s_delayed.clone()]
+        }
+
+        let idx = open_search_index(":memory:")?
+        defer SearchIndex.close(move idx)
+
+        let agy_dirs: Vec<str> = [conv_dir.clone()]
+        let (ib, td) = idx.sync_snapshot(snap, agy_dirs.view_of())?
+        assert ib == 2
+        assert td == 2
+
+        // 1. Late shorter chunk ("感觉蛮卡的") must be searchable!
+        let r_lag = idx.search("感觉蛮卡的", .All, .Recent, 10u64, 0u64)?
+        assert r_lag.total_matched == 1
+        assert r_lag.hits[0u64].session.session_id == "conv-chunked"
+        assert r_lag.hits[0u64].match_field == "user"
+        assert r_lag.hits[0u64].match_snippet.contains("感觉蛮卡的")
+
+        // 2. Early chunk ("webview" & "纯原生渲染方案") must ALSO be searchable!
+        let r_wv = idx.search("webview", .All, .Relevance, 10u64, 0u64)?
+        assert r_wv.total_matched == 1
+        assert r_wv.hits[0u64].session.session_id == "conv-chunked"
+        let r_early = idx.search("纯原生渲染方案", .All, .Relevance, 10u64, 0u64)?
+        assert r_early.total_matched == 1
+
+        // 3. <external_system_instructions> noise must be stripped!
+        let r_noise = idx.search("secret_noise_token_xyz", .All, .Relevance, 10u64, 0u64)?
+        assert r_noise.total_matched == 0
+
+        // 4. CamelCase identifier ("MermaidRenderer", "Mermaid", "Renderer") & dotted name ("highlight.min") hit via FTS5!
+        let queries: Vec<str> = ["MermaidRenderer", "Mermaid", "Renderer", "highlight.min"]
+        for q in queries {
+            let rq = idx.search(q, .All, .Relevance, 10u64, 0u64)?
+            assert rq.total_matched == 1
+            assert rq.hits[0u64].session.session_id == "conv-chunked"
+        }
+
+        // 5. load_session_preview skips c1 = -1 and loads real turns from chunks 0..1!
+        let turns = load_session_preview(s_chunked, 6u64)
+        assert turns.len() >= 2u64
+        assert turns[0u64].role == "user"
+        assert turns[0u64].text.contains("第一轮")
+
+        // 6. Simulate Antigravity lazily flushing chunk 2 + delayed session body (size changes!)
+        {
+            let db2 = bsqlite.Database.open_rw(sum_db_path)?
+            defer bsqlite.Database.close(move db2)
+            let _ = db2.exec("""
+                INSERT INTO conversations_fts_content(c0, c1, c3, c13, c14) VALUES ('conv-chunked', 2, 360, '行内代码块样式直角有点太硬了吧', '已改成 4px 圆角。');
+                INSERT INTO conversations_fts_content(c0, c1, c3, c13, c14) VALUES ('conv-delayed', 0, 42, '终于异步写入全文检索表了', '确认已经收到。');
+            """)?
+        }
+
+        // Sync again with SAME snap.data_version — must detect changed DB stamp and re-index via contentless delete!
+        let _ = idx.sync_snapshot(snap, agy_dirs.view_of())?
+        let r_ch2 = idx.search("直角有点太硬", .All, .Recent, 10u64, 0u64)?
+        assert r_ch2.total_matched == 1
+        assert r_ch2.hits[0u64].session.session_id == "conv-chunked"
+        let r_del = idx.search("异步写入全文检索", .All, .Recent, 10u64, 0u64)?
+        assert r_del.total_matched == 1
+        assert r_del.hits[0u64].session.session_id == "conv-delayed"
+    }
+}
+
+test "SearchIndex Agy live transcript.jsonl fallback ('搜索有问题吧') and preview" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("tokbar-agy-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let app_dir = "$dir/antigravity-cli"
+        let conv_dir = "$app_dir/conversations"
+        let sid = "conv-live-1"
+        let tr_dir = "$app_dir/brain/$sid/.system_generated/logs"
+        std.sys.Fs.make_dir_all(conv_dir)?
+        std.sys.Fs.make_dir_all(tr_dir)?
+
+        let tr_path = "$tr_dir/transcript.jsonl"
+        let tr_sb = std.text.Builder.new()
+        tr_sb.push_str("{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\n搜索有问题吧？左边记录明明有\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\ntime=now\\n</ADDITIONAL_METADATA>\"}\n")
+        tr_sb.push_str("{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"已经定位到多 chunk 丢失问题，准备修复。\"}\n")
+        std.sys.Fs.write(tr_path, std.bytes.of_str(tr_sb.finish()))?
+
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let sess = SessionInfo {
+            conv_key: "agy:$conv_dir/$sid.db"
+            source: .Agy
+            session_id: sid
+            title: "Fix 会话搜索无匹配问题"
+            source_path: "$conv_dir/$sid.db"
+            total_tokens: 3000
+            last_ts: now
+        }
+        let snap = Snapshot {
+            data_version: 1u64
+            sessions: [sess.clone()]
+        }
+
+        let idx = open_search_index(":memory:")?
+        defer SearchIndex.close(move idx)
+        let agy_dirs: Vec<str> = [conv_dir]
+        let _ = idx.sync_snapshot(snap, agy_dirs.view_of())?
+
+        let r_q = idx.search("搜索有问题吧", .Agy, .Relevance, 10u64, 0u64)?
+        assert r_q.total_matched == 1
+        assert r_q.hits[0u64].match_field == "user"
+        assert r_q.hits[0u64].match_snippet.contains("搜索有问题吧")
+
+        let r_u = idx.search("左边记录明明有", .Agy, .Relevance, 10u64, 0u64)?
+        assert r_u.total_matched == 1
+
+        let r_a = idx.search("多 chunk 丢失", .Agy, .Relevance, 10u64, 0u64)?
+        assert r_a.total_matched == 1
+        assert r_a.hits[0u64].match_field == "agent"
+
+        let turns = load_session_preview(sess, 6u64)
+        assert turns.len() == 2u64
+        assert turns[0u64].role == "user"
+        assert turns[0u64].text.contains("搜索有问题吧")
+        assert turns[1u64].role == "assistant"
+        assert turns[1u64].text.contains("多 chunk 丢失")
+    }
+}
+
+test "Codex .jsonl + .jsonl.zst streaming, preamble filter, dual-emit dedup, and conv_key dedup" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("tokbar-codex-zst")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let sb = std.text.Builder.new()
+        sb.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<permissions instructions>ignore_me_perm_block</permissions instructions>\"}]}}\n")
+        let rep_log = std.text.repeat("build_log_line_12345 ", 1400u64)
+        let big_log = "首轮开场白关键词 $rep_log"
+        sb.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"$big_log\"}}\n")
+        sb.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"$big_log\"}]}}\n")
+        let mid_text = std.text.repeat("middle_filler_turn_text ", 120u64)
+        let i: u64 = 0u64
+        while i < 40u64 {
+            sb.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"turn_$i $mid_text\"}}\n")
+            i += 1u64
+        }
+        sb.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"感觉蛮卡的，最终排查完成\"}}\n")
+        sb.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"感觉蛮卡的，最终排查完成\"}]}}\n")
+        sb.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"已全部优化为纯原生渲染。\"}}\n")
+        sb.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"已全部优化为纯原生渲染。\"}]}}\n")
+
+        let plain_str = sb.finish()
+        let plain_bytes = std.bytes.of_str(plain_str)
+        let jsonl_path = "$dir/rollout-long.jsonl"
+        let zst_path = "$dir/rollout-long.jsonl.zst"
+        std.sys.Fs.write(jsonl_path, plain_bytes.clone())?
+        let compressed = std.compress.zstd.compress(plain_bytes.view_of())
+        std.sys.Fs.write(zst_path, compressed)?
+
+        // Verify both plain .jsonl and zstd .jsonl.zst produce identical deduplicated HeadTail bodies!
+        let (u_plain, a_plain) = extract_codex_bodies(jsonl_path)
+        let (u_zst, a_zst) = extract_codex_bodies(zst_path)
+        assert u_plain == u_zst
+        assert a_plain == a_zst
+        assert !u_zst.contains("ignore_me_perm_block")
+        assert u_zst.contains("首轮开场白关键词")
+        assert u_zst.contains("感觉蛮卡的，最终排查完成")
+        assert std.text.count(u_zst, "感觉蛮卡的，最终排查完成") == 1u64
+        assert std.text.count(a_zst, "已全部优化为纯原生渲染") == 1u64
+
+        // Verify preview on .jsonl.zst skips preamble and deduplicates dual-emitted turns!
+        let s_zst = SessionInfo {
+            conv_key: "codex:thread-1"
+            source: .Codex
+            session_id: "thread-1"
+            title: "Codex zst rollout"
+            source_path: zst_path.clone()
+            total_tokens: 99000
+            last_ts: 1765372000
+        }
+        let turns = load_session_preview(s_zst, 4u64)
+        assert !turns.is_empty()
+        assert !turns[0u64].text.contains("ignore_me_perm_block")
+        if turns.len() >= 2u64 {
+            assert turns[0u64].text != turns[1u64].text
+        }
+
+        // Verify duplicate conv_key (e.g. sessions/ + archived_sessions/) does NOT fail Error.Constraint!
+        let dup_sess = SessionInfo {
+            conv_key: "codex:thread-1"
+            source: .Codex
+            session_id: "thread-1"
+            title: "Older archived copy"
+            source_path: jsonl_path
+            total_tokens: 50000
+            last_ts: 1765371000
+        }
+        let snap = Snapshot {
+            data_version: 1u64
+            sessions: [dup_sess, s_zst]
+        }
+        let idx = open_search_index(":memory:")?
+        defer SearchIndex.close(move idx)
+        let (_, td) = idx.sync_snapshot(snap, [])?
+        assert td == 1
+        let (proc, rem) = idx.index_body_batch(10u64)?
+        assert proc == 1
+        assert rem == 0
+        let res = idx.search("最终排查完成", .Codex, .Relevance, 10u64, 0u64)?
+        assert res.total_matched == 1
+        assert res.hits[0u64].session.title == "Codex zst rollout"
+    }
+}
+
+test "Contentless FTS5 delete, re-index update, and session removal" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let idx = open_search_index(":memory:")?
+        defer SearchIndex.close(move idx)
+
+        let snap1 = Snapshot {
+            data_version: 1u64
+            sessions: [
+                SessionInfo { conv_key: "amp:s1", source: .Amp, session_id: "s1", title: "初始主题 alpha_old", preview: "旧内容 oldtoken_abc", total_tokens: 100, last_ts: 1000 },
+                SessionInfo { conv_key: "amp:s2", source: .Amp, session_id: "s2", title: "保留会话 keep_me", preview: "常驻内容", total_tokens: 200, last_ts: 2000 },
+            ]
+        }
+        let _ = idx.sync_snapshot(snap1, [])?
+        let r1 = idx.search("oldtoken_abc", .All, .Relevance, 10u64, 0u64)?
+        assert r1.total_matched == 1
+
+        // Update s1 (remove old token, add new token) and remove s2!
+        let snap2 = Snapshot {
+            data_version: 2u64
+            sessions: [
+                SessionInfo { conv_key: "amp:s1", source: .Amp, session_id: "s1", title: "更新主题 beta_new", preview: "新内容 newtoken_xyz", total_tokens: 300, last_ts: 3000 },
+            ]
+        }
+        let (ib2, td2) = idx.sync_snapshot(snap2, [])?
+        assert td2 == 1
+        assert ib2 == 1
+
+        // Old token and deleted session must NOT match anymore!
+        let r_old = idx.search("oldtoken_abc", .All, .Relevance, 10u64, 0u64)?
+        assert r_old.total_matched == 0
+        let r_gone = idx.search("keep_me", .All, .Relevance, 10u64, 0u64)?
+        assert r_gone.total_matched == 0
+        // New token must match!
+        let r_new = idx.search("newtoken_xyz", .All, .Relevance, 10u64, 0u64)?
+        assert r_new.total_matched == 1
+        assert r_new.hits[0u64].session.title == "更新主题 beta_new"
+    }
+}
+
+test "All other agent extractors & load_session_preview (OpenCode fallback, Claude, Cursor, Copilot, Zed, Gemini, Cline, Amp)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("tokbar-agents")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // 1. OpenCode session_message.data fallback when session_part is empty
+        let oc_db_path = "$dir/oc_v2.db"
+        {
+            let db = bsqlite.Database.open_rw(oc_db_path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("""
+                CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT, model TEXT, time_updated INTEGER);
+                CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+                CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT);
+                INSERT INTO session_v2 VALUES ('oc-v2', 'OpenCode v2 task', '/tmp/oc', 'gpt-5', 1700000000);
+                INSERT INTO session_message VALUES ('m1', 'oc-v2', 'user', 1000, '{"text":"请排查 OpenCode 检索为空的问题"}');
+                INSERT INTO session_message VALUES ('m2', 'oc-v2', 'assistant', 2000, '{"content":[{"type":"text","text":"已兼容 session_message.data 文本读取"}]}');
+            """)?
+        }
+        let (u_oc, a_oc) = extract_opencode_bodies(oc_db_path, "oc-v2")
+        assert u_oc.contains("请排查 OpenCode 检索为空的问题")
+        assert a_oc.contains("已兼容 session_message.data")
+        let oc_turns = load_session_preview(SessionInfo { source: .OpenCode, session_id: "oc-v2", source_path: oc_db_path }, 6u64)
+        assert oc_turns.len() == 2u64
+
+        // 2. Claude JSONL (skips isSidechain / isMeta)
+        let claude_path = "$dir/cl-main.jsonl"
+        let cl_sb = std.text.Builder.new()
+        cl_sb.push_str("{\"type\":\"user\",\"isSidechain\":false,\"message\":{\"role\":\"user\",\"content\":\"主会话真实提问\"}}\n")
+        cl_sb.push_str("{\"type\":\"user\",\"isSidechain\":true,\"message\":{\"role\":\"user\",\"content\":\"子代理内部消息\"}}\n")
+        cl_sb.push_str("{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"主会话回复内容\"}]}}\n")
+        std.sys.Fs.write(claude_path, std.bytes.of_str(cl_sb.finish()))?
+        let (u_cl, a_cl) = extract_claude_bodies(claude_path)
+        assert u_cl.contains("主会话真实提问")
+        assert !u_cl.contains("子代理内部消息")
+        assert a_cl.contains("主会话回复内容")
+        let cl_turns = load_session_preview(SessionInfo { source: .Claude, source_path: claude_path }, 4u64)
+        assert cl_turns.len() == 2u64
+
+        // 3. Cursor store.db
+        let cursor_db = "$dir/store.db"
+        {
+            let db = bsqlite.Database.open_rw(cursor_db)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("""
+                CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);
+                INSERT INTO blobs VALUES ('b1', '{"role":"user","content":"<user_query>修复 Cursor 预览</user_query>"}');
+                INSERT INTO blobs VALUES ('b2', '{"role":"assistant","content":"已完成 Cursor 预览修复"}');
+            """)?
+        }
+        let cur_turns = load_session_preview(SessionInfo { source: .Cursor, session_id: "c1", source_path: cursor_db }, 4u64)
+        assert cur_turns.len() == 2u64
+        assert cur_turns[0u64].text == "修复 Cursor 预览"
+
+        // 4. Copilot .jsonl patch format
+        let copilot_path = "$dir/copilot.jsonl"
+        let cp_sb = std.text.Builder.new()
+        cp_sb.push_str("{\"kind\":0,\"k\":[],\"v\":{\"sessionId\":\"cp1\",\"requests\":[{\"message\":{\"text\":\"帮我写单元测试\"},\"response\":[]}]}}\n")
+        cp_sb.push_str("{\"kind\":1,\"k\":[\"requests\",0,\"response\"],\"v\":[{\"kind\":\"markdownContent\",\"value\":\"好的，这是测试代码\"}]}\n")
+        std.sys.Fs.write(copilot_path, std.bytes.of_str(cp_sb.finish()))?
+        let cp_turns = load_session_preview(SessionInfo { source: .Copilot, source_path: copilot_path }, 4u64)
+        assert cp_turns.len() == 2u64
+        assert cp_turns[0u64].text == "帮我写单元测试"
+        assert cp_turns[1u64].text == "好的，这是测试代码"
+
+        // 5. Zed threads.db with zstd-compressed payload
+        let zed_db = "$dir/threads.db"
+        {
+            let db = bsqlite.Database.open_rw(zed_db)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, data_type TEXT, data BLOB);")?
+            let zed_json = "{\"messages\":[{\"User\":{\"content\":[{\"Text\":\"Zed 渲染问题\"}]}},{\"Agent\":{\"content\":[{\"Text\":\"Zed 已修复\"}]}}]}"
+            let zed_raw = std.bytes.of_str(zed_json)
+            let zed_zst = std.compress.zstd.compress(zed_raw.view_of())
+            let _ = db.exec_params("INSERT INTO threads VALUES (?1, ?2, ?3)", [bsqlite.OwnedVal.text("z1"), bsqlite.OwnedVal.text("zstd"), bsqlite.OwnedVal.blob(zed_zst.view_of())])?
+        }
+        let zed_turns = load_session_preview(SessionInfo { source: .Zed, session_id: "z1", source_path: zed_db }, 4u64)
+        assert zed_turns.len() == 2u64
+        assert zed_turns[0u64].text == "Zed 渲染问题"
+        assert zed_turns[1u64].text == "Zed 已修复"
+
+        // 6. Gemini JSON, Cline api_conversation_history.json, Amp JSON, and preview fallback
+        let gem_path = "$dir/gemini.json"
+        std.sys.Fs.write(gem_path, std.bytes.of_str("{\"messages\":[{\"type\":\"user\",\"content\":\"Gemini 提问\"},{\"type\":\"gemini\",\"content\":\"Gemini 回复\"}]}"))?
+        let gem_turns = load_session_preview(SessionInfo { source: .Gemini, source_path: gem_path }, 4u64)
+        assert gem_turns.len() == 2u64
+
+        let cline_dir = "$dir/cline-task"
+        std.sys.Fs.make_dir_all(cline_dir)?
+        std.sys.Fs.write("$cline_dir/ui_messages.json", std.bytes.of_str("[]"))?
+        std.sys.Fs.write("$cline_dir/api_conversation_history.json", std.bytes.of_str("[{\"role\":\"user\",\"content\":\"Cline 提问\"},{\"role\":\"assistant\",\"content\":\"Cline 回复\"}]"))?
+        let cline_turns = load_session_preview(SessionInfo { source: .Cline, source_path: "$cline_dir/ui_messages.json" }, 4u64)
+        assert cline_turns.len() == 2u64
+        assert cline_turns[0u64].text == "Cline 提问"
+
+        let amp_path = "$dir/amp.json"
+        std.sys.Fs.write(amp_path, std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"Amp 提问\"},{\"role\":\"assistant\",\"content\":\"Amp 回复\"}]}"))?
+        let amp_turns = load_session_preview(SessionInfo { source: .Amp, source_path: amp_path }, 4u64)
+        assert amp_turns.len() == 2u64
+
+        let fb_turns = load_session_preview(SessionInfo { source: .Amp, title: "Fallback Title", preview: "Fallback Preview" }, 4u64)
+        assert fb_turns.len() == 1u64
+        assert fb_turns[0u64].text == "Fallback Preview"
+    }
+}
+
+test "Benchmark: FTS5 query latency <5ms across 500 sessions and batched body indexing" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let idx = open_search_index(":memory:")?
+        defer SearchIndex.close(move idx)
+
+        let sessions: Vec<SessionInfo> = Vec.with_capacity(500u64)
+        let i: i64 = 0
+        while i < 500 {
+            let preview_txt = if i == 17 {
+                "感觉蛮卡的，列表滑动掉帧严重，请排查渲染瓶颈"
+            } else if i == 123 {
+                "定位到 NativeMermaidRenderer 的重复解析导致主线程卡顿"
+            } else if i == 256 {
+                "为什么这个预览是 webview 呢，我要的是纯原生渲染方案"
+            } else if i == 401 {
+                "搜索有问题吧？左边记录明明有，但是搜不到"
+            } else {
+                "常规研发对话第 $i 轮：重构 HTTPServer 与 HTML5Parser 模块，优化内存分配和构建缓存策略"
+            }
+            sessions.push(SessionInfo {
+                conv_key: "omp:bench-$i"
+                source: .OMP
+                session_id: "bench-$i"
+                title: "Benchmark Session #$i"
+                preview: preview_txt
+                cwd: "/Users/dev/project-$i"
+                model: "claude-sonnet-4"
+                total_tokens: 1000 + i * 10
+                last_ts: 1765000000 + i * 60
+            })
+            i += 1
+        }
+
+        let snap = Snapshot { data_version: 1u64, sessions }
+        let (ib, td) = idx.sync_snapshot(snap, [])?
+        assert td == 500
+        assert ib == 500
+
+        let benchmark_queries: Vec<str> = ["感觉蛮卡的", "MermaidRenderer", "webview", "搜索有问题吧"]
+        // Warmup pass
+        for q in benchmark_queries {
+            let r = idx.search(q, .All, .Relevance, 20u64, 0u64)?
+            assert r.total_matched == 1
+        }
+
+        // Timed 20-query pass (5 iterations x 4 target queries)
+        let timer = std.time.Timer.start()
+        let rep: u64 = 0u64
+        while rep < 5u64 {
+            for q in benchmark_queries {
+                let r = idx.search(q, .All, .Relevance, 20u64, 0u64)?
+                assert r.total_matched == 1
+            }
+            rep += 1u64
+        }
+        let elapsed_ns = timer.elapsed_ns()
+        let avg_us = elapsed_ns / 20_000u64
+        let avg_ms = elapsed_ns / 20_000_000u64
+        let _ = avg_us
+        // Even in dev/debug mode keep strict <5ms avg (typically <0.5ms in release)!
+        assert avg_ms < 5u64
+    }
+}
+
+test "Real sqlite3 Antigravity FTS5 (prefix='1 2 3' + UNINDEXED) interop via conversations_fts_content" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("tokbar-real-agy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let app_dir = "$dir/antigravity"
+        let conv_dir = "$app_dir/conversations"
+        std.sys.Fs.make_dir_all(conv_dir)?
+        let sum_db = "$app_dir/conversation_summaries.db"
+
+        let sql_script = """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT ''
+            );
+            CREATE VIRTUAL TABLE conversations_fts USING fts5(
+                conversation_id UNINDEXED,
+                chunk_index UNINDEXED,
+                chunk_first_step UNINDEXED,
+                chunk_last_step UNINDEXED,
+                last_modified_time UNINDEXED,
+                step_count UNINDEXED,
+                last_step_created_at UNINDEXED,
+                archived UNINDEXED,
+                user_step_byte_offsets UNINDEXED,
+                agent_step_byte_offsets UNINDEXED,
+                title,
+                workspace,
+                project,
+                user_body,
+                agent_body,
+                tokenize = 'unicode61 remove_diacritics 2',
+                prefix = '1 2 3'
+            );
+            INSERT INTO conversation_summaries VALUES ('real-agy-1', '原生渲染排查', '原生渲染排查', '["file:///Users/dev/app"]');
+            INSERT INTO conversations_fts(conversation_id, chunk_index, chunk_last_step, title, user_body, agent_body)
+            VALUES ('real-agy-1', -1, 0, '原生渲染排查', '', '');
+            INSERT INTO conversations_fts(conversation_id, chunk_index, chunk_last_step, title, user_body, agent_body)
+            VALUES ('real-agy-1', 0, 100, '原生渲染排查', '为什么是 webview 渲染？', '正在切换原生组件');
+            INSERT INTO conversations_fts(conversation_id, chunk_index, chunk_last_step, title, user_body, agent_body)
+            VALUES ('real-agy-1', 1, 200, '原生渲染排查', '感觉蛮卡的，搜索有问题吧', '定位到 NativeMermaidRenderer');
+        """
+        let sql_file = "$dir/init_agy.sql"
+        std.sys.Fs.write(sql_file, std.bytes.of_str(sql_script))?
+
+        let cmd = std.sys.command("sqlite3")
+        cmd.args.push(sum_db.clone())
+        cmd.args.push(".read $sql_file")
+        let out_res = (try std.sys.Process.run(cmd)).ok()
+        assert out_res is .Some(_)
+        if out_res is .Some(_) {
+            let now = std.sys.Clock.wall().ns / 1_000_000_000
+            let s = SessionInfo {
+                conv_key: "agy:$conv_dir/real-agy-1.db"
+                source: .Agy
+                session_id: "real-agy-1"
+                title: "原生渲染排查"
+                source_path: "$conv_dir/real-agy-1.db"
+                total_tokens: 42000
+                last_ts: now - 7200
+            }
+            let snap = Snapshot { data_version: 1u64, sessions: [s.clone()] }
+            let idx = open_search_index(":memory:")?
+            defer SearchIndex.close(move idx)
+            let agy_dirs: Vec<str> = [conv_dir]
+            let (ib, td) = idx.sync_snapshot(snap, agy_dirs.view_of())?
+            assert ib == 1
+            assert td == 1
+
+            let target_queries: Vec<str> = ["感觉蛮卡的", "MermaidRenderer", "webview", "搜索有问题吧"]
+            for q in target_queries {
+                let r = idx.search(q, .Agy, .Relevance, 10u64, 0u64)?
+                assert r.total_matched == 1
+                assert r.hits[0u64].session.session_id == "real-agy-1"
+            }
+
+            let turns = load_session_preview(s, 6u64)
+            assert turns.len() == 2u64
+            assert turns[0u64].text.contains("webview")
+            assert turns[1u64].text.contains("NativeMermaidRenderer")
+        }
+    }
+}
+
+test "Batched streaming index_body_batch processes max_docs per call until remaining == 0" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("tokbar-batch-mem")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let sessions: Vec<SessionInfo> = Vec.with_capacity(130u64)
+        let i: i64 = 0
+        while i < 130 {
+            let p = "$dir/s_$i.jsonl"
+            write_omp_jsonl(p, "b-$i", "Batch #$i", "/tmp/work", "hello batch $i", "查找目标关键词_$i", "回复内容_$i", "2026-12-10T10:00:00Z")?
+            sessions.push(SessionInfo {
+                conv_key: "omp:b-$i"
+                source: .OMP
+                session_id: "b-$i"
+                title: "Batch #$i"
+                source_path: p
+                total_tokens: 100 + i
+                last_ts: 1765000000 + i
+            })
+            i += 1
+        }
+
+        let idx_path = "$dir/batch_index.sqlite"
+        let idx = open_search_index(idx_path)?
+        defer SearchIndex.close(move idx)
+
+        let snap = Snapshot { data_version: 1u64, sessions }
+        let (ib0, td0) = idx.sync_snapshot(snap, [])?
+        assert td0 == 130
+        assert ib0 == 0
+
+        let (p1, r1) = idx.index_body_batch(60u64)?
+        assert p1 == 60
+        assert r1 == 70
+
+        let (p2, r2) = idx.index_body_batch(60u64)?
+        assert p2 == 60
+        assert r2 == 10
+
+        let (p3, r3) = idx.index_body_batch(60u64)?
+        assert p3 == 10
+        assert r3 == 0
+
+        let (p4, r4) = idx.index_body_batch(60u64)?
+        assert p4 == 0
+        assert r4 == 0
+
+        let hit = idx.search("目标关键词_42", .OMP, .Relevance, 10u64, 0u64)?
+        assert hit.total_matched == 1
+        assert hit.hits[0u64].session.session_id == "b-42"
+    }
+}
