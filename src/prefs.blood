@@ -1,22 +1,98 @@
-/// User preferences persistence — owned and completed by mac-tray worker.
+/// User preferences persistence (`~/Library/Caches/TokBar/prefs.json`).
 namespace tokbar
 
-pub fn prefs_file_path(home: str) -> str {
+priv fn clamp_pref(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn sanitize_user_prefs(p: UserPrefs) -> UserPrefs {
+    UserPrefs {
+        theme_mode: clamp_pref(p.theme_mode, 0, 2)
+        accent_idx: clamp_pref(p.accent_idx, 0, 5)
+        tray_mode: clamp_pref(p.tray_mode, 0, 2)
+        dock_visible: p.dock_visible
+    }
+}
+
+priv fn prefs_dir_path(home: str) -> str {
     if home.is_empty() { return "" }
-    "$home/Library/Caches/TokBar/prefs.json"
+    std.path.join(home, "Library/Caches/TokBar")
+}
+
+pub fn prefs_file_path(home: str) -> str {
+    let dir = prefs_dir_path(home)
+    if dir.is_empty() { return "" }
+    std.path.join(dir, "prefs.json")
+}
+
+priv fn parse_user_prefs_strict(raw: str) -> UserPrefs fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(raw)
+    let view = bytes.view_of()
+
+    // Validate full JSON document syntax and reject trailing garbage.
+    let validator = std.json.Cursor.new(view)
+    validator.skip_value()?
+    if !validator.at_end() {
+        return default_user_prefs()
+    }
+
+    let c = std.json.Cursor.new(view)
+    let kind = c.kind()?
+    if !(kind is .Object) {
+        return default_user_prefs()
+    }
+
+    let out = default_user_prefs()
+    if c.opt_i64("theme_mode")? is .Some(v) {
+        out.theme_mode = clamp_pref(v, 0, 2)
+    }
+    if c.opt_i64("accent_idx")? is .Some(v) {
+        out.accent_idx = clamp_pref(v, 0, 5)
+    }
+    if c.opt_i64("tray_mode")? is .Some(v) {
+        out.tray_mode = clamp_pref(v, 0, 2)
+    }
+    if c.opt_bool("dock_visible")? is .Some(v) {
+        out.dock_visible = v
+    }
+    out
 }
 
 pub fn parse_user_prefs(raw: str) -> UserPrefs {
-    let _ = raw
-    default_user_prefs()
+    if raw.trim().is_empty() { return default_user_prefs() }
+    parse_user_prefs_strict(raw) catch { std.json.Bad { .. } => default_user_prefs() }
 }
 
 pub fn load_user_prefs(home: str) -> UserPrefs needs { std.sys.Fs } {
-    let _ = home
-    default_user_prefs()
+    let path = prefs_file_path(home)
+    if path.is_empty() { return default_user_prefs() }
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
+    match raw {
+        .Some(text) => parse_user_prefs(text)
+        .None => default_user_prefs()
+    }
+}
+
+priv fn save_user_prefs_result(home: str, p: UserPrefs) -> bool needs { std.sys.Fs } {
+    let dir = prefs_dir_path(home)
+    let path = prefs_file_path(home)
+    if dir.is_empty() || path.is_empty() { return false }
+
+    let dir_ok = match try std.sys.Fs.make_dir_all(dir) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !dir_ok { return false }
+
+    let clean = sanitize_user_prefs(p)
+    let encoded = std.json.encode_pretty(clean)
+    let payload = std.bytes.of_str("$encoded\n")
+    match try std.sys.Fs.write_atomic(path, payload.view_of()) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
 }
 
 pub fn save_user_prefs(home: str, p: UserPrefs) needs { std.sys.Fs } {
-    let _ = home
-    let _ = p
+    let _ = save_user_prefs_result(home, p)
 }
