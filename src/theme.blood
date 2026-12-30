@@ -1,0 +1,577 @@
+/// Theme tokens, accent presets, 15 source palettes, and macOS 26 Liquid Glass styling for TokBar.
+namespace tokbar
+
+pub const DEFAULT_ACCENT_IDX: i64 = 1
+pub const ACCENT_COUNT: i64 = 6
+
+/// Resolved surface appearance (dark vs light).
+@derive(Copy, Eq, Hash, Show)
+pub enum Appearance {
+    Dark
+    Light
+}
+
+/// Window backdrop mode (live macOS 26 NSGlassEffectView vs opaque/headless gradient fallback).
+@derive(Copy, Eq, Hash, Show)
+pub enum BackdropMode {
+    Glass
+    Opaque
+}
+
+/// Accent color palette with 4-step dark/light heatmap ramps.
+pub struct AccentColors {
+    pub accent: ui.Color
+    pub hover: ui.Color
+    pub pressed: ui.Color
+    pub dark_ramp: [ui.Color; 4]
+    pub light_ramp: [ui.Color; 4]
+}
+
+pub fn accent_preset_key(idx: i64) -> str {
+    match idx {
+        0 => "orange"
+        1 => "blue"
+        2 => "emerald"
+        3 => "violet"
+        4 => "rose"
+        5 => "slate"
+        _ => "blue"
+    }
+}
+
+pub fn accent_preset_name(idx: i64) -> str {
+    match idx {
+        0 => "暖橙"
+        1 => "蔚蓝"
+        2 => "翠绿"
+        3 => "紫罗兰"
+        4 => "玫红"
+        5 => "石墨"
+        _ => "蔚蓝"
+    }
+}
+
+pub fn accent_colors(idx: i64) -> AccentColors {
+    match idx {
+        0 => AccentColors {
+            accent: ui.Color.from_rgb(0xE06324u32, 1.0)
+            hover: ui.Color.from_rgb(0xEE7030u32, 1.0)
+            pressed: ui.Color.from_rgb(0xC45118u32, 1.0)
+            dark_ramp: [
+                ui.Color.from_rgb(0x6E2C0Fu32, 1.0),
+                ui.Color.from_rgb(0xA84114u32, 1.0),
+                ui.Color.from_rgb(0xE06324u32, 1.0),
+                ui.Color.from_rgb(0xFF8B47u32, 1.0),
+            ]
+            light_ramp: [
+                ui.Color.from_rgb(0xFBD3BDu32, 1.0),
+                ui.Color.from_rgb(0xF49D70u32, 1.0),
+                ui.Color.from_rgb(0xE06324u32, 1.0),
+                ui.Color.from_rgb(0xB5400Cu32, 1.0),
+            ]
+        }
+        2 => AccentColors {
+            accent: ui.Color.from_rgb(0x10B981u32, 1.0)
+            hover: ui.Color.from_rgb(0x34D399u32, 1.0)
+            pressed: ui.Color.from_rgb(0x059669u32, 1.0)
+            dark_ramp: [
+                ui.Color.from_rgb(0x065F46u32, 1.0),
+                ui.Color.from_rgb(0x059669u32, 1.0),
+                ui.Color.from_rgb(0x10B981u32, 1.0),
+                ui.Color.from_rgb(0x34D399u32, 1.0),
+            ]
+            light_ramp: [
+                ui.Color.from_rgb(0xBBF7D0u32, 1.0),
+                ui.Color.from_rgb(0x6EE7B7u32, 1.0),
+                ui.Color.from_rgb(0x10B981u32, 1.0),
+                ui.Color.from_rgb(0x047857u32, 1.0),
+            ]
+        }
+        3 => AccentColors {
+            accent: ui.Color.from_rgb(0x8B5CF6u32, 1.0)
+            hover: ui.Color.from_rgb(0xA78BFAu32, 1.0)
+            pressed: ui.Color.from_rgb(0x7C3AEDu32, 1.0)
+            dark_ramp: [
+                ui.Color.from_rgb(0x4C1D95u32, 1.0),
+                ui.Color.from_rgb(0x6D28D9u32, 1.0),
+                ui.Color.from_rgb(0x8B5CF6u32, 1.0),
+                ui.Color.from_rgb(0xA78BFAu32, 1.0),
+            ]
+            light_ramp: [
+                ui.Color.from_rgb(0xDDD6FEu32, 1.0),
+                ui.Color.from_rgb(0xC4B5FDu32, 1.0),
+                ui.Color.from_rgb(0x8B5CF6u32, 1.0),
+                ui.Color.from_rgb(0x6D28D9u32, 1.0),
+            ]
+        }
+        4 => AccentColors {
+            accent: ui.Color.from_rgb(0xEC4899u32, 1.0)
+            hover: ui.Color.from_rgb(0xF472B6u32, 1.0)
+            pressed: ui.Color.from_rgb(0xDB2777u32, 1.0)
+            dark_ramp: [
+                ui.Color.from_rgb(0x831843u32, 1.0),
+                ui.Color.from_rgb(0xBE185Du32, 1.0),
+                ui.Color.from_rgb(0xEC4899u32, 1.0),
+                ui.Color.from_rgb(0xF472B6u32, 1.0),
+            ]
+            light_ramp: [
+                ui.Color.from_rgb(0xFBCFE8u32, 1.0),
+                ui.Color.from_rgb(0xF9A8D4u32, 1.0),
+                ui.Color.from_rgb(0xEC4899u32, 1.0),
+                ui.Color.from_rgb(0xBE185Du32, 1.0),
+            ]
+        }
+        5 => AccentColors {
+            accent: ui.Color.from_rgb(0x64748Bu32, 1.0)
+            hover: ui.Color.from_rgb(0x94A3B8u32, 1.0)
+            pressed: ui.Color.from_rgb(0x475569u32, 1.0)
+            dark_ramp: [
+                ui.Color.from_rgb(0x334155u32, 1.0),
+                ui.Color.from_rgb(0x475569u32, 1.0),
+                ui.Color.from_rgb(0x64748Bu32, 1.0),
+                ui.Color.from_rgb(0x94A3B8u32, 1.0),
+            ]
+            light_ramp: [
+                ui.Color.from_rgb(0xE2E8F0u32, 1.0),
+                ui.Color.from_rgb(0xCBD5E1u32, 1.0),
+                ui.Color.from_rgb(0x64748Bu32, 1.0),
+                ui.Color.from_rgb(0x334155u32, 1.0),
+            ]
+        }
+        _ => AccentColors {
+            accent: ui.Color.from_rgb(0x2563EBu32, 1.0)
+            hover: ui.Color.from_rgb(0x3B82F6u32, 1.0)
+            pressed: ui.Color.from_rgb(0x1D4ED8u32, 1.0)
+            dark_ramp: [
+                ui.Color.from_rgb(0x1E3A8Au32, 1.0),
+                ui.Color.from_rgb(0x1D4ED8u32, 1.0),
+                ui.Color.from_rgb(0x3B82F6u32, 1.0),
+                ui.Color.from_rgb(0x60A5FAu32, 1.0),
+            ]
+            light_ramp: [
+                ui.Color.from_rgb(0xDBEAFEu32, 1.0),
+                ui.Color.from_rgb(0x93C5FDu32, 1.0),
+                ui.Color.from_rgb(0x2563EBu32, 1.0),
+                ui.Color.from_rgb(0x1D4ED8u32, 1.0),
+            ]
+        }
+    }
+}
+
+/// Chart stack colors matching Go TokBar.
+pub fn col_input() -> ui.Color { ui.Color.from_rgb(0xE06324u32, 1.0) }
+pub fn col_output() -> ui.Color { ui.Color.from_rgb(0xF2A679u32, 1.0) }
+pub fn col_cache_read() -> ui.Color { ui.Color.from_rgb(0x38BDF8u32, 1.0) }
+pub fn col_cache_write() -> ui.Color { ui.Color.from_rgb(0x64748Bu32, 1.0) }
+pub fn col_total_only() -> ui.Color { ui.Color.from_rgb(0x10B981u32, 1.0) }
+
+/// Distinct accent color for each of the 15 AI coding agent sources.
+pub fn source_color(sk: SourceKey) -> ui.Color {
+    match sk {
+        .Agy => ui.Color.from_rgb(0xE06324u32, 1.0)
+        .Codex => ui.Color.from_rgb(0x10B981u32, 1.0)
+        .OMP => ui.Color.from_rgb(0x8B5CF6u32, 1.0)
+        .Pi => ui.Color.from_rgb(0xEC4899u32, 1.0)
+        .Claude => ui.Color.from_rgb(0xF59E0Bu32, 1.0)
+        .OpenCode => ui.Color.from_rgb(0x06B6D4u32, 1.0)
+        .Cursor => ui.Color.from_rgb(0x6366F1u32, 1.0)
+        .Copilot => ui.Color.from_rgb(0x14B8A6u32, 1.0)
+        .Zed => ui.Color.from_rgb(0x0EA5E9u32, 1.0)
+        .Gemini => ui.Color.from_rgb(0x3B82F6u32, 1.0)
+        .Cline => ui.Color.from_rgb(0xD946EFu32, 1.0)
+        .Roo => ui.Color.from_rgb(0xF43F5Eu32, 1.0)
+        .Qwen => ui.Color.from_rgb(0x7C3AEDu32, 1.0)
+        .Droid => ui.Color.from_rgb(0xEAB308u32, 1.0)
+        .Amp => ui.Color.from_rgb(0xFB7185u32, 1.0)
+        .All => ui.Color.from_rgb(0x2563EBu32, 1.0)
+    }
+}
+
+/// Human-readable full display caption for the hero card header.
+pub fn source_header_caption(sk: SourceKey) -> str {
+    match sk {
+        .Agy => "Antigravity"
+        .Codex => "Codex"
+        .OMP => "OMP"
+        .Pi => "Pi"
+        .Claude => "Claude Code"
+        .OpenCode => "OpenCode"
+        .Cursor => "Cursor"
+        .Copilot => "GitHub Copilot"
+        .Zed => "Zed"
+        .Gemini => "Gemini CLI"
+        .Cline => "Cline"
+        .Roo => "Roo Code"
+        .Qwen => "Qwen Code"
+        .Droid => "Factory Droid"
+        .Amp => "Amp"
+        .All => "总消耗"
+    }
+}
+
+priv fn source_dark_ramp(sk: SourceKey, accent_idx: i64) -> [ui.Color; 4] {
+    match sk {
+        .All => accent_colors(accent_idx).dark_ramp
+        .Agy => [ui.Color.from_rgb(0x6E2C0Fu32, 1.0), ui.Color.from_rgb(0xA84114u32, 1.0), ui.Color.from_rgb(0xE06324u32, 1.0), ui.Color.from_rgb(0xFF8B47u32, 1.0)]
+        .Codex => [ui.Color.from_rgb(0x065F46u32, 1.0), ui.Color.from_rgb(0x059669u32, 1.0), ui.Color.from_rgb(0x10B981u32, 1.0), ui.Color.from_rgb(0x34D399u32, 1.0)]
+        .OMP => [ui.Color.from_rgb(0x4C1D95u32, 1.0), ui.Color.from_rgb(0x6D28D9u32, 1.0), ui.Color.from_rgb(0x8B5CF6u32, 1.0), ui.Color.from_rgb(0xA78BFAu32, 1.0)]
+        .Pi => [ui.Color.from_rgb(0x831843u32, 1.0), ui.Color.from_rgb(0xBE185Du32, 1.0), ui.Color.from_rgb(0xEC4899u32, 1.0), ui.Color.from_rgb(0xF472B6u32, 1.0)]
+        .Claude => [ui.Color.from_rgb(0x78350Fu32, 1.0), ui.Color.from_rgb(0xB45309u32, 1.0), ui.Color.from_rgb(0xF59E0Bu32, 1.0), ui.Color.from_rgb(0xFBBF24u32, 1.0)]
+        .OpenCode => [ui.Color.from_rgb(0x164E63u32, 1.0), ui.Color.from_rgb(0x0E7490u32, 1.0), ui.Color.from_rgb(0x06B6D4u32, 1.0), ui.Color.from_rgb(0x22D3EEu32, 1.0)]
+        .Cursor => [ui.Color.from_rgb(0x312E81u32, 1.0), ui.Color.from_rgb(0x4338CAu32, 1.0), ui.Color.from_rgb(0x6366F1u32, 1.0), ui.Color.from_rgb(0x818CF8u32, 1.0)]
+        .Copilot => [ui.Color.from_rgb(0x134E4Au32, 1.0), ui.Color.from_rgb(0x0F766Eu32, 1.0), ui.Color.from_rgb(0x14B8A6u32, 1.0), ui.Color.from_rgb(0x2DD4BFu32, 1.0)]
+        .Zed => [ui.Color.from_rgb(0x0C4A6Eu32, 1.0), ui.Color.from_rgb(0x0369A1u32, 1.0), ui.Color.from_rgb(0x0EA5E9u32, 1.0), ui.Color.from_rgb(0x38BDF8u32, 1.0)]
+        .Gemini => [ui.Color.from_rgb(0x1E3A8Au32, 1.0), ui.Color.from_rgb(0x1D4ED8u32, 1.0), ui.Color.from_rgb(0x3B82F6u32, 1.0), ui.Color.from_rgb(0x60A5FAu32, 1.0)]
+        .Cline => [ui.Color.from_rgb(0x701A75u32, 1.0), ui.Color.from_rgb(0xA21CAFu32, 1.0), ui.Color.from_rgb(0xD946EFu32, 1.0), ui.Color.from_rgb(0xE879F9u32, 1.0)]
+        .Roo => [ui.Color.from_rgb(0x881337u32, 1.0), ui.Color.from_rgb(0xBE123Cu32, 1.0), ui.Color.from_rgb(0xF43F5Eu32, 1.0), ui.Color.from_rgb(0xFB7185u32, 1.0)]
+        .Qwen => [ui.Color.from_rgb(0x4C1D95u32, 1.0), ui.Color.from_rgb(0x6D28D9u32, 1.0), ui.Color.from_rgb(0x7C3AEDu32, 1.0), ui.Color.from_rgb(0xA78BFAu32, 1.0)]
+        .Droid => [ui.Color.from_rgb(0x713F12u32, 1.0), ui.Color.from_rgb(0xA16207u32, 1.0), ui.Color.from_rgb(0xEAB308u32, 1.0), ui.Color.from_rgb(0xFACC15u32, 1.0)]
+        .Amp => [ui.Color.from_rgb(0x881337u32, 1.0), ui.Color.from_rgb(0xE11D48u32, 1.0), ui.Color.from_rgb(0xFB7185u32, 1.0), ui.Color.from_rgb(0xFDA4AFu32, 1.0)]
+    }
+}
+
+priv fn source_light_ramp(sk: SourceKey, accent_idx: i64) -> [ui.Color; 4] {
+    match sk {
+        .All => accent_colors(accent_idx).light_ramp
+        .Agy => [ui.Color.from_rgb(0xFBD3BDu32, 1.0), ui.Color.from_rgb(0xF49D70u32, 1.0), ui.Color.from_rgb(0xE06324u32, 1.0), ui.Color.from_rgb(0xB5400Cu32, 1.0)]
+        .Codex => [ui.Color.from_rgb(0xBBF7D0u32, 1.0), ui.Color.from_rgb(0x6EE7B7u32, 1.0), ui.Color.from_rgb(0x10B981u32, 1.0), ui.Color.from_rgb(0x047857u32, 1.0)]
+        .OMP => [ui.Color.from_rgb(0xDDD6FEu32, 1.0), ui.Color.from_rgb(0xC4B5FDu32, 1.0), ui.Color.from_rgb(0x8B5CF6u32, 1.0), ui.Color.from_rgb(0x6D28D9u32, 1.0)]
+        .Pi => [ui.Color.from_rgb(0xFBCFE8u32, 1.0), ui.Color.from_rgb(0xF9A8D4u32, 1.0), ui.Color.from_rgb(0xEC4899u32, 1.0), ui.Color.from_rgb(0xBE185Du32, 1.0)]
+        .Claude => [ui.Color.from_rgb(0xFDE68Au32, 1.0), ui.Color.from_rgb(0xFCD34Du32, 1.0), ui.Color.from_rgb(0xF59E0Bu32, 1.0), ui.Color.from_rgb(0xB45309u32, 1.0)]
+        .OpenCode => [ui.Color.from_rgb(0xCFFAFEu32, 1.0), ui.Color.from_rgb(0x67E8F9u32, 1.0), ui.Color.from_rgb(0x06B6D4u32, 1.0), ui.Color.from_rgb(0x0E7490u32, 1.0)]
+        .Cursor => [ui.Color.from_rgb(0xE0E7FFu32, 1.0), ui.Color.from_rgb(0xA5B4FCu32, 1.0), ui.Color.from_rgb(0x6366F1u32, 1.0), ui.Color.from_rgb(0x4338CAu32, 1.0)]
+        .Copilot => [ui.Color.from_rgb(0xCCFBF1u32, 1.0), ui.Color.from_rgb(0x5EEAD4u32, 1.0), ui.Color.from_rgb(0x14B8A6u32, 1.0), ui.Color.from_rgb(0x0F766Eu32, 1.0)]
+        .Zed => [ui.Color.from_rgb(0xE0F2FEu32, 1.0), ui.Color.from_rgb(0x7DD3FCu32, 1.0), ui.Color.from_rgb(0x0EA5E9u32, 1.0), ui.Color.from_rgb(0x0369A1u32, 1.0)]
+        .Gemini => [ui.Color.from_rgb(0xDBEAFEu32, 1.0), ui.Color.from_rgb(0x93C5FDu32, 1.0), ui.Color.from_rgb(0x3B82F6u32, 1.0), ui.Color.from_rgb(0x1D4ED8u32, 1.0)]
+        .Cline => [ui.Color.from_rgb(0xFAE8FFu32, 1.0), ui.Color.from_rgb(0xF0ABFCu32, 1.0), ui.Color.from_rgb(0xD946EFu32, 1.0), ui.Color.from_rgb(0xA21CAFu32, 1.0)]
+        .Roo => [ui.Color.from_rgb(0xFFE4E6u32, 1.0), ui.Color.from_rgb(0xFDA4AFu32, 1.0), ui.Color.from_rgb(0xF43F5Eu32, 1.0), ui.Color.from_rgb(0xBE123Cu32, 1.0)]
+        .Qwen => [ui.Color.from_rgb(0xEDE9FEu32, 1.0), ui.Color.from_rgb(0xC4B5FDu32, 1.0), ui.Color.from_rgb(0x7C3AEDu32, 1.0), ui.Color.from_rgb(0x5B21B6u32, 1.0)]
+        .Droid => [ui.Color.from_rgb(0xFEF9C3u32, 1.0), ui.Color.from_rgb(0xFDE047u32, 1.0), ui.Color.from_rgb(0xEAB308u32, 1.0), ui.Color.from_rgb(0xA16207u32, 1.0)]
+        .Amp => [ui.Color.from_rgb(0xFFE4E6u32, 1.0), ui.Color.from_rgb(0xFECDD3u32, 1.0), ui.Color.from_rgb(0xFB7185u32, 1.0), ui.Color.from_rgb(0xE11D48u32, 1.0)]
+    }
+}
+
+/// Resolves a heatmap cell's fill color for `val / max_val`.
+pub fn heatmap_color(val: f64, max_val: f64, dark: bool, sk: SourceKey, accent_idx: i64) -> ui.Color {
+    if val <= 0.0 || max_val <= 0.0 {
+        return if dark {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.06)
+        } else {
+            ui.Color.srgb(15u8, 23u8, 42u8, 0.06)
+        }
+    }
+    let ratio = val / max_val
+    let idx: u64 = if ratio >= 0.72 {
+        3u64
+    } else if ratio >= 0.42 {
+        2u64
+    } else if ratio >= 0.18 {
+        1u64
+    } else {
+        0u64
+    }
+    let ramp = if dark { source_dark_ramp(sk, accent_idx) } else { source_light_ramp(sk, accent_idx) }
+    ramp[idx]
+}
+
+/// Resolved Light/Dark + Liquid Glass color palette for a single frame (borrowed zero-copy).
+pub struct ThemePalette {
+    pub dark: bool
+    pub glass_active: bool
+    pub accent_idx: i64
+    pub root_bg: ui.Color
+    pub root_bg_bottom: ui.Color
+    pub root_border: ui.Color
+    pub plate_bg: ui.Color
+    pub plate_border: ui.Color
+    pub plate_hover_bg: ui.Color
+    pub search_bg: ui.Color
+    pub search_border: ui.Color
+    pub pill_track: ui.Color
+    pub pill_active: ui.Color
+    pub pill_active_border: ui.Color
+    pub ghost_hover: ui.Color
+    pub ghost_pressed: ui.Color
+    pub hairline: ui.Color
+    pub bar_track: ui.Color
+    pub grid_line: ui.Color
+    pub text: ui.Color
+    pub text_muted: ui.Color
+    pub text_faint: ui.Color
+    pub text_on_accent: ui.Color
+    pub accent: ui.Color
+    pub accent_text: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_pressed: ui.Color
+    pub accent_soft: ui.Color
+    pub accent_soft_border: ui.Color
+    pub toast_bg: ui.Color
+    pub toast_border: ui.Color
+    pub glass_rim: ui.GlassRim
+}
+
+pub fn ThemePalette.resolve(appearance: Appearance, accent_idx: i64, backdrop: BackdropMode) -> ThemePalette {
+    let ac = accent_colors(accent_idx)
+    let glass_active = backdrop is .Glass
+    if appearance is .Dark {
+        let root_bg = if glass_active { ui.Color.clear() } else { ui.Color.from_rgb(0x13141Au32, 1.0) }
+        let root_bg_bottom = if glass_active { ui.Color.clear() } else { ui.Color.from_rgb(0x1A1C26u32, 1.0) }
+        let plate_bg = if glass_active {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.065)
+        } else {
+            ui.Color.srgb(34u8, 36u8, 46u8, 0.92)
+        }
+        let plate_border = if glass_active {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.13)
+        } else {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.11)
+        }
+        let search_bg = if glass_active {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.085)
+        } else {
+            ui.Color.srgb(38u8, 40u8, 52u8, 0.96)
+        }
+        let lum_accent = ac.dark_ramp[3u64]
+        ThemePalette {
+            dark: true
+            glass_active
+            accent_idx
+            root_bg
+            root_bg_bottom
+            root_border: ui.Color.srgb(255u8, 255u8, 255u8, 0.15)
+            plate_bg
+            plate_border
+            plate_hover_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
+            search_bg
+            search_border: ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
+            pill_track: ui.Color.srgb(255u8, 255u8, 255u8, 0.075)
+            pill_active: ui.Color.srgb(255u8, 255u8, 255u8, 0.18)
+            pill_active_border: ui.Color.srgb(255u8, 255u8, 255u8, 0.20)
+            ghost_hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
+            ghost_pressed: ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
+            hairline: ui.Color.srgb(255u8, 255u8, 255u8, 0.09)
+            bar_track: ui.Color.srgb(255u8, 255u8, 255u8, 0.09)
+            grid_line: ui.Color.srgb(255u8, 255u8, 255u8, 0.075)
+            text: ui.Color.srgb(255u8, 255u8, 255u8, 0.94)
+            text_muted: ui.Color.srgb(255u8, 255u8, 255u8, 0.62)
+            text_faint: ui.Color.srgb(255u8, 255u8, 255u8, 0.44)
+            text_on_accent: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            accent: ac.accent
+            accent_text: lum_accent
+            accent_hover: ac.hover
+            accent_pressed: ac.pressed
+            accent_soft: ac.accent.with_alpha(0.22)
+            accent_soft_border: lum_accent.with_alpha(0.45)
+            toast_bg: ui.Color.srgb(24u8, 26u8, 34u8, 0.96)
+            toast_border: ui.Color.srgb(255u8, 255u8, 255u8, 0.18)
+            glass_rim: ui.GlassRim {
+                width: 0.75
+                glow_spread: 4.0
+                glow: 0.012
+                prism: 0.0
+                sheen: 0.42
+                corner: 0.35
+                wash: 0.008
+            }
+        }
+    } else {
+        let root_bg = if glass_active { ui.Color.clear() } else { ui.Color.from_rgb(0xECEFF5u32, 1.0) }
+        let root_bg_bottom = if glass_active { ui.Color.clear() } else { ui.Color.from_rgb(0xF5F6FAu32, 1.0) }
+        let plate_bg = if glass_active {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.48)
+        } else {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.88)
+        }
+        let plate_border = if glass_active {
+            ui.Color.srgb(15u8, 23u8, 42u8, 0.08)
+        } else {
+            ui.Color.srgb(15u8, 23u8, 42u8, 0.09)
+        }
+        let search_bg = if glass_active {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.62)
+        } else {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.96)
+        }
+        ThemePalette {
+            dark: false
+            glass_active
+            accent_idx
+            root_bg
+            root_bg_bottom
+            root_border: ui.Color.srgb(15u8, 23u8, 42u8, 0.10)
+            plate_bg
+            plate_border
+            plate_hover_bg: ui.Color.srgb(15u8, 23u8, 42u8, 0.05)
+            search_bg
+            search_border: ui.Color.srgb(15u8, 23u8, 42u8, 0.11)
+            pill_track: ui.Color.srgb(15u8, 23u8, 42u8, 0.06)
+            pill_active: ui.Color.srgb(255u8, 255u8, 255u8, 0.94)
+            pill_active_border: ui.Color.srgb(15u8, 23u8, 42u8, 0.08)
+            ghost_hover: ui.Color.srgb(15u8, 23u8, 42u8, 0.065)
+            ghost_pressed: ui.Color.srgb(15u8, 23u8, 42u8, 0.11)
+            hairline: ui.Color.srgb(15u8, 23u8, 42u8, 0.08)
+            bar_track: ui.Color.srgb(15u8, 23u8, 42u8, 0.075)
+            grid_line: ui.Color.srgb(15u8, 23u8, 42u8, 0.075)
+            text: ui.Color.from_rgb(0x111318u32, 1.0)
+            text_muted: ui.Color.srgb(17u8, 19u8, 24u8, 0.58)
+            text_faint: ui.Color.srgb(17u8, 19u8, 24u8, 0.42)
+            text_on_accent: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            accent: ac.accent
+            accent_text: ac.pressed
+            accent_hover: ac.hover
+            accent_pressed: ac.pressed
+            accent_soft: ac.accent.with_alpha(0.12)
+            accent_soft_border: ac.accent.with_alpha(0.36)
+            toast_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.97)
+            toast_border: ui.Color.srgb(15u8, 23u8, 42u8, 0.12)
+            glass_rim: ui.GlassRim {
+                width: 0.75
+                glow_spread: 3.5
+                glow: 0.0
+                prism: 0.0
+                sheen: 0.55
+                corner: 0.40
+                wash: 0.0
+            }
+        }
+    }
+}
+
+/// Builds macOS 26 Liquid Glass `ui.GlassKnobs` matching `theme.go`'s neutral whisper tint.
+pub fn liquid_glass_knobs(dark: bool, corner_radius: f32) -> ui.GlassKnobs {
+    ui.GlassKnobs {
+        glass_opacity: 1.0
+        frost_opacity: 0.0
+        tint_alpha: if dark { 0.16 } else { 0.08 }
+        corner_radius
+        tint_rgb: if dark { 0x0E0F15u32 } else { 0xFFFFFFu32 }
+        style: ui.GlassStyle.Regular
+        appearance: if dark { ui.GlassAppearance.Dark } else { ui.GlassAppearance.Light }
+    }
+}
+
+/// System UI font at explicit point size and weight face (`FACE_REGULAR`..`FACE_BOLD`).
+pub fn font_ui(pt: f32, face: u8) -> ui.Font {
+    ui.Font.sized(pt, face)
+}
+
+/// System UI font with explicit horizontal alignment.
+pub fn font_ui_aligned(pt: f32, face: u8, align: ui.TextAlign) -> ui.Font {
+    ui.Font.aligned(pt, face, align)
+}
+
+/// Tabular-numeral UI font for counters, tokens, percentages, and timestamps.
+pub fn font_num(pt: f32, face: u8) -> ui.Font {
+    let f = ui.Font.sized(pt, face)
+    ui.Font { tabular_digits: true, ..f }
+}
+
+/// Tabular-numeral UI font with explicit alignment.
+pub fn font_num_aligned(pt: f32, face: u8, align: ui.TextAlign) -> ui.Font {
+    let f = ui.Font.aligned(pt, face, align)
+    ui.Font { tabular_digits: true, ..f }
+}
+
+/// Breathable Liquid Glass inner card plate style (reusable across frames).
+pub fn style_plate(p: ThemePalette, pad: ui.Insets, radius: f32) -> ui.Style {
+    ui.Style {
+        pad
+        radius
+        corners: ui.CornerShape.Squircle
+        border_w: 1.0
+        bg: .Some(p.plate_bg)
+        border: .Some(p.plate_border)
+        glass: ui.Glass.Surface
+        glass_rim: .Some(p.glass_rim)
+    }
+}
+
+/// Capsule segmented control track container style.
+pub fn style_pill_track(p: ThemePalette) -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.all(2.5)
+        radius: 13.0
+        corners: ui.CornerShape.Capsule
+        bg: .Some(p.pill_track)
+    }
+}
+
+/// Capsule segmented control button style.
+pub fn style_pill_btn(p: ThemePalette, active: bool, pad_x: f32, pad_y: f32, font_pt: f32) -> ui.Style {
+    let face = if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let bg = if active { p.pill_active } else { ui.Color.clear() }
+    let hover = if active { p.pill_active } else { p.ghost_hover }
+    let pressed = if active { p.pill_active } else { p.ghost_pressed }
+    let col = if active { p.text } else { p.text_muted }
+    let bw = if active { 0.5 } else { 0.0 }
+    let bd = if active { Option<ui.Color>.Some(p.pill_active_border) } else { Option<ui.Color>.None }
+    ui.Style {
+        pad: ui.Insets.xy(pad_x, pad_y)
+        radius: 11.0
+        corners: ui.CornerShape.Capsule
+        border_w: bw
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        border: bd
+        color: .Some(col)
+        hover_color: .Some(p.text)
+        font: font_num_aligned(font_pt, face, ui.TextAlign.Center)
+        text_align: .Some(ui.TextAlign.Center)
+    }
+}
+
+/// Ghost capsule icon or text button style.
+pub fn style_ghost_btn(p: ThemePalette, active: bool, pad_x: f32, pad_y: f32, font_pt: f32) -> ui.Style {
+    let bg = if active { p.accent_soft } else { ui.Color.clear() }
+    let hover = if active { p.accent.with_alpha(0.28) } else { p.ghost_hover }
+    let col = if active { p.accent_text } else { p.text_muted }
+    ui.Style {
+        pad: ui.Insets.xy(pad_x, pad_y)
+        radius: 12.0
+        corners: ui.CornerShape.Capsule
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(p.ghost_pressed)
+        color: .Some(col)
+        hover_color: .Some(if active { p.accent_text } else { p.text })
+        font: font_ui_aligned(font_pt, ui.FACE_MEDIUM, ui.TextAlign.Center)
+        text_align: .Some(ui.TextAlign.Center)
+    }
+}
+
+/// Simple text leaf style.
+pub fn style_text(color: ui.Color, font: ui.Font) -> ui.Style {
+    ui.Style {
+        color: .Some(color)
+        font
+    }
+}
+
+/// Truncates a UTF-8 string to fit within `max_cols` display columns (CJK = 2, ASCII = 1),
+/// appending "…" when truncated so single-line labels never overflow narrow boxes.
+pub fn truncate_display(s: str, max_cols: u64) -> str {
+    if max_cols == 0u64 || s.is_empty() { return "" }
+    let pos: u64 = 0u64
+    let cols: u64 = 0u64
+    let cut_pos: u64 = 0u64
+    let overflowed = false
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if dec.len == 0u64 { break }
+        let cp: u32 = dec.c
+        let w: u64 = if cp >= 0x1100u32 { 2u64 } else { 1u64 }
+        if cols + w > max_cols {
+            overflowed = true
+            break
+        }
+        if cols + w + 1u64 <= max_cols {
+            cut_pos = pos + dec.len
+        }
+        cols += w
+        pos += dec.len
+    }
+    if !overflowed { return s.clone() }
+    let head = s[0u64..cut_pos]
+    "$head…"
+}
