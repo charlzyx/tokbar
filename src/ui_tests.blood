@@ -126,24 +126,49 @@ test "interactive state transitions update source, range, theme, accent, and sea
     let _ = on_app_msg(mut state, .CycleAccent, ui.Cmds.new<AppMsg>())
     assert state.prefs.accent_idx == (prev_acc + 1) % ACCENT_COUNT
 
-    // Open search via Cmd+K shortcut, step selection, copy resume command, Escape closes search
+    // Open search via Cmd+K shortcut -> post-step deferred focus puts focus & caret directly on search_input!
     scene.input_with(mut state, ui.Input.Key { key: .Char { ch: 107u32 }, mods: ui.Mods { cmd: true } }, draw_compact_view, on_app_msg)
     assert state.search_open
+    assert state.pending_focus_search
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw_compact_view)
+    state.pending_focus_search = false
+    ui.dispatch_with(mut scene, mut state, .FocusSearchInput, draw_compact_view, on_app_msg)
+    assert scene.focused() == search_input_id()
     let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw_compact_view)
 
-    let _ = on_app_msg(mut state, .SelectSource { src: .All }, ui.Cmds.new<AppMsg>())
-    let first_key = state.selected_sess_key.clone()
-    let _ = on_app_msg(mut state, .StepSession { delta: 1 }, ui.Cmds.new<AppMsg>())
-    assert state.selected_sess_key != first_key
+    // Typing goes straight into search_field while focused, and Down/Up/Tab/Cmd+P/Enter/Esc all work while focused!
+    scene.input_with(mut state, ui.Input.Key { key: .Char { ch: 97u32 } }, draw_compact_view, on_app_msg)
+    assert state.search_field.value == "a"
+    scene.input_with(mut state, ui.Input.Key { key: .Backspace }, draw_compact_view, on_app_msg)
+    assert state.search_field.value == ""
 
-    let _ = on_app_msg(mut state, .CopyResumeCmd, ui.Cmds.new<AppMsg>())
+    let _ = on_app_msg(mut state, .SelectSource { src: .All }, ui.Cmds.new<AppMsg>())
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw_compact_view)
+    let first_key = state.selected_sess_key.clone()
+    scene.input_with(mut state, ui.Input.Key { key: .Down }, draw_compact_view, on_app_msg)
+    assert state.selected_sess_key != first_key
+    assert state.pending_scroll_hit_idx >= 1
+
+    scene.input_with(mut state, ui.Input.Key { key: .Tab }, draw_compact_view, on_app_msg)
+    assert state.search_sort is .Recent
+
+    scene.input_with(mut state, ui.Input.Key { key: .Enter }, draw_compact_view, on_app_msg)
     assert state.pending_copy_text is .Some(_)
     assert state.toast_text == "已复制恢复命令"
 
-    let _ = on_app_msg(mut state, .TogglePreview, ui.Cmds.new<AppMsg>())
+    scene.input_with(mut state, ui.Input.Key { key: .Char { ch: 112u32 }, mods: ui.Mods { cmd: true } }, draw_compact_view, on_app_msg)
     assert state.preview_open
-    let _ = on_app_msg(mut state, .EscapePressed, ui.Cmds.new<AppMsg>())
+    scene.input_with(mut state, ui.Input.Key { key: .Escape }, draw_compact_view, on_app_msg)
     assert !state.preview_open && state.search_open
-    let _ = on_app_msg(mut state, .EscapePressed, ui.Cmds.new<AppMsg>())
+    scene.input_with(mut state, ui.Input.Key { key: .Escape }, draw_compact_view, on_app_msg)
     assert !state.search_open
+
+    // Stats-mode keyboard shortcuts: 1..5 ranges, Right/Left sources, '/' opens search
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw_compact_view)
+    scene.input_with(mut state, ui.Input.Key { key: .Char { ch: 49u32 } }, draw_compact_view, on_app_msg)
+    assert state.selected_range is .Today
+    scene.input_with(mut state, ui.Input.Key { key: .Right }, draw_compact_view, on_app_msg)
+    assert !(state.selected_source is .All)
+    scene.input_with(mut state, ui.Input.Key { key: .Char { ch: 47u32 } }, draw_compact_view, on_app_msg)
+    assert state.search_open && state.pending_focus_search
 }

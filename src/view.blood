@@ -7,18 +7,38 @@ pub const COMPACT_H: f32 = 612.0
 pub const COMFY_W: f32 = 824.0
 pub const COMFY_H: f32 = 736.0
 pub const DEFAULT_VISIBLE_MODELS: u64 = 15u64
+pub const COMPACT_GLASS_RADIUS: f32 = 22.0
+pub const COMFY_GLASS_RADIUS: f32 = 16.0
+
+pub fn search_input_id() -> ui.Id {
+    ui.key("root").child("search_root").child("search_bar").child("search_input")
+}
+
+pub fn hit_scroll_id(comfy: bool) -> ui.Id {
+    if comfy {
+        ui.key("root").child("search_root").child("split").child("hit_pane").child("hit_scroll")
+    } else {
+        ui.key("root").child("search_root").child("hit_plate").child("hit_scroll")
+    }
+}
+
+pub fn stats_scroll_id() -> ui.Id {
+    ui.key("root").child("stats_scroll")
+}
 
 /// All UI actions dispatched by buttons, shortcuts, chart hovers, and text field edits.
 pub enum AppMsg {
     ToggleSearch
     OpenSearch
     CloseSearch
+    FocusSearchInput
     SetComfy { comfy: bool }
     ToggleLayout
     Refresh
     Quit
     HideWindow
     SelectSource { src: SourceKey }
+    StepSource { delta: i64 }
     ToggleSourcesExpanded
     SelectRange { range: RangeKey }
     CycleTheme
@@ -26,15 +46,21 @@ pub enum AppMsg {
     SetAccent { idx: i64 }
     CycleAccent
     SetCompactChartTab { tab: i64 }
+    ToggleChartOrMode
+    ShortcutHeat
+    ShortcutTrend
+    ToggleHeatMetric
     SetHeatMetric { metric: i64 }
     SetHeatMode { mode: i64 }
     SetHeatHover { text: str, col: i64, row: i64 }
     SetTrendMode { mode: i64 }
     SetDailyHover { text: str, idx: i64 }
+    ScrollStats { dy: f32 }
     ToggleModelsExpanded
     SearchFieldEdit { change: ui.FieldChange }
     ClearSearch
     SetSearchSort { mode: SearchSortMode }
+    CycleSearchSort
     SelectSession { conv_key: str }
     StepSession { delta: i64 }
     CopyResumeCmd
@@ -97,6 +123,9 @@ pub struct AppState {
     pub pending_refresh: bool = false
     pub pending_save_prefs: bool = false
     pub pending_search_query: bool = false
+    pub pending_focus_search: bool = false
+    pub pending_scroll_hit_idx: i64 = -1
+    pub pending_scroll_stats_dy: f32 = 0.0
     pub pending_preview_load: Option<SessionInfo> = .None
     pub pending_copy_text: Option<str> = .None
     pub pending_open_dir: Option<str> = .None
@@ -209,43 +238,58 @@ pub fn on_app_msg(mut state: AppState, move msg: AppMsg, move cmds: ui.Cmds<AppM
                 state.search_open = false
                 state.preview_open = false
                 state.preview_loading = false
+                state.pending_focus_search = false
+                cmds.focus(ui.Id.none())
             } else {
+                state.search_open = true
+                refresh_fallback_search(mut state)
+                state.pending_search_query = true
+                state.pending_focus_search = true
+                if state.comfy_mode {
+                    request_preview_for_selected(mut state)
+                }
+                cmds.focus(search_input_id())
+            }
+        }
+        .OpenSearch => {
+            if !state.search_open {
                 state.search_open = true
                 refresh_fallback_search(mut state)
                 state.pending_search_query = true
                 if state.comfy_mode {
                     request_preview_for_selected(mut state)
                 }
-                cmds.focus(ui.key("root").child("search_root").child("search_bar").child("search_input"))
             }
-        }
-        .OpenSearch => {
-            state.search_open = true
-            refresh_fallback_search(mut state)
-            state.pending_search_query = true
-            if state.comfy_mode {
-                request_preview_for_selected(mut state)
-            }
-            cmds.focus(ui.key("root").child("search_root").child("search_bar").child("search_input"))
+            state.pending_focus_search = true
+            cmds.focus(search_input_id())
         }
         .CloseSearch => {
             state.search_open = false
             state.preview_open = false
             state.preview_loading = false
+            state.pending_focus_search = false
+            cmds.focus(ui.Id.none())
+        }
+        .FocusSearchInput => {
+            if state.search_open {
+                cmds.focus(search_input_id())
+            }
         }
         .SetComfy { comfy } => {
             state.comfy_mode = comfy
             state.pending_layout_switch = .Some(comfy)
-            if comfy && state.search_open {
-                request_preview_for_selected(mut state)
+            if state.search_open {
+                state.pending_focus_search = true
+                if comfy { request_preview_for_selected(mut state) }
             }
         }
         .ToggleLayout => {
             let next = !state.comfy_mode
             state.comfy_mode = next
             state.pending_layout_switch = .Some(next)
-            if next && state.search_open {
-                request_preview_for_selected(mut state)
+            if state.search_open {
+                state.pending_focus_search = true
+                if next { request_preview_for_selected(mut state) }
             }
         }
         .Refresh => {
@@ -270,6 +314,28 @@ pub fn on_app_msg(mut state: AppState, move msg: AppMsg, move cmds: ui.Cmds<AppM
                 refresh_fallback_search(mut state)
                 state.pending_search_query = true
                 if state.comfy_mode { request_preview_for_selected(mut state) }
+            }
+        }
+        .StepSource { delta } => {
+            let all = active_sorted_sources(state.snap, state.selected_source)
+            let n = all.len().to_i64()
+            if n > 1 {
+                let cur: i64 = for i in 0u64..all.len() {
+                    if all[i] == state.selected_source { break i.to_i64() }
+                } else { 0 }
+                let nxt = ((cur + delta) % n + n) % n
+                let src = all[nxt.to_u64()]
+                state.selected_source = src
+                state.heat_hover = ""
+                state.heat_hover_col = -1
+                state.heat_hover_row = -1
+                state.daily_hover = ""
+                state.daily_hover_idx = -1
+                if state.search_open {
+                    refresh_fallback_search(mut state)
+                    state.pending_search_query = true
+                    if state.comfy_mode { request_preview_for_selected(mut state) }
+                }
             }
         }
         .ToggleSourcesExpanded => {
@@ -310,6 +376,46 @@ pub fn on_app_msg(mut state: AppState, move msg: AppMsg, move cmds: ui.Cmds<AppM
             state.heat_hover_row = -1
             state.daily_hover = ""
             state.daily_hover_idx = -1
+        }
+        .ToggleChartOrMode => {
+            if !state.comfy_mode {
+                state.compact_chart_tab = if state.compact_chart_tab == 0 { 1 } else { 0 }
+            } else {
+                state.heat_mode = if state.heat_mode == 0 { 1 } else { 0 }
+            }
+            state.heat_hover = ""
+            state.heat_hover_col = -1
+            state.heat_hover_row = -1
+            state.daily_hover = ""
+            state.daily_hover_idx = -1
+        }
+        .ShortcutHeat => {
+            if !state.comfy_mode && state.compact_chart_tab != 0 {
+                state.compact_chart_tab = 0
+            } else {
+                state.heat_mode = if state.heat_mode == 0 { 1 } else { 0 }
+            }
+            state.heat_hover = ""
+            state.heat_hover_col = -1
+            state.heat_hover_row = -1
+        }
+        .ShortcutTrend => {
+            if !state.comfy_mode && state.compact_chart_tab != 1 {
+                state.compact_chart_tab = 1
+            } else {
+                state.trend_mode = if state.trend_mode == 0 { 1 } else { 0 }
+            }
+            state.daily_hover = ""
+            state.daily_hover_idx = -1
+        }
+        .ToggleHeatMetric => {
+            state.heat_metric = if state.heat_metric == 0 { 1 } else { 0 }
+            state.heat_hover = ""
+            state.heat_hover_col = -1
+            state.heat_hover_row = -1
+        }
+        .ScrollStats { dy } => {
+            state.pending_scroll_stats_dy += dy
         }
         .SetHeatMetric { metric } => {
             state.heat_metric = if metric == 1 { 1 } else { 0 }
@@ -352,13 +458,28 @@ pub fn on_app_msg(mut state: AppState, move msg: AppMsg, move cmds: ui.Cmds<AppM
             state.search_field.set("")
             refresh_fallback_search(mut state)
             state.pending_search_query = true
+            state.pending_focus_search = true
+            state.pending_scroll_hit_idx = 0
             if state.comfy_mode { request_preview_for_selected(mut state) }
-            cmds.focus(ui.key("root").child("search_root").child("search_bar").child("search_input"))
+            cmds.focus(search_input_id())
         }
         .SetSearchSort { mode } => {
             state.search_sort = mode
             refresh_fallback_search(mut state)
             state.pending_search_query = true
+            state.pending_scroll_hit_idx = 0
+            if state.comfy_mode { request_preview_for_selected(mut state) }
+        }
+        .CycleSearchSort => {
+            let next = match state.search_sort {
+                .Relevance => SearchSortMode.Recent
+                .Recent => SearchSortMode.Tokens
+                .Tokens => SearchSortMode.Relevance
+            }
+            state.search_sort = next
+            refresh_fallback_search(mut state)
+            state.pending_search_query = true
+            state.pending_scroll_hit_idx = 0
             if state.comfy_mode { request_preview_for_selected(mut state) }
         }
         .SelectSession { conv_key } => {
@@ -385,6 +506,7 @@ pub fn on_app_msg(mut state: AppState, move msg: AppMsg, move cmds: ui.Cmds<AppM
                     }
                 }
                 let next_key = hits[next_i.to_u64()].session.conv_key.clone()
+                state.pending_scroll_hit_idx = next_i
                 if next_key != state.selected_sess_key {
                     state.selected_sess_key = next_key
                     if state.comfy_mode || state.preview_open {
@@ -434,10 +556,14 @@ pub fn on_app_msg(mut state: AppState, move msg: AppMsg, move cmds: ui.Cmds<AppM
         .EscapePressed => {
             if state.preview_open && !state.comfy_mode {
                 state.preview_open = false
+                state.pending_focus_search = true
+                cmds.focus(search_input_id())
             } else if state.search_open {
                 state.search_open = false
                 state.preview_open = false
-            } else if !state.comfy_mode {
+                state.pending_focus_search = false
+                cmds.focus(ui.Id.none())
+            } else {
                 state.pending_hide = true
             }
         }
@@ -959,12 +1085,42 @@ pub fn draw_tokbar(state: AppState, mut v: ui.View<AppMsg>, comfy: bool) {
     }
 
     v.col("root", ui.Box { style: root_style, w: .Fill, h: .Fill, gap: if comfy { 9.0 } else { 7.5 } }) { mut v =>
-        // Global in-window shortcuts (matching Go TokBar; never hijacks OS-wide Cmd+K)
+        // Global in-window shortcuts (matching Go TokBar + full keyboard workflow)
         v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, AppMsg.ToggleSearch)
+        v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true }, AppMsg.OpenSearch)
         v.key(.Char { ch: 114u32 }, ui.Mods { cmd: true }, AppMsg.Refresh)
+        v.key(.Char { ch: 108u32 }, ui.Mods { cmd: true }, AppMsg.ToggleLayout)
+        v.key(.Char { ch: 100u32 }, ui.Mods { cmd: true }, AppMsg.CycleTheme)
         v.key(.Char { ch: 119u32 }, ui.Mods { cmd: true }, AppMsg.HideWindow)
         v.key(.Char { ch: 113u32 }, ui.Mods { cmd: true }, AppMsg.Quit)
         if !state.search_open {
+            // Stats-mode keyboard navigation (1-5 ranges, ←/→ or [/] sources, / search, Tab/h/t/m charts, ↑/↓/j/k scroll)
+            v.key(.Char { ch: 47u32 }, ui.Mods {}, AppMsg.OpenSearch)
+            v.key(.Char { ch: 49u32 }, ui.Mods {}, AppMsg.SelectRange { range: .Today })
+            v.key(.Char { ch: 50u32 }, ui.Mods {}, AppMsg.SelectRange { range: .Days7 })
+            v.key(.Char { ch: 51u32 }, ui.Mods {}, AppMsg.SelectRange { range: .Days30 })
+            v.key(.Char { ch: 52u32 }, ui.Mods {}, AppMsg.SelectRange { range: .Days90 })
+            v.key(.Char { ch: 53u32 }, ui.Mods {}, AppMsg.SelectRange { range: .All })
+            v.key(.Char { ch: 49u32 }, ui.Mods { cmd: true }, AppMsg.SelectRange { range: .Today })
+            v.key(.Char { ch: 50u32 }, ui.Mods { cmd: true }, AppMsg.SelectRange { range: .Days7 })
+            v.key(.Char { ch: 51u32 }, ui.Mods { cmd: true }, AppMsg.SelectRange { range: .Days30 })
+            v.key(.Char { ch: 52u32 }, ui.Mods { cmd: true }, AppMsg.SelectRange { range: .Days90 })
+            v.key(.Char { ch: 53u32 }, ui.Mods { cmd: true }, AppMsg.SelectRange { range: .All })
+            v.key(.Left, ui.Mods {}, AppMsg.StepSource { delta: -1 })
+            v.key(.Right, ui.Mods {}, AppMsg.StepSource { delta: 1 })
+            v.key(.Char { ch: 91u32 }, ui.Mods {}, AppMsg.StepSource { delta: -1 })
+            v.key(.Char { ch: 93u32 }, ui.Mods {}, AppMsg.StepSource { delta: 1 })
+            v.key(.Tab, ui.Mods {}, AppMsg.ToggleChartOrMode)
+            v.key(.Char { ch: 104u32 }, ui.Mods {}, AppMsg.ShortcutHeat)
+            v.key(.Char { ch: 116u32 }, ui.Mods {}, AppMsg.ShortcutTrend)
+            v.key(.Char { ch: 109u32 }, ui.Mods {}, AppMsg.ToggleHeatMetric)
+            v.key(.Char { ch: 114u32 }, ui.Mods {}, AppMsg.Refresh)
+            v.key(.Down, ui.Mods {}, AppMsg.ScrollStats { dy: 72.0 })
+            v.key(.Up, ui.Mods {}, AppMsg.ScrollStats { dy: -72.0 })
+            v.key(.Char { ch: 106u32 }, ui.Mods {}, AppMsg.ScrollStats { dy: 72.0 })
+            v.key(.Char { ch: 107u32 }, ui.Mods {}, AppMsg.ScrollStats { dy: -72.0 })
+            v.key(.PageDown, ui.Mods {}, AppMsg.ScrollStats { dy: 240.0 })
+            v.key(.PageUp, ui.Mods {}, AppMsg.ScrollStats { dy: -240.0 })
             v.key(.Escape, ui.Mods {}, AppMsg.EscapePressed)
         }
 

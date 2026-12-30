@@ -357,13 +357,46 @@ priv fn update_tray_text(snap: Snapshot, tray_mode: i64) needs { TokBarTray } {
     tray_set_tooltip("TokBar — 今日 ${format_tokens(today.total)} · 总计 ${format_tokens(all.total)} (命中率 ${format_percent(all.cache_hit_rate)})")
 }
 
-priv fn apply_window_theme(mut sh: ui.Window, dark: bool, corner_radius: f32) needs { ui.WindowHost } {
+priv fn apply_window_theme(mut sh: ui.Window, dark: bool, corner_radius: f32) needs { ui.WindowHost, TokBarTray } {
     if !sh.is_open() { return }
     let _ = if dark { sh.set_theme(.Dark) } else { sh.set_theme(.Light) }
     let _ = sh.set_glass(liquid_glass_knobs(dark, corner_radius))
+    tray_polish_glass(COMPACT_GLASS_RADIUS, COMFY_GLASS_RADIUS, dark)
 }
 
-priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, TokBarTray } {
+priv fn sync_scene_scroll_for_hit(mut scene: ui.Scene<AppMsg>, comfy: bool, hit_idx: i64, now_ns: u64) {
+    if hit_idx < 0 { return }
+    let sid = hit_scroll_id(comfy)
+    let .Some(sr) = scene.scroll_range_of(sid) else { return }
+    if sr.most <= 0.0 || sr.height <= 0.0 { return }
+    let row_h: f32 = if comfy { 49.0 } else { 48.5 }
+    let row_top = hit_idx.to_f32() * row_h
+    let row_bot = row_top + row_h
+    let cur = scene.scroll_of(sid)
+    let target = if row_top < cur + 6.0 {
+        std.num.max<f32>(0.0, row_top - 6.0)
+    } else if row_bot > cur + sr.height - 6.0 {
+        std.num.min<f32>(sr.most, row_bot - sr.height + 6.0)
+    } else {
+        cur
+    }
+    let dy = target - cur
+    if dy > 0.5 || dy < -0.5 {
+        let _ = scene.eph.scroll_by(sid, dy, sr.most, now_ns)
+        scene.invalidate()
+    }
+}
+
+priv fn sync_scene_scroll_stats(mut scene: ui.Scene<AppMsg>, dy: f32, now_ns: u64) {
+    if dy > -0.5 && dy < 0.5 { return }
+    let sid = stats_scroll_id()
+    let .Some(sr) = scene.scroll_range_of(sid) else { return }
+    if sr.most <= 0.0 { return }
+    let _ = scene.eph.scroll_by(sid, dy, sr.most, now_ns)
+    scene.invalidate()
+}
+
+priv fn run_gui(home: str, init_show: i64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, TokBarTray } {
     let prefs = load_user_prefs(home)
     let sys_dark = system_is_dark()
     let now_s = now_epoch_sec()
@@ -395,7 +428,8 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
     defer compact_win.close()
 
     configure_window_fonts(mut compact_win)
-    let _ = compact_win.set_glass(liquid_glass_knobs(init_dark, 20.0))
+    let _ = compact_win.set_glass(liquid_glass_knobs(init_dark, COMPACT_GLASS_RADIUS))
+    tray_polish_glass(COMPACT_GLASS_RADIUS, COMFY_GLASS_RADIUS, init_dark)
     let _ = compact_win.set_dock_icon_visible(prefs.dock_visible)
     if prefs.dock_visible {
         set_app_dock_icon(init_dark, dock_light, dock_dark)
@@ -590,6 +624,13 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
 
         // Kick off initial background scan immediately
         let _ = scan_req_ch.send(.RunScan)
+        if init_show == 1 {
+            state.comfy_mode = false
+            state.pending_layout_switch = .Some(false)
+        } else if init_show == 2 {
+            state.comfy_mode = true
+            state.pending_layout_switch = .Some(true)
+        }
 
         let ev_buf = Vec.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
         let text_outline = ui.OutlineText {}
@@ -618,6 +659,9 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                             compact_win.set_visible(true)
                             compact_visible = true
                             last_compact_open_ns = std.time.wall_ns()
+                            if state.search_open {
+                                state.pending_focus_search = true
+                            }
                             if last_scan_sec == 0 || (state.now_sec - last_scan_sec) >= 30 {
                                 state.scanning = true
                                 bg_in_flight += 1
@@ -634,6 +678,7 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                         tray_drained = true
                         state.search_open = true
                         state.pending_search_query = true
+                        state.pending_focus_search = true
                         if comfy_visible {
                             comfy_scene.invalidate()
                         } else {
@@ -690,7 +735,7 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                         tray_drained = true
                         state.system_dark = dark
                         let rd = state.resolved_dark()
-                        apply_window_theme(mut compact_win, rd, 20.0)
+                        apply_window_theme(mut compact_win, rd, COMPACT_GLASS_RADIUS)
                         if comfy_win.is_open() { apply_window_theme(mut comfy_win, rd, 0.0) }
                         if state.prefs.dock_visible {
                             set_app_dock_icon(rd, dock_light, dock_dark)
@@ -751,6 +796,15 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                                         state.selected_sess_key = if !state.search_result.hits.is_empty() {
                                             state.search_result.hits[0u64].session.conv_key.clone()
                                         } else { "" }
+                                        state.pending_scroll_hit_idx = 0
+                                    }
+                                    if (state.comfy_mode || state.preview_open) && !state.selected_sess_key.is_empty() && state.preview_conv_key != state.selected_sess_key {
+                                        if active_session_from_hits(state.search_result.hits.view_of(), state.selected_sess_key) is .Some(sess) {
+                                            state.preview_conv_key = sess.conv_key.clone()
+                                            state.preview_loading = true
+                                            state.preview_turns = []
+                                            state.pending_preview_load = .Some(sess)
+                                        }
                                     }
                                     compact_scene.invalidate()
                                     comfy_scene.invalidate()
@@ -798,7 +852,7 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                         let comfy_mode = ui.SurfaceMode.Standard {
                             start_hidden: true
                             unified_toolbar: false
-                            tabbed: false
+                            tabbed: true
                             min_w_pt: 684.0
                             min_h_pt: 560.0
                         }
@@ -810,6 +864,7 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                         if comfy_win.is_open() {
                             configure_window_fonts(mut comfy_win)
                             let _ = comfy_win.set_glass(liquid_glass_knobs(rd, 0.0))
+                            tray_polish_glass(COMPACT_GLASS_RADIUS, COMFY_GLASS_RADIUS, rd)
                         }
                     }
                     if comfy_win.is_open() {
@@ -817,6 +872,7 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                         comfy_scene.invalidate()
                         comfy_win.set_visible(true)
                         comfy_visible = true
+                        if state.search_open { state.pending_focus_search = true }
                     }
                 } else {
                     if comfy_visible && comfy_win.is_open() {
@@ -830,6 +886,8 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                     compact_scene.invalidate()
                     compact_win.set_visible(true)
                     compact_visible = true
+                    last_compact_open_ns = std.time.wall_ns()
+                    if state.search_open { state.pending_focus_search = true }
                 }
             }
             if state.pending_save_prefs {
@@ -837,7 +895,7 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                 save_user_prefs(home, state.prefs)
                 tray_sync_menu(state.prefs)
                 let rd = state.resolved_dark()
-                apply_window_theme(mut compact_win, rd, 20.0)
+                apply_window_theme(mut compact_win, rd, COMPACT_GLASS_RADIUS)
                 if comfy_win.is_open() { apply_window_theme(mut comfy_win, rd, 0.0) }
                 if state.prefs.dock_visible {
                     set_app_dock_icon(rd, dock_light, dock_dark)
@@ -888,12 +946,33 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                 let _ = scan_req_ch.send(.RunScan)
             }
 
-            // 5. Render visible windows
+            // 5. Render visible windows & apply post-step deferred focus / keyboard auto-scroll
+            let frame_now_ns = std.time.wall_ns().to_u64()
             if compact_visible {
                 let kind = compact_scene.step_host_with(state, mut compact_win, draw_compact_view)
                 let act = compact_scene.wants_frame()
                 if !(kind is .Idle) || compact_win.has_pending_submit() {
                     let _ = compact_win.present(mut compact_scene, kind, act)
+                }
+                if state.pending_focus_search && state.search_open {
+                    state.pending_focus_search = false
+                    ui.dispatch_with(mut compact_scene, mut state, .FocusSearchInput, draw_compact_view, on_app_msg)
+                    let k2 = compact_scene.step_host_with(state, mut compact_win, draw_compact_view)
+                    let _ = compact_win.present(mut compact_scene, k2, compact_scene.wants_frame())
+                }
+                if state.pending_scroll_hit_idx >= 0 && state.search_open {
+                    let hi = state.pending_scroll_hit_idx
+                    state.pending_scroll_hit_idx = -1
+                    sync_scene_scroll_for_hit(mut compact_scene, false, hi, frame_now_ns)
+                    let k2 = compact_scene.step_host_with(state, mut compact_win, draw_compact_view)
+                    let _ = compact_win.present(mut compact_scene, k2, compact_scene.wants_frame())
+                }
+                if (state.pending_scroll_stats_dy > 0.5 || state.pending_scroll_stats_dy < -0.5) && !state.search_open {
+                    let dy = state.pending_scroll_stats_dy
+                    state.pending_scroll_stats_dy = 0.0
+                    sync_scene_scroll_stats(mut compact_scene, dy, frame_now_ns)
+                    let k2 = compact_scene.step_host_with(state, mut compact_win, draw_compact_view)
+                    let _ = compact_win.present(mut compact_scene, k2, compact_scene.wants_frame())
                 }
             }
             if comfy_visible && comfy_win.is_open() {
@@ -901,6 +980,26 @@ priv fn run_gui(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
                 let act = comfy_scene.wants_frame()
                 if !(kind is .Idle) || comfy_win.has_pending_submit() {
                     let _ = comfy_win.present(mut comfy_scene, kind, act)
+                }
+                if state.pending_focus_search && state.search_open {
+                    state.pending_focus_search = false
+                    ui.dispatch_with(mut comfy_scene, mut state, .FocusSearchInput, draw_comfy_view, on_app_msg)
+                    let k2 = comfy_scene.step_host_with(state, mut comfy_win, draw_comfy_view)
+                    let _ = comfy_win.present(mut comfy_scene, k2, comfy_scene.wants_frame())
+                }
+                if state.pending_scroll_hit_idx >= 0 && state.search_open {
+                    let hi = state.pending_scroll_hit_idx
+                    state.pending_scroll_hit_idx = -1
+                    sync_scene_scroll_for_hit(mut comfy_scene, true, hi, frame_now_ns)
+                    let k2 = comfy_scene.step_host_with(state, mut comfy_win, draw_comfy_view)
+                    let _ = comfy_win.present(mut comfy_scene, k2, comfy_scene.wants_frame())
+                }
+                if (state.pending_scroll_stats_dy > 0.5 || state.pending_scroll_stats_dy < -0.5) && !state.search_open {
+                    let dy = state.pending_scroll_stats_dy
+                    state.pending_scroll_stats_dy = 0.0
+                    sync_scene_scroll_stats(mut comfy_scene, dy, frame_now_ns)
+                    let k2 = comfy_scene.step_host_with(state, mut comfy_win, draw_comfy_view)
+                    let _ = comfy_win.present(mut comfy_scene, k2, comfy_scene.wants_frame())
                 }
             }
 
@@ -965,6 +1064,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let home = resolve_home_dir()
 
+        let init_show: i64 = 0
         let i: u64 = 0u64
         while i < args.len() {
             let arg = args[i]
@@ -983,9 +1083,11 @@ pub fn main() -> u8 {
                 }
                 return run_screenshots(dir, live, home)
             }
+            if arg == "--show" { init_show = 1 }
+            if arg == "--show-comfy" { init_show = 2 }
             i += 1u64
         }
 
-        run_gui(home)
+        run_gui(home, init_show)
     }
 }

@@ -42,6 +42,7 @@ pub extern service TokBarTray {
     fn open_path(path: [u8]) -> i32 = "tokbar_open_path"
     fn set_app_icon(dark: i32, light_path: [u8], dark_path: [u8]) = "tokbar_set_app_icon"
     fn bundle_resource_path(name: [u8], mut out_buf: [u8]) -> u64 = "tokbar_bundle_resource_path"
+    fn polish_glass(compact_radius: f32, comfy_radius: f32, dark: i32) = "tokbar_tray_polish_glass"
 }
 
 pub fn tray_init(icon_path: str) -> i32 needs { TokBarTray } {
@@ -119,4 +120,8 @@ pub fn bundle_resource_path(name: str) -> str needs { TokBarTray } {
         .Ok(p) => p
         .Err(_) => name.clone()
     }
+}
+
+pub fn tray_polish_glass(compact_radius: f32, comfy_radius: f32, dark: bool) needs { TokBarTray } {
+    TokBarTray.polish_glass(compact_radius, comfy_radius, if dark { 1 } else { 0 })
 }

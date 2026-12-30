@@ -310,6 +310,20 @@ pub struct ThemePalette {
     pub glass_rim: ui.GlassRim
 }
 
+/// Converts a desired sRGB premultiplied-alpha color `(r, g, b, a)` into linear `ui.Color`
+/// compensated for `MTLPixelFormatBGRA8Unorm_sRGB` swapchain compositing over `NSGlassEffectView`.
+/// Without this compensation, linear premul `c_lin * a` gets hardware sRGB-encoded to `(c_lin * a)^(1/2.2)`,
+/// which exceeds `a` (e.g. white at a=0.42 becomes RGB=0.68, A=0.42) and clips translucent glass cards to solid `#FFFFFF`.
+priv fn glass_srgb(r: u8, g: u8, b: u8, a: f32) -> ui.Color {
+    let ac = ui.clamp01(a)
+    if ac <= 0.0005 { return ui.Color.clear() }
+    let pr = (r.to_f32() * ac + 0.5).to_u8()
+    let pg = (g.to_f32() * ac + 0.5).to_u8()
+    let pb = (b.to_f32() * ac + 0.5).to_u8()
+    let lin = ui.Color.srgb(pr, pg, pb, 1.0)
+    ui.Color { r: lin.r / ac, g: lin.g / ac, b: lin.b / ac, a: ac }
+}
+
 pub fn ThemePalette.resolve(appearance: Appearance, accent_idx: i64, backdrop: BackdropMode) -> ThemePalette {
     let ac = accent_colors(accent_idx)
     let glass_active = backdrop is .Glass
@@ -317,20 +331,25 @@ pub fn ThemePalette.resolve(appearance: Appearance, accent_idx: i64, backdrop: B
         let root_bg = if glass_active { ui.Color.clear() } else { ui.Color.from_rgb(0x13141Au32, 1.0) }
         let root_bg_bottom = if glass_active { ui.Color.clear() } else { ui.Color.from_rgb(0x1A1C26u32, 1.0) }
         let plate_bg = if glass_active {
-            ui.Color.srgb(255u8, 255u8, 255u8, 0.065)
+            glass_srgb(255u8, 255u8, 255u8, 0.085)
         } else {
             ui.Color.srgb(34u8, 36u8, 46u8, 0.92)
         }
         let plate_border = if glass_active {
-            ui.Color.srgb(255u8, 255u8, 255u8, 0.13)
+            glass_srgb(255u8, 255u8, 255u8, 0.14)
         } else {
             ui.Color.srgb(255u8, 255u8, 255u8, 0.11)
         }
         let search_bg = if glass_active {
-            ui.Color.srgb(255u8, 255u8, 255u8, 0.085)
+            glass_srgb(255u8, 255u8, 255u8, 0.11)
         } else {
             ui.Color.srgb(38u8, 40u8, 52u8, 0.96)
         }
+        let pill_track = if glass_active { glass_srgb(255u8, 255u8, 255u8, 0.09) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.075) }
+        let pill_active = if glass_active { glass_srgb(255u8, 255u8, 255u8, 0.20) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.18) }
+        let pill_active_border = if glass_active { glass_srgb(255u8, 255u8, 255u8, 0.22) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.20) }
+        let ghost_hover = if glass_active { glass_srgb(255u8, 255u8, 255u8, 0.12) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.10) }
+        let ghost_pressed = if glass_active { glass_srgb(255u8, 255u8, 255u8, 0.18) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.16) }
         let lum_accent = ac.dark_ramp[3u64]
         ThemePalette {
             dark: true
@@ -341,17 +360,17 @@ pub fn ThemePalette.resolve(appearance: Appearance, accent_idx: i64, backdrop: B
             root_border: ui.Color.srgb(255u8, 255u8, 255u8, 0.15)
             plate_bg
             plate_border
-            plate_hover_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
+            plate_hover_bg: if glass_active { glass_srgb(255u8, 255u8, 255u8, 0.12) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.10) }
             search_bg
-            search_border: ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
-            pill_track: ui.Color.srgb(255u8, 255u8, 255u8, 0.075)
-            pill_active: ui.Color.srgb(255u8, 255u8, 255u8, 0.18)
-            pill_active_border: ui.Color.srgb(255u8, 255u8, 255u8, 0.20)
-            ghost_hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
-            ghost_pressed: ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
-            hairline: ui.Color.srgb(255u8, 255u8, 255u8, 0.09)
-            bar_track: ui.Color.srgb(255u8, 255u8, 255u8, 0.09)
-            grid_line: ui.Color.srgb(255u8, 255u8, 255u8, 0.075)
+            search_border: if glass_active { glass_srgb(255u8, 255u8, 255u8, 0.16) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.14) }
+            pill_track
+            pill_active
+            pill_active_border
+            ghost_hover
+            ghost_pressed
+            hairline: if glass_active { glass_srgb(255u8, 255u8, 255u8, 0.11) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.09) }
+            bar_track: if glass_active { glass_srgb(255u8, 255u8, 255u8, 0.11) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.09) }
+            grid_line: if glass_active { glass_srgb(255u8, 255u8, 255u8, 0.09) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.075) }
             text: ui.Color.srgb(255u8, 255u8, 255u8, 0.94)
             text_muted: ui.Color.srgb(255u8, 255u8, 255u8, 0.62)
             text_faint: ui.Color.srgb(255u8, 255u8, 255u8, 0.44)
@@ -378,20 +397,25 @@ pub fn ThemePalette.resolve(appearance: Appearance, accent_idx: i64, backdrop: B
         let root_bg = if glass_active { ui.Color.clear() } else { ui.Color.from_rgb(0xECEFF5u32, 1.0) }
         let root_bg_bottom = if glass_active { ui.Color.clear() } else { ui.Color.from_rgb(0xF5F6FAu32, 1.0) }
         let plate_bg = if glass_active {
-            ui.Color.srgb(255u8, 255u8, 255u8, 0.48)
+            glass_srgb(255u8, 255u8, 255u8, 0.32)
         } else {
             ui.Color.srgb(255u8, 255u8, 255u8, 0.88)
         }
         let plate_border = if glass_active {
-            ui.Color.srgb(15u8, 23u8, 42u8, 0.08)
+            glass_srgb(15u8, 23u8, 42u8, 0.09)
         } else {
             ui.Color.srgb(15u8, 23u8, 42u8, 0.09)
         }
         let search_bg = if glass_active {
-            ui.Color.srgb(255u8, 255u8, 255u8, 0.62)
+            glass_srgb(255u8, 255u8, 255u8, 0.44)
         } else {
             ui.Color.srgb(255u8, 255u8, 255u8, 0.96)
         }
+        let pill_track = if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.075) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.06) }
+        let pill_active = if glass_active { glass_srgb(255u8, 255u8, 255u8, 0.72) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.94) }
+        let pill_active_border = if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.10) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.08) }
+        let ghost_hover = if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.075) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.065) }
+        let ghost_pressed = if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.12) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.11) }
         ThemePalette {
             dark: false
             glass_active
@@ -401,20 +425,20 @@ pub fn ThemePalette.resolve(appearance: Appearance, accent_idx: i64, backdrop: B
             root_border: ui.Color.srgb(15u8, 23u8, 42u8, 0.10)
             plate_bg
             plate_border
-            plate_hover_bg: ui.Color.srgb(15u8, 23u8, 42u8, 0.05)
+            plate_hover_bg: if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.06) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.05) }
             search_bg
-            search_border: ui.Color.srgb(15u8, 23u8, 42u8, 0.11)
-            pill_track: ui.Color.srgb(15u8, 23u8, 42u8, 0.06)
-            pill_active: ui.Color.srgb(255u8, 255u8, 255u8, 0.94)
-            pill_active_border: ui.Color.srgb(15u8, 23u8, 42u8, 0.08)
-            ghost_hover: ui.Color.srgb(15u8, 23u8, 42u8, 0.065)
-            ghost_pressed: ui.Color.srgb(15u8, 23u8, 42u8, 0.11)
-            hairline: ui.Color.srgb(15u8, 23u8, 42u8, 0.08)
-            bar_track: ui.Color.srgb(15u8, 23u8, 42u8, 0.075)
-            grid_line: ui.Color.srgb(15u8, 23u8, 42u8, 0.075)
+            search_border: if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.12) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.11) }
+            pill_track
+            pill_active
+            pill_active_border
+            ghost_hover
+            ghost_pressed
+            hairline: if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.09) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.08) }
+            bar_track: if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.09) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.075) }
+            grid_line: if glass_active { glass_srgb(15u8, 23u8, 42u8, 0.08) } else { ui.Color.srgb(15u8, 23u8, 42u8, 0.075) }
             text: ui.Color.from_rgb(0x111318u32, 1.0)
-            text_muted: ui.Color.srgb(17u8, 19u8, 24u8, 0.58)
-            text_faint: ui.Color.srgb(17u8, 19u8, 24u8, 0.42)
+            text_muted: ui.Color.srgb(17u8, 19u8, 24u8, 0.62)
+            text_faint: ui.Color.srgb(17u8, 19u8, 24u8, 0.44)
             text_on_accent: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
             accent: ac.accent
             accent_text: ac.pressed
@@ -472,7 +496,8 @@ pub fn font_num_aligned(pt: f32, face: u8, align: ui.TextAlign) -> ui.Font {
     ui.Font { tabular_digits: true, ..f }
 }
 
-/// Breathable Liquid Glass inner card plate style (reusable across frames).
+/// Breathable translucent inner card plate over native macOS 26/27 NSGlassEffectView.
+/// Uses flat translucent fills (no double-glass QUAD_GLASS specular rim on top of native Liquid Glass).
 pub fn style_plate(p: ThemePalette, pad: ui.Insets, radius: f32) -> ui.Style {
     ui.Style {
         pad
@@ -481,8 +506,6 @@ pub fn style_plate(p: ThemePalette, pad: ui.Insets, radius: f32) -> ui.Style {
         border_w: 1.0
         bg: .Some(p.plate_bg)
         border: .Some(p.plate_border)
-        glass: ui.Glass.Surface
-        glass_rim: .Some(p.glass_rim)
     }
 }
 

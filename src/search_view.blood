@@ -347,8 +347,6 @@ pub fn draw_search_view(
         border_w: 1.0
         bg: .Some(p.search_bg)
         border: .Some(p.search_border)
-        glass: ui.Glass.Surface
-        glass_rim: .Some(p.glass_rim)
     })
     let st_field = v.style(ui.Style {
         pad: ui.Insets.xy(4.0, 4.0)
@@ -385,11 +383,26 @@ pub fn draw_search_view(
     let mag_tint = ui.IconTint.Color { color: if query_non_empty { p.accent_text } else { p.text_muted } }
 
     v.col("search_root", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
-        // Global search navigation shortcuts (when focus is outside text field)
+        // Global search navigation shortcuts (also bound on search_input via on_key so typing never blocks them)
         v.key(.Up, ui.Mods {}, AppMsg.StepSession { delta: -1 })
         v.key(.Down, ui.Mods {}, AppMsg.StepSession { delta: 1 })
+        v.key(.Char { ch: 112u32 }, ui.Mods { ctrl: true }, AppMsg.StepSession { delta: -1 })
+        v.key(.Char { ch: 110u32 }, ui.Mods { ctrl: true }, AppMsg.StepSession { delta: 1 })
+        v.key(.PageUp, ui.Mods {}, AppMsg.StepSession { delta: -6 })
+        v.key(.PageDown, ui.Mods {}, AppMsg.StepSession { delta: 6 })
         v.key(.Enter, ui.Mods {}, AppMsg.CopyResumeCmd)
+        v.key(.Char { ch: 99u32 }, ui.Mods { cmd: true }, AppMsg.CopyResumeCmd)
+        v.key(.Char { ch: 99u32 }, ui.Mods { cmd: true, shift: true }, AppMsg.CopySessionId)
+        v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, AppMsg.OpenSessionDir)
+        v.key(.Enter, ui.Mods { cmd: true }, AppMsg.OpenSessionDir)
         v.key(.Space, ui.Mods {}, AppMsg.TogglePreview)
+        v.key(.Space, ui.Mods { opt: true }, AppMsg.TogglePreview)
+        v.key(.Char { ch: 112u32 }, ui.Mods { cmd: true }, AppMsg.TogglePreview)
+        v.key(.Tab, ui.Mods {}, AppMsg.CycleSearchSort)
+        v.key(.Char { ch: 49u32 }, ui.Mods { cmd: true }, AppMsg.SetSearchSort { mode: .Relevance })
+        v.key(.Char { ch: 50u32 }, ui.Mods { cmd: true }, AppMsg.SetSearchSort { mode: .Recent })
+        v.key(.Char { ch: 51u32 }, ui.Mods { cmd: true }, AppMsg.SetSearchSort { mode: .Tokens })
+        v.key(.Backspace, ui.Mods { cmd: true }, AppMsg.ClearSearch)
         v.key(.Escape, ui.Mods {}, AppMsg.EscapePressed)
 
         // 1. Top Search Bar: Magnifying Glass + IME TextField + Clear + Sort Segmented Control
@@ -406,7 +419,23 @@ pub fn draw_search_view(
             })
             v.on_key(.Up, ui.Mods {}, AppMsg.StepSession { delta: -1 })
             v.on_key(.Down, ui.Mods {}, AppMsg.StepSession { delta: 1 })
+            v.on_key(.Char { ch: 112u32 }, ui.Mods { ctrl: true }, AppMsg.StepSession { delta: -1 })
+            v.on_key(.Char { ch: 110u32 }, ui.Mods { ctrl: true }, AppMsg.StepSession { delta: 1 })
+            v.on_key(.PageUp, ui.Mods {}, AppMsg.StepSession { delta: -6 })
+            v.on_key(.PageDown, ui.Mods {}, AppMsg.StepSession { delta: 6 })
             v.on_key(.Enter, ui.Mods {}, AppMsg.CopyResumeCmd)
+            v.on_key(.Enter, ui.Mods { cmd: true }, AppMsg.OpenSessionDir)
+            v.on_key(.Char { ch: 99u32 }, ui.Mods { cmd: true, shift: true }, AppMsg.CopySessionId)
+            v.on_key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, AppMsg.OpenSessionDir)
+            v.on_key(.Char { ch: 112u32 }, ui.Mods { cmd: true }, AppMsg.TogglePreview)
+            v.on_key(.Space, ui.Mods { opt: true }, AppMsg.TogglePreview)
+            v.on_key(.Tab, ui.Mods {}, AppMsg.CycleSearchSort)
+            v.on_key(.Char { ch: 49u32 }, ui.Mods { cmd: true }, AppMsg.SetSearchSort { mode: .Relevance })
+            v.on_key(.Char { ch: 50u32 }, ui.Mods { cmd: true }, AppMsg.SetSearchSort { mode: .Recent })
+            v.on_key(.Char { ch: 51u32 }, ui.Mods { cmd: true }, AppMsg.SetSearchSort { mode: .Tokens })
+            v.on_key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, AppMsg.ToggleSearch)
+            v.on_key(.Char { ch: 102u32 }, ui.Mods { cmd: true }, AppMsg.FocusSearchInput)
+            v.on_key(.Backspace, ui.Mods { cmd: true }, AppMsg.ClearSearch)
             v.on_key(.Escape, ui.Mods {}, AppMsg.EscapePressed)
 
             if query_non_empty {
@@ -439,7 +468,7 @@ pub fn draw_search_view(
                     v.text("it", state.index_status, st_badge_txt)
                 }
             } else {
-                let hint = if comfy { "Enter 复制 · ↑↓ 切换 · Esc 返回" } else { "Enter 复制 · ↑↓ 切换 · Space 预览 · Esc 返回" }
+                let hint = if comfy { "↑↓ 切换 · Enter 复制 · ⌘O 目录 · Tab 排序 · Esc 返回" } else { "↑↓ 切换 · Enter 复制 · ⌘P 预览 · Tab 排序 · Esc" }
                 v.text_box("hint", hint, .Hug, .Hug, st_count)
             }
         }

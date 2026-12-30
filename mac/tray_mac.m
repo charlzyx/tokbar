@@ -804,3 +804,94 @@ uint64_t tokbar_bundle_resource_path(const uint8_t *name_ptr, size_t name_len,
         return (uint64_t)n;
     }
 }
+
+void tokbar_tray_polish_glass(float compact_radius, float comfy_radius, int32_t dark) {
+    tokbar_on_main_sync(^{
+        @autoreleasepool {
+            if (NSApp == nil) {
+                return;
+            }
+            Class glassCls = NSClassFromString(@"NSGlassEffectView");
+            NSAppearance *winAp = [NSAppearance appearanceNamed:(dark != 0 ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
+            SEL forceMainSel = NSSelectorFromString(@"_setForceMainAppearance:");
+            SEL setCornerSel = NSSelectorFromString(@"setCornerRadius:");
+            SEL setTintSel = NSSelectorFromString(@"setTintColor:");
+            SEL setStyleSel = NSSelectorFromString(@"setStyle:");
+            NSColor *tint = (dark != 0)
+                ? [NSColor colorWithSRGBRed:(14.0 / 255.0) green:(15.0 / 255.0) blue:(21.0 / 255.0) alpha:0.16]
+                : [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.08];
+
+            for (NSWindow *win in [NSApp windows]) {
+                NSString *clsName = NSStringFromClass([win class]);
+                if ([clsName containsString:@"StatusBar"] || [clsName containsString:@"Menu"]) {
+                    continue;
+                }
+                NSView *root = win.contentView;
+                if (root == nil) {
+                    continue;
+                }
+
+                BOOL isPanel = [win isKindOfClass:[NSPanel class]];
+
+                // 1. Both Compact NSPanel and Comfy NSWindow must be non-opaque with clearColor
+                //    so NSGlassEffectView refracts what is behind the window (not opaque windowBackgroundColor).
+                win.opaque = NO;
+                win.backgroundColor = [NSColor clearColor];
+                win.appearance = winAp;
+
+                // 2. Keep Liquid Glass ACTIVE on floating NSPanel (without _setForceMainAppearance:YES,
+                //    NSPanel never becomes mainWindow so macOS 26/27 draws dull inactive frosted glass).
+                if (isPanel && forceMainSel != NULL && [win respondsToSelector:forceMainSel]) {
+                    typedef void (*ForceMainFn)(id, SEL, BOOL);
+                    ForceMainFn fn = (ForceMainFn)[win methodForSelector:forceMainSel];
+                    if (fn != NULL) {
+                        fn(win, forceMainSel, YES);
+                    }
+                }
+
+                // 3. Configure NSGlassEffectView cleanly: inherit window's Aqua/DarkAqua (matching Apple HIG & mygo),
+                //    apply Regular Liquid Glass style, whisper neutral tint, and exact continuous corner radius.
+                CGFloat r = isPanel ? (CGFloat)compact_radius : (CGFloat)comfy_radius;
+                if (glassCls != Nil) {
+                    for (NSView *sub in root.subviews) {
+                        if ([sub isKindOfClass:glassCls]) {
+                            sub.appearance = nil;
+                            if (setStyleSel != NULL && [sub respondsToSelector:setStyleSel]) {
+                                @try {
+                                    [sub setValue:@(0) forKey:@"style"];
+                                } @catch (NSException *ex) {
+                                    (void)ex;
+                                }
+                            }
+                            if (r > 0.0 && setCornerSel != NULL && [sub respondsToSelector:setCornerSel]) {
+                                @try {
+                                    [sub setValue:@(r) forKey:@"cornerRadius"];
+                                } @catch (NSException *ex) {
+                                    (void)ex;
+                                }
+                            }
+                            if (setTintSel != NULL && [sub respondsToSelector:setTintSel]) {
+                                @try {
+                                    [sub setValue:tint forKey:@"tintColor"];
+                                } @catch (NSException *ex) {
+                                    (void)ex;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (isPanel && r > 0.0) {
+                    root.wantsLayer = YES;
+                    root.layer.cornerRadius = r;
+                    root.layer.cornerCurve = kCACornerCurveContinuous;
+                    root.layer.masksToBounds = YES;
+                    root.layer.backgroundColor = NULL;
+                } else if (!isPanel && root.layer != nil) {
+                    root.layer.backgroundColor = NULL;
+                }
+                [win invalidateShadow];
+            }
+        }
+    });
+}
