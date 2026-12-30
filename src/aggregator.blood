@@ -1,4 +1,5 @@
-/// Snapshot aggregator & scanner entrypoints — owned and completed by core-scanners worker.
+/// Persistent SQLite incremental scan cache, parallel scanner orchestrator,
+/// and exact multi-source / multi-range snapshot aggregator for TokBar.
 namespace tokbar
 
 pub fn default_agy_dirs(home: str) -> Vec<str> {
@@ -10,6 +11,9 @@ pub fn default_agy_dirs(home: str) -> Vec<str> {
 }
 
 pub fn default_scan_options(home: str, now_sec: i64) -> ScanOptions {
+    if home.is_empty() {
+        return ScanOptions { now_sec }
+    }
     ScanOptions {
         home_dir: home.clone()
         agy_dirs: default_agy_dirs(home)
@@ -22,28 +26,2815 @@ pub fn default_scan_options(home: str, now_sec: i64) -> ScanOptions {
         cursor_chat_dirs: ["$home/.cursor/chats"]
         copilot_dirs: [
             "$home/Library/Application Support/Code/User/workspaceStorage",
+            "$home/Library/Application Support/Code - Insiders/User/workspaceStorage",
             "$home/Library/Application Support/Code/User/globalStorage/github.copilot-chat",
         ]
         zed_db: "$home/Library/Application Support/Zed/threads/threads.db"
         gemini_dirs: ["$home/.gemini/tmp"]
-        cline_dirs: ["$home/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks"]
-        roo_dirs: ["$home/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks"]
-        qwen_dirs: ["$home/.qwen/projects"]
+        cline_dirs: [
+            "$home/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
+            "$home/Library/Application Support/Code - Insiders/User/globalStorage/saoudrizwan.claude-dev/tasks",
+            "$home/Library/Application Support/Cursor/User/globalStorage/saoudrizwan.claude-dev/tasks",
+            "$home/Library/Application Support/Windsurf/User/globalStorage/saoudrizwan.claude-dev/tasks",
+        ]
+        roo_dirs: [
+            "$home/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks",
+            "$home/Library/Application Support/Code/User/globalStorage/kilocode.kilo-code/tasks",
+            "$home/Library/Application Support/Cursor/User/globalStorage/rooveterinaryinc.roo-cline/tasks",
+        ]
+        qwen_dirs: [
+            "$home/.qwen/projects",
+            "$home/.qwen/tmp",
+        ]
         droid_dirs: ["$home/.factory/sessions"]
-        amp_dirs: ["$home/.local/share/amp/threads"]
+        amp_dirs: [
+            "$home/.local/share/amp/threads",
+            "$home/.amp/threads",
+        ]
         cache_path: "$home/Library/Caches/TokBar/scan_cache_blood_v1.sqlite"
         now_sec
     }
 }
 
-pub fn scan_with_options(opts: ScanOptions) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let _ = opts
-    Snapshot {}
+// ============================= Rollup & Cache Types =============================
+
+priv const CACHE_SCHEMA_VERSION: str = "blood_v2"
+priv const ROLLUP_BLOB_VERSION: u8 = 1u8
+priv const META_BLOB_VERSION: u8 = 1u8
+
+/// Pre-aggregated token metrics per (15-min UTC bucket, ConvKey, Model).
+priv struct RollupBucket {
+    bucket_ts: i64 = 0
+    conv_key: str = ""
+    model: str = ""
+    responses: i64 = 0
+    input: i64 = 0
+    output: i64 = 0
+    thinking: i64 = 0
+    cache_read: i64 = 0
+    cache_write: i64 = 0
+    total_only: i64 = 0
+    longest_ms: i64 = 0
 }
 
+priv struct ModelTokEntry {
+    model: str = ""
+    tokens: i64 = 0
+}
+
+/// Compact per-session timestamp and model-dominance summary for one file.
+priv struct RollupSession {
+    conv_key: str = ""
+    first_ts: i64 = 0
+    last_ts: i64 = 0
+    responses: i64 = 0
+    input: i64 = 0
+    output: i64 = 0
+    cache_read: i64 = 0
+    cache_write: i64 = 0
+    total_only: i64 = 0
+    model_tokens: Vec<ModelTokEntry> = []
+}
+
+/// Persisted cache entry for one scanned file or database.
+priv struct FileSummary {
+    source: SourceKey = .All
+    path: str = ""
+    stamp: FileStamp = FileStamp {}
+    decode_errors: i64 = 0
+    unreported: i64 = 0
+    internal_dedup: i64 = 0
+    has_events: bool = false
+    has_cross_dup: bool = false
+    buckets: Vec<RollupBucket> = []
+    sessions: Vec<RollupSession> = []
+    raw_events: Vec<CachedEvent> = []
+    meta: Vec<SessionMeta> = []
+}
+
+/// Compact worker result — drops raw event slices immediately to keep peak RSS low.
+/// Any file that collides on a ReqID (~0.5%) is re-parsed on demand into `raw_events`.
+priv struct CacheUpsert {
+    source: SourceKey = .All
+    path: str = ""
+    summary: FileSummary = FileSummary {}
+    req_hashes: Vec<i64> = []
+}
+
+priv struct CacheDelete {
+    source: SourceKey = .All
+    path: str = ""
+}
+
+priv struct MetaCacheRow {
+    stamp: FileStamp = FileStamp {}
+    blob: Vec<u8> = []
+}
+
+priv struct MetaCacheUpsert {
+    kind: str = ""
+    path: str = ""
+    stamp: FileStamp = FileStamp {}
+    blob: Vec<u8> = []
+}
+
+priv struct LoadedCache {
+    files: Map<SourceKey, Map<str, FileSummary>> = Map.new()
+    meta: Map<str, MetaCacheRow> = Map.new()
+    total_files: u64 = 0u64
+}
+
+priv fn hash_req_id(req_id: str) -> i64 {
+    let raw = std.bytes.of_str(req_id)
+    let h = std.hash.fnv1a(raw.view_of())
+    (h & 0x7fff_ffff_ffff_ffffu64).to_i64()
+}
+
+priv fn floor_bucket_15min(ts: i64) -> i64 {
+    let unit: i64 = 900
+    if ts >= 0 {
+        (ts / unit) * unit
+    } else {
+        0 - (((0 - ts + unit - 1) / unit) * unit)
+    }
+}
+
+priv struct BucketKey {
+    bucket_ts: i64
+    conv_key: str
+    model: str
+}
+
+impl std.Eq for BucketKey {
+    fn eq(a: BucketKey, b: BucketKey) -> bool {
+        a.bucket_ts == b.bucket_ts && a.conv_key == b.conv_key && a.model == b.model
+    }
+}
+
+impl std.Hash for BucketKey {
+    fn hash(x: BucketKey) -> u64 {
+        let h = std.hash.Fnv64.new()
+        let tmp = std.bytes.Bytes.with_capacity(8u64)
+        tmp.push_u64_le(x.bucket_ts.to_u64())
+        h.update(tmp.view_of())
+        let ck = std.bytes.of_str(x.conv_key)
+        h.update(ck.view_of())
+        let m = std.bytes.of_str(x.model)
+        h.update(m.view_of())
+        h.finish()
+    }
+}
+
+priv fn build_file_summary(
+    src: SourceKey,
+    path: str,
+    stamp: FileStamp,
+    decode_errors: i64,
+    events: [CachedEvent],
+    metas: [SessionMeta],
+) -> (FileSummary, Vec<i64>) {
+    let fs = FileSummary {
+        source: src
+        path: path.clone()
+        stamp
+        decode_errors
+        has_events: events.len > 0u64
+        meta: metas.to_vec()
+    }
+    if events.len == 0u64 {
+        return (fs, [])
+    }
+
+    let seen_req: Set<str> = Set.new()
+    let req_hash_set: Set<i64> = Set.new()
+    let req_hashes: Vec<i64> = []
+
+    let bucket_idx: Map<BucketKey, u64> = Map.new()
+    let buckets: Vec<RollupBucket> = []
+
+    let sess_idx: Map<str, u64> = Map.new()
+    let sessions: Vec<RollupSession> = []
+
+    for i in 0u64..events.len {
+        let ev = events[i]
+        if !ev.req_id.is_empty() {
+            if seen_req.contains(ev.req_id) {
+                fs.internal_dedup += 1
+                continue
+            }
+            seen_req.insert(ev.req_id.clone())
+            let h = hash_req_id(ev.req_id)
+            if !req_hash_set.contains(h) {
+                req_hash_set.insert(h)
+                req_hashes.push(h)
+            }
+        }
+        let ev_tot = ev.total()
+        if ev.unreported || ev_tot == 0 {
+            fs.unreported += 1
+            continue
+        }
+
+        let bts = floor_bucket_15min(ev.timestamp)
+        let bk = BucketKey {
+            bucket_ts: bts
+            conv_key: ev.conv_key.clone()
+            model: ev.model.clone()
+        }
+        if bucket_idx.get_view(bk) is .Some(bpos) {
+            let b = buckets[bpos].clone()
+            b.responses += 1
+            b.input += ev.input
+            b.output += ev.output
+            b.thinking += ev.thinking
+            b.cache_read += ev.cache_read
+            b.cache_write += ev.cache_write
+            b.total_only += ev.total_only
+            if ev.duration_ms > b.longest_ms {
+                b.longest_ms = ev.duration_ms
+            }
+            buckets[bpos] = b
+        } else {
+            bucket_idx.insert(bk, buckets.len())
+            buckets.push(RollupBucket {
+                bucket_ts: bts
+                conv_key: ev.conv_key.clone()
+                model: ev.model.clone()
+                responses: 1
+                input: ev.input
+                output: ev.output
+                thinking: ev.thinking
+                cache_read: ev.cache_read
+                cache_write: ev.cache_write
+                total_only: ev.total_only
+                longest_ms: ev.duration_ms
+            })
+        }
+
+        if !ev.conv_key.is_empty() {
+            let spos = match sess_idx.get_view(ev.conv_key) {
+                .Some(idx) => idx
+                .None => {
+                    let ni = sessions.len()
+                    sess_idx.insert(ev.conv_key.clone(), ni)
+                    sessions.push(RollupSession {
+                        conv_key: ev.conv_key.clone()
+                        first_ts: ev.timestamp
+                        last_ts: ev.timestamp
+                    })
+                    ni
+                }
+            }
+            let sa = sessions[spos].clone()
+            sa.responses += 1
+            sa.input += ev.input
+            sa.output += ev.output
+            sa.cache_read += ev.cache_read
+            sa.cache_write += ev.cache_write
+            sa.total_only += ev.total_only
+            if ev.timestamp > 0 && (sa.first_ts == 0 || ev.timestamp < sa.first_ts) {
+                sa.first_ts = ev.timestamp
+            }
+            if ev.timestamp > sa.last_ts {
+                sa.last_ts = ev.timestamp
+            }
+            if !ev.model.is_empty() {
+                let found = for mi in 0u64..sa.model_tokens.len() {
+                    if sa.model_tokens[mi].model == ev.model {
+                        let prev_tok = sa.model_tokens[mi].tokens
+                        sa.model_tokens[mi].tokens = prev_tok + ev_tot
+                        break true
+                    }
+                } else { false }
+                if !found {
+                    sa.model_tokens.push(ModelTokEntry { model: ev.model.clone(), tokens: ev_tot })
+                }
+            }
+            sessions[spos] = sa
+        }
+    }
+
+    fs.buckets = buckets
+    fs.sessions = sessions
+    (fs, req_hashes)
+}
+
+priv fn promote_summary_to_cross_dup(mut fs: FileSummary, raw_events: [CachedEvent]) {
+    let evs: Vec<CachedEvent> = Vec.with_capacity(raw_events.len)
+    for i in 0u64..raw_events.len {
+        let ev = raw_events[i].clone()
+        if ev.source is .All { ev.source = fs.source }
+        evs.push(ev)
+    }
+    fs.has_cross_dup = true
+    fs.raw_events = evs
+    fs.buckets = []
+    fs.sessions = []
+    fs.unreported = 0
+    fs.internal_dedup = 0
+}
+
+// ============================= Compact Binary Codec =============================
+
+priv fn push_uvarint(mut b: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    while v >= 0x80u64 {
+        b.push_byte(((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    b.push_byte(v.to_u8())
+}
+
+priv fn push_svarint(mut b: std.bytes.Bytes, v: i64) {
+    let z: u64 = if v >= 0 {
+        v.to_u64() << 1u64
+    } else {
+        ((-1 - v).to_u64() << 1u64) | 1u64
+    }
+    push_uvarint(mut b, z)
+}
+
+priv fn push_bin_str(mut b: std.bytes.Bytes, s: str) {
+    push_uvarint(mut b, s.len())
+    b.push_str(s)
+}
+
+@derive(Copy)
+priv struct BinCursor {
+    pos: u64 = 0u64
+}
+
+priv fn read_uvarint(buf: [u8], mut c: BinCursor) -> Option<u64> {
+    let res: u64 = 0u64
+    let shift: u64 = 0u64
+    while c.pos < buf.len {
+        let byte = buf[c.pos]
+        c.pos += 1u64
+        if shift >= 64u64 { return .None }
+        res = res | ((byte & 0x7fu8).to_u64() << shift)
+        if (byte & 0x80u8) == 0u8 { return .Some(res) }
+        shift += 7u64
+    }
+    .None
+}
+
+priv fn read_svarint(buf: [u8], mut c: BinCursor) -> Option<i64> {
+    let .Some(z) = read_uvarint(buf, mut c) else { return .None }
+    if (z & 1u64) == 0u64 {
+        .Some((z >> 1u64).to_i64())
+    } else {
+        .Some(-1 - (z >> 1u64).to_i64())
+    }
+}
+
+priv fn read_bin_str(buf: [u8], mut c: BinCursor) -> Option<str> {
+    let .Some(n) = read_uvarint(buf, mut c) else { return .None }
+    if n > buf.len - c.pos { return .None }
+    let end = c.pos + n
+    let s = std.text.from_utf8_lossy(buf[c.pos..end])
+    c.pos = end
+    .Some(s)
+}
+
+priv fn encode_req_hashes(hashes: [i64]) -> Vec<u8> {
+    if hashes.len == 0u64 { return [] }
+    let w = std.bytes.Bytes.with_capacity(hashes.len * 8u64)
+    for i in 0u64..hashes.len {
+        w.push_u64_le(hashes[i].to_u64())
+    }
+    std.bytes.Bytes.into_vec(move w)
+}
+
+priv fn req_hashes_blob_intersects(blob: [u8], target: Set<i64>) -> bool {
+    if blob.len < 8u64 || target.len() == 0u64 { return false }
+    let pos: u64 = 0u64
+    while pos + 8u64 <= blob.len {
+        let lo = blob[pos].to_u64()
+            | (blob[pos + 1u64].to_u64() << 8u64)
+            | (blob[pos + 2u64].to_u64() << 16u64)
+            | (blob[pos + 3u64].to_u64() << 24u64)
+        let hi = blob[pos + 4u64].to_u64()
+            | (blob[pos + 5u64].to_u64() << 8u64)
+            | (blob[pos + 6u64].to_u64() << 16u64)
+            | (blob[pos + 7u64].to_u64() << 24u64)
+        let v = ((hi << 32u64) | lo).to_i64()
+        if target.contains(v) { return true }
+        pos += 8u64
+    }
+    false
+}
+
+priv fn intern_id(s: str, mut idx: Map<str, u64>, mut strs: Vec<str>) -> u64 {
+    if s.is_empty() { return 0u64 }
+    if idx.get_view(s) is .Some(id) { return id }
+    let id = strs.len() + 1u64
+    strs.push(s.clone())
+    idx.insert(s.clone(), id)
+    id
+}
+
+priv fn encode_file_summary(fs: FileSummary) -> Vec<u8> {
+    let str_idx: Map<str, u64> = Map.new()
+    let strs: Vec<str> = []
+
+    for i in 0u64..fs.buckets.len() {
+        let _ = intern_id(fs.buckets[i].conv_key, mut str_idx, mut strs)
+        let _ = intern_id(fs.buckets[i].model, mut str_idx, mut strs)
+    }
+    for i in 0u64..fs.sessions.len() {
+        let _ = intern_id(fs.sessions[i].conv_key, mut str_idx, mut strs)
+        for j in 0u64..fs.sessions[i].model_tokens.len() {
+            let _ = intern_id(fs.sessions[i].model_tokens[j].model, mut str_idx, mut strs)
+        }
+    }
+    for i in 0u64..fs.raw_events.len() {
+        let _ = intern_id(fs.raw_events[i].source.code(), mut str_idx, mut strs)
+        let _ = intern_id(fs.raw_events[i].conv_key, mut str_idx, mut strs)
+        let _ = intern_id(fs.raw_events[i].model, mut str_idx, mut strs)
+    }
+    for i in 0u64..fs.meta.len() {
+        let _ = intern_id(fs.meta[i].conv_key, mut str_idx, mut strs)
+        let _ = intern_id(fs.meta[i].cwd, mut str_idx, mut strs)
+    }
+
+    let w = std.bytes.Bytes.with_capacity(256u64)
+    w.push_byte(ROLLUP_BLOB_VERSION)
+
+    push_uvarint(mut w, strs.len())
+    for i in 0u64..strs.len() {
+        push_bin_str(mut w, strs[i])
+    }
+
+    // Buckets
+    push_uvarint(mut w, fs.buckets.len())
+    for i in 0u64..fs.buckets.len() {
+        let b = fs.buckets[i]
+        push_svarint(mut w, b.bucket_ts)
+        push_uvarint(mut w, intern_id(b.conv_key, mut str_idx, mut strs))
+        push_uvarint(mut w, intern_id(b.model, mut str_idx, mut strs))
+        push_svarint(mut w, b.responses)
+        push_svarint(mut w, b.input)
+        push_svarint(mut w, b.output)
+        push_svarint(mut w, b.thinking)
+        push_svarint(mut w, b.cache_read)
+        push_svarint(mut w, b.cache_write)
+        push_svarint(mut w, b.total_only)
+        push_svarint(mut w, b.longest_ms)
+    }
+
+    // Sessions
+    push_uvarint(mut w, fs.sessions.len())
+    for i in 0u64..fs.sessions.len() {
+        let s = fs.sessions[i]
+        push_uvarint(mut w, intern_id(s.conv_key, mut str_idx, mut strs))
+        push_svarint(mut w, s.first_ts)
+        push_svarint(mut w, s.last_ts)
+        push_svarint(mut w, s.responses)
+        push_svarint(mut w, s.input)
+        push_svarint(mut w, s.output)
+        push_svarint(mut w, s.cache_read)
+        push_svarint(mut w, s.cache_write)
+        push_svarint(mut w, s.total_only)
+        push_uvarint(mut w, s.model_tokens.len())
+        for j in 0u64..s.model_tokens.len() {
+            push_uvarint(mut w, intern_id(s.model_tokens[j].model, mut str_idx, mut strs))
+            push_svarint(mut w, s.model_tokens[j].tokens)
+        }
+    }
+
+    // RawEvents
+    push_uvarint(mut w, fs.raw_events.len())
+    for i in 0u64..fs.raw_events.len() {
+        let ev = fs.raw_events[i]
+        push_uvarint(mut w, intern_id(ev.source.code(), mut str_idx, mut strs))
+        push_uvarint(mut w, intern_id(ev.conv_key, mut str_idx, mut strs))
+        push_svarint(mut w, ev.timestamp)
+        push_uvarint(mut w, intern_id(ev.model, mut str_idx, mut strs))
+        push_bin_str(mut w, ev.req_id)
+        push_svarint(mut w, ev.input)
+        push_svarint(mut w, ev.output)
+        push_svarint(mut w, ev.thinking)
+        push_svarint(mut w, ev.cache_read)
+        push_svarint(mut w, ev.cache_write)
+        push_svarint(mut w, ev.total_only)
+        push_svarint(mut w, ev.duration_ms)
+        push_uvarint(mut w, if ev.unreported { 1u64 } else { 0u64 })
+    }
+
+    // Meta
+    push_uvarint(mut w, fs.meta.len())
+    for i in 0u64..fs.meta.len() {
+        let m = fs.meta[i]
+        push_uvarint(mut w, intern_id(m.conv_key, mut str_idx, mut strs))
+        push_bin_str(mut w, m.session_id)
+        push_bin_str(mut w, m.title)
+        push_bin_str(mut w, m.preview)
+        push_uvarint(mut w, intern_id(m.cwd, mut str_idx, mut strs))
+        push_bin_str(mut w, m.source_path)
+    }
+
+    std.bytes.Bytes.into_vec(move w)
+}
+
+priv fn decode_file_summary(
+    src: SourceKey,
+    path: str,
+    stamp: FileStamp,
+    decode_errors: i64,
+    unreported: i64,
+    internal_dedup: i64,
+    has_events: bool,
+    has_cross_dup: bool,
+    blob: [u8],
+) -> Option<FileSummary> {
+    if blob.len == 0u64 || blob[0u64] != ROLLUP_BLOB_VERSION { return .None }
+    let c = BinCursor { pos: 1u64 }
+
+    let .Some(n_str) = read_uvarint(blob, mut c) else { return .None }
+    let strs: Vec<str> = Vec.with_capacity(n_str + 1u64)
+    strs.push("")
+    for _ in 0u64..n_str {
+        let .Some(s) = read_bin_str(blob, mut c) else { return .None }
+        strs.push(s)
+    }
+
+    let .Some(n_b) = read_uvarint(blob, mut c) else { return .None }
+    let buckets: Vec<RollupBucket> = Vec.with_capacity(n_b)
+    for _ in 0u64..n_b {
+        let .Some(bucket_ts) = read_svarint(blob, mut c) else { return .None }
+        let .Some(ck_id) = read_uvarint(blob, mut c) else { return .None }
+        let .Some(m_id) = read_uvarint(blob, mut c) else { return .None }
+        if ck_id >= strs.len() || m_id >= strs.len() { return .None }
+        let .Some(responses) = read_svarint(blob, mut c) else { return .None }
+        let .Some(input) = read_svarint(blob, mut c) else { return .None }
+        let .Some(output) = read_svarint(blob, mut c) else { return .None }
+        let .Some(thinking) = read_svarint(blob, mut c) else { return .None }
+        let .Some(cache_read) = read_svarint(blob, mut c) else { return .None }
+        let .Some(cache_write) = read_svarint(blob, mut c) else { return .None }
+        let .Some(total_only) = read_svarint(blob, mut c) else { return .None }
+        let .Some(longest_ms) = read_svarint(blob, mut c) else { return .None }
+        buckets.push(RollupBucket {
+            bucket_ts
+            conv_key: strs[ck_id].clone()
+            model: strs[m_id].clone()
+            responses
+            input
+            output
+            thinking
+            cache_read
+            cache_write
+            total_only
+            longest_ms
+        })
+    }
+
+    let .Some(n_s) = read_uvarint(blob, mut c) else { return .None }
+    let sessions: Vec<RollupSession> = Vec.with_capacity(n_s)
+    for _ in 0u64..n_s {
+        let .Some(ck_id) = read_uvarint(blob, mut c) else { return .None }
+        if ck_id >= strs.len() { return .None }
+        let .Some(first_ts) = read_svarint(blob, mut c) else { return .None }
+        let .Some(last_ts) = read_svarint(blob, mut c) else { return .None }
+        let .Some(responses) = read_svarint(blob, mut c) else { return .None }
+        let .Some(input) = read_svarint(blob, mut c) else { return .None }
+        let .Some(output) = read_svarint(blob, mut c) else { return .None }
+        let .Some(cache_read) = read_svarint(blob, mut c) else { return .None }
+        let .Some(cache_write) = read_svarint(blob, mut c) else { return .None }
+        let .Some(total_only) = read_svarint(blob, mut c) else { return .None }
+        let .Some(n_m) = read_uvarint(blob, mut c) else { return .None }
+        let mtoks: Vec<ModelTokEntry> = Vec.with_capacity(n_m)
+        for _ in 0u64..n_m {
+            let .Some(m_id) = read_uvarint(blob, mut c) else { return .None }
+            if m_id >= strs.len() { return .None }
+            let .Some(toks) = read_svarint(blob, mut c) else { return .None }
+            mtoks.push(ModelTokEntry { model: strs[m_id].clone(), tokens: toks })
+        }
+        sessions.push(RollupSession {
+            conv_key: strs[ck_id].clone()
+            first_ts
+            last_ts
+            responses
+            input
+            output
+            cache_read
+            cache_write
+            total_only
+            model_tokens: mtoks
+        })
+    }
+
+    let .Some(n_e) = read_uvarint(blob, mut c) else { return .None }
+    let raw_events: Vec<CachedEvent> = Vec.with_capacity(n_e)
+    for _ in 0u64..n_e {
+        let .Some(s_id) = read_uvarint(blob, mut c) else { return .None }
+        let .Some(ck_id) = read_uvarint(blob, mut c) else { return .None }
+        let .Some(timestamp) = read_svarint(blob, mut c) else { return .None }
+        let .Some(m_id) = read_uvarint(blob, mut c) else { return .None }
+        if s_id >= strs.len() || ck_id >= strs.len() || m_id >= strs.len() { return .None }
+        let .Some(req_id) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(input) = read_svarint(blob, mut c) else { return .None }
+        let .Some(output) = read_svarint(blob, mut c) else { return .None }
+        let .Some(thinking) = read_svarint(blob, mut c) else { return .None }
+        let .Some(cache_read) = read_svarint(blob, mut c) else { return .None }
+        let .Some(cache_write) = read_svarint(blob, mut c) else { return .None }
+        let .Some(total_only) = read_svarint(blob, mut c) else { return .None }
+        let .Some(duration_ms) = read_svarint(blob, mut c) else { return .None }
+        let .Some(unrep) = read_uvarint(blob, mut c) else { return .None }
+        raw_events.push(CachedEvent {
+            source: source_from_code(strs[s_id])
+            conv_key: strs[ck_id].clone()
+            timestamp
+            model: strs[m_id].clone()
+            req_id
+            input
+            output
+            thinking
+            cache_read
+            cache_write
+            total_only
+            duration_ms
+            unreported: unrep != 0u64
+        })
+    }
+
+    let .Some(n_meta) = read_uvarint(blob, mut c) else { return .None }
+    let meta: Vec<SessionMeta> = Vec.with_capacity(n_meta)
+    for _ in 0u64..n_meta {
+        let .Some(ck_id) = read_uvarint(blob, mut c) else { return .None }
+        if ck_id >= strs.len() { return .None }
+        let .Some(session_id) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(title) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(preview) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(cwd_id) = read_uvarint(blob, mut c) else { return .None }
+        if cwd_id >= strs.len() { return .None }
+        let .Some(source_path) = read_bin_str(blob, mut c) else { return .None }
+        meta.push(SessionMeta {
+            conv_key: strs[ck_id].clone()
+            session_id
+            title
+            preview
+            cwd: strs[cwd_id].clone()
+            source_path
+        })
+    }
+
+    .Some(FileSummary {
+        source: src
+        path: path.clone()
+        stamp
+        decode_errors
+        unreported
+        internal_dedup
+        has_events
+        has_cross_dup
+        buckets
+        sessions
+        raw_events
+        meta
+    })
+}
+
+priv fn encode_session_metas(metas: [SessionMeta]) -> Vec<u8> {
+    let w = std.bytes.Bytes.with_capacity(256u64)
+    w.push_byte(META_BLOB_VERSION)
+    push_uvarint(mut w, metas.len)
+    for i in 0u64..metas.len {
+        let m = metas[i]
+        push_bin_str(mut w, m.conv_key)
+        push_bin_str(mut w, m.session_id)
+        push_bin_str(mut w, m.title)
+        push_bin_str(mut w, m.preview)
+        push_bin_str(mut w, m.cwd)
+        push_bin_str(mut w, m.source_path)
+    }
+    std.bytes.Bytes.into_vec(move w)
+}
+
+priv fn decode_session_metas(blob: [u8]) -> Option<Vec<SessionMeta>> {
+    if blob.len == 0u64 || blob[0u64] != META_BLOB_VERSION { return .None }
+    let c = BinCursor { pos: 1u64 }
+    let .Some(n) = read_uvarint(blob, mut c) else { return .None }
+    let out: Vec<SessionMeta> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let .Some(conv_key) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(session_id) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(title) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(preview) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(cwd) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(source_path) = read_bin_str(blob, mut c) else { return .None }
+        out.push(SessionMeta { conv_key, session_id, title, preview, cwd, source_path })
+    }
+    .Some(out)
+}
+
+priv fn encode_codex_threads(threads: [CodexStateThread]) -> Vec<u8> {
+    let w = std.bytes.Bytes.with_capacity(256u64)
+    w.push_byte(META_BLOB_VERSION)
+    push_uvarint(mut w, threads.len)
+    for i in 0u64..threads.len {
+        let th = threads[i]
+        push_bin_str(mut w, th.id)
+        push_bin_str(mut w, th.rollout_path)
+        push_svarint(mut w, th.updated_at)
+        push_bin_str(mut w, th.model)
+        push_svarint(mut w, th.tokens_used)
+        push_bin_str(mut w, th.title)
+        push_bin_str(mut w, th.first_user_message)
+        push_bin_str(mut w, th.cwd)
+    }
+    std.bytes.Bytes.into_vec(move w)
+}
+
+priv fn decode_codex_threads(blob: [u8]) -> Option<Vec<CodexStateThread>> {
+    if blob.len == 0u64 || blob[0u64] != META_BLOB_VERSION { return .None }
+    let c = BinCursor { pos: 1u64 }
+    let .Some(n) = read_uvarint(blob, mut c) else { return .None }
+    let out: Vec<CodexStateThread> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let .Some(id) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(rollout_path) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(updated_at) = read_svarint(blob, mut c) else { return .None }
+        let .Some(model) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(tokens_used) = read_svarint(blob, mut c) else { return .None }
+        let .Some(title) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(first_user_message) = read_bin_str(blob, mut c) else { return .None }
+        let .Some(cwd) = read_bin_str(blob, mut c) else { return .None }
+        out.push(CodexStateThread {
+            id, rollout_path, updated_at, model, tokens_used, title, first_user_message, cwd
+        })
+    }
+    .Some(out)
+}
+
+// ============================= Persistent SQLite Cache Store =============================
+
+priv fn remove_if_present(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(path)) is .Ok(true) {
+        match (try std.sys.Fs.remove(path)) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    }
+}
+
+priv fn init_cache_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match (try db.exec("PRAGMA journal_mode = WAL;")) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS cache_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS file_cache (
+             source         TEXT NOT NULL,
+             path           TEXT NOT NULL,
+             db_mtime       INTEGER NOT NULL,
+             db_size        INTEGER NOT NULL,
+             wal_mtime      INTEGER NOT NULL,
+             wal_size       INTEGER NOT NULL,
+             decode_errs    INTEGER NOT NULL,
+             unreported     INTEGER NOT NULL,
+             internal_dedup INTEGER NOT NULL,
+             has_events     INTEGER NOT NULL,
+             has_cross_dup  INTEGER NOT NULL,
+             has_reqs       INTEGER NOT NULL,
+             summary_blob   BLOB NOT NULL,
+             req_hashes     BLOB NOT NULL,
+             PRIMARY KEY(source, path)
+         );
+         CREATE TABLE IF NOT EXISTS meta_cache (
+             kind      TEXT NOT NULL,
+             path      TEXT NOT NULL,
+             db_mtime  INTEGER NOT NULL,
+             db_size   INTEGER NOT NULL,
+             wal_mtime INTEGER NOT NULL,
+             wal_size  INTEGER NOT NULL,
+             blob      BLOB NOT NULL,
+             PRIMARY KEY(kind, path)
+         );"
+    )?
+
+    let cur_ver = ""
+    if (try db.query("SELECT v FROM cache_meta WHERE k = 'schema_version'")) is .Ok(rs) {
+        if rs.cell(0u64, 0u64) is .Some(v) {
+            cur_ver = ov_str(v)
+        }
+    }
+    if !cur_ver.is_empty() && cur_ver != CACHE_SCHEMA_VERSION {
+        let _ = db.exec("DROP TABLE IF EXISTS file_reqs; DROP TABLE IF EXISTS file_cache; DROP TABLE IF EXISTS meta_cache;")?
+        let _ = db.exec(
+            "CREATE TABLE IF NOT EXISTS file_cache (
+                 source         TEXT NOT NULL,
+                 path           TEXT NOT NULL,
+                 db_mtime       INTEGER NOT NULL,
+                 db_size        INTEGER NOT NULL,
+                 wal_mtime      INTEGER NOT NULL,
+                 wal_size       INTEGER NOT NULL,
+                 decode_errs    INTEGER NOT NULL,
+                 unreported     INTEGER NOT NULL,
+                 internal_dedup INTEGER NOT NULL,
+                 has_events     INTEGER NOT NULL,
+                 has_cross_dup  INTEGER NOT NULL,
+                 has_reqs       INTEGER NOT NULL,
+                 summary_blob   BLOB NOT NULL,
+                 req_hashes     BLOB NOT NULL,
+                 PRIMARY KEY(source, path)
+             );
+             CREATE TABLE IF NOT EXISTS meta_cache (
+                 kind      TEXT NOT NULL,
+                 path      TEXT NOT NULL,
+                 db_mtime  INTEGER NOT NULL,
+                 db_size   INTEGER NOT NULL,
+                 wal_mtime INTEGER NOT NULL,
+                 wal_size  INTEGER NOT NULL,
+                 blob      BLOB NOT NULL,
+                 PRIMARY KEY(kind, path)
+             );"
+        )?
+    }
+    if cur_ver != CACHE_SCHEMA_VERSION {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO cache_meta(k, v) VALUES ('schema_version', ?)",
+            [bsqlite.OwnedVal.text(CACHE_SCHEMA_VERSION)],
+        )?
+    }
+}
+
+priv fn open_cache_db(cache_path: str) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } {
+    if cache_path.is_empty() { return .None }
+    let now_ns = std.time.wall_ns()
+    match (try bsqlite.Database.open_rw_trusted(cache_path)) {
+        .Ok(db) => {
+            db.set_busy_timeout(std.time.millis(5000))
+            db.set_clock_wall_ns(now_ns)
+            if (try init_cache_schema(mut db)) is .Ok(_) {
+                return .Some(move db)
+            }
+            bsqlite.Database.close(move db)
+        }
+        .Err(_) => ()
+    }
+
+    remove_if_present(cache_path)
+    remove_if_present("$cache_path-wal")
+    remove_if_present("$cache_path-shm")
+    match (try bsqlite.Database.open_rw_trusted(cache_path)) {
+        .Ok(db) => {
+            db.set_busy_timeout(std.time.millis(5000))
+            db.set_clock_wall_ns(now_ns)
+            if (try init_cache_schema(mut db)) is .Ok(_) {
+                return .Some(move db)
+            }
+            bsqlite.Database.close(move db)
+            .None
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn load_cache_from_disk(cache_path: str) -> LoadedCache needs { std.sys.Fs, std.sys.Clock } {
+    let loaded = LoadedCache {}
+    let concrete = concrete_source_keys()
+    for i in 0u64..concrete.len() {
+        loaded.files.insert(concrete[i], Map.new())
+    }
+    if cache_path.is_empty() { return loaded }
+
+    // Fast path: if cache DB does not exist yet on disk, skip opening/creating until persist phase.
+    if !((try std.sys.Fs.exists(cache_path)).ok() ?? false) {
+        return loaded
+    }
+
+    let .Some(db) = open_cache_db(cache_path) else { return loaded }
+    defer bsqlite.Database.close(move db)
+
+    let sql = "SELECT source, path, db_mtime, db_size, wal_mtime, wal_size, decode_errs, unreported, internal_dedup, has_events, has_cross_dup, summary_blob FROM file_cache"
+    if (try db.prepare(sql)) is .Ok(stmt) {
+        while true {
+            match (try stmt.step(mut db)) {
+                .Ok(.Row) => {
+                    let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                    let .Ok(c1) = (try stmt.column(1u32)) else { continue }
+                    let .Ok(c2) = (try stmt.column(2u32)) else { continue }
+                    let .Ok(c3) = (try stmt.column(3u32)) else { continue }
+                    let .Ok(c4) = (try stmt.column(4u32)) else { continue }
+                    let .Ok(c5) = (try stmt.column(5u32)) else { continue }
+                    let .Ok(c6) = (try stmt.column(6u32)) else { continue }
+                    let .Ok(c7) = (try stmt.column(7u32)) else { continue }
+                    let .Ok(c8) = (try stmt.column(8u32)) else { continue }
+                    let .Ok(c9) = (try stmt.column(9u32)) else { continue }
+                    let .Ok(c10) = (try stmt.column(10u32)) else { continue }
+                    let .Ok(c11) = (try stmt.column(11u32)) else { continue }
+
+                    let sk = source_from_code(ov_str(c0))
+                    let path = ov_str(c1)
+                    let stamp = FileStamp {
+                        mtime_nano: ov_i64(c2)
+                        size: ov_i64(c3)
+                        wal_mtime_nano: ov_i64(c4)
+                        wal_size: ov_i64(c5)
+                    }
+                    let blob = ov_blob(c11)
+                    if decode_file_summary(
+                        sk, path, stamp,
+                        ov_i64(c6), ov_i64(c7), ov_i64(c8),
+                        ov_i64(c9) != 0, ov_i64(c10) != 0,
+                        blob.view_of(),
+                    ) is .Some(fs) {
+                        let smap = match loaded.files.remove(sk) {
+                            .Some(m) => m
+                            .None => Map.new()
+                        }
+                        smap.insert(path, fs)
+                        loaded.files.insert(sk, smap)
+                        loaded.total_files += 1u64
+                    }
+                }
+                .Ok(.Done) => break
+                .Err(_) => break
+            }
+        }
+        finish_stmt(move stmt, mut db)
+    }
+
+    if (try db.prepare("SELECT kind, path, db_mtime, db_size, wal_mtime, wal_size, blob FROM meta_cache")) is .Ok(stmt) {
+        while true {
+            match (try stmt.step(mut db)) {
+                .Ok(.Row) => {
+                    let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                    let .Ok(c1) = (try stmt.column(1u32)) else { continue }
+                    let .Ok(c2) = (try stmt.column(2u32)) else { continue }
+                    let .Ok(c3) = (try stmt.column(3u32)) else { continue }
+                    let .Ok(c4) = (try stmt.column(4u32)) else { continue }
+                    let .Ok(c5) = (try stmt.column(5u32)) else { continue }
+                    let .Ok(c6) = (try stmt.column(6u32)) else { continue }
+                    let key = "${ov_str(c0)}:${ov_str(c1)}"
+                    loaded.meta.insert(key, MetaCacheRow {
+                        stamp: FileStamp {
+                            mtime_nano: ov_i64(c2)
+                            size: ov_i64(c3)
+                            wal_mtime_nano: ov_i64(c4)
+                            wal_size: ov_i64(c5)
+                        }
+                        blob: ov_blob(c6)
+                    })
+                }
+                .Ok(.Done) => break
+                .Err(_) => break
+            }
+        }
+        finish_stmt(move stmt, mut db)
+    }
+
+    loaded
+}
+
+priv fn reparse_file_for_cross_dup(src: SourceKey, path: str) -> Option<FileSummary> needs { std.sys.Fs } {
+    let evts: Vec<CachedEvent> = []
+    let metas: Vec<SessionMeta> = []
+    let errs: i64 = 0
+    let stamp = FileStamp {}
+
+    match src {
+        .Agy => {
+            let .Some(st) = stat_db(path) else { return .None }
+            stamp = st
+            let (e, de) = parse_agy_db(path)
+            evts = e
+            errs = de
+        }
+        .OMP | .Pi => {
+            let .Some(st) = stat_plain_file(path) else { return .None }
+            stamp = st
+            let (e, m, ok) = parse_pi_session(path, src)
+            evts = e
+            if !ok { errs = 1 }
+            if !m.conv_key.is_empty() { metas.push(m) }
+        }
+        .Claude => {
+            let .Some(st) = stat_plain_file(path) else { return .None }
+            stamp = st
+            let (e, m, ok) = parse_claude_session(path)
+            evts = e
+            if !ok { errs = 1 }
+            if !m.conv_key.is_empty() { metas.push(m) }
+        }
+        .OpenCode => {
+            let .Some(st) = stat_db(path) else { return .None }
+            stamp = st
+            let (e, ms, de) = parse_opencode_db(path)
+            evts = e
+            metas = ms
+            errs = de
+        }
+        .Cursor => {
+            let .Some(st) = stat_db(path) else { return .None }
+            stamp = st
+            if path.ends_with("store.db") {
+                let (e, ms, de) = parse_cursor_chat_store_db(path)
+                evts = e
+                metas = ms
+                errs = de
+            } else {
+                let (e, ms, de) = parse_cursor_state_db(path)
+                evts = e
+                metas = ms
+                errs = de
+            }
+        }
+        .Copilot => {
+            let .Some(st) = stat_plain_file(path) else { return .None }
+            stamp = st
+            let (e, m, ok) = parse_copilot_session(path)
+            evts = e
+            if !ok { errs = 1 }
+            if !m.conv_key.is_empty() { metas.push(m) }
+        }
+        .Zed => {
+            let .Some(st) = stat_db(path) else { return .None }
+            stamp = st
+            let (e, ms, de) = parse_zed_db(path)
+            evts = e
+            metas = ms
+            errs = de
+        }
+        .Gemini => {
+            let .Some(st) = stat_plain_file(path) else { return .None }
+            stamp = st
+            let (e, m, ok) = parse_gemini_session_file(.Gemini, path)
+            evts = e
+            if !ok { errs = 1 }
+            if !m.conv_key.is_empty() { metas.push(m) }
+        }
+        .Qwen => {
+            let .Some(st) = stat_plain_file(path) else { return .None }
+            stamp = st
+            let (e, m, ok) = if path.ends_with(".json") {
+                parse_gemini_session_file(.Qwen, path)
+            } else {
+                parse_generic_agent_jsonl(.Qwen, path)
+            }
+            evts = e
+            if !ok { errs = 1 }
+            if !m.conv_key.is_empty() { metas.push(m) }
+        }
+        .Droid => {
+            let .Some(st) = stat_plain_file(path) else { return .None }
+            stamp = st
+            let (e, m, ok) = parse_generic_agent_jsonl(.Droid, path)
+            evts = e
+            if !ok { errs = 1 }
+            if !m.conv_key.is_empty() { metas.push(m) }
+        }
+        _ => return .None
+    }
+
+    let (fs, _) = build_file_summary(src, path, stamp, errs, evts.view_of(), metas.view_of())
+    promote_summary_to_cross_dup(mut fs, evts.view_of())
+    .Some(fs)
+}
+
+/// Detects cross-file ReqID hash collisions within the current batch and re-parses
+/// ONLY those colliding files (~0.5%) in parallel to attach exact `raw_events`.
+priv fn detect_and_promote_batch_collisions(mut upserts: Vec<CacheUpsert>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let first_idx: Map<i64, u64> = Map.new()
+    let colliding: Set<u64> = Set.new()
+    for i in 0u64..upserts.len() {
+        let hashes = upserts[i].req_hashes.view_of()
+        for j in 0u64..hashes.len {
+            let h = hashes[j]
+            if first_idx.get_view(h) is .Some(prev) {
+                if prev != i {
+                    colliding.insert(prev)
+                    colliding.insert(i)
+                }
+            } else {
+                first_idx.insert(h, i)
+            }
+        }
+    }
+    if colliding.len() == 0u64 { return }
+
+    let targets: Vec<(u64, SourceKey, str)> = []
+    let idxs = colliding.items_view()
+    for k in 0u64..idxs.len {
+        let idx = idxs[k]
+        if !upserts[idx].summary.has_cross_dup {
+            targets.push((idx, upserts[idx].source, upserts[idx].path.clone()))
+        }
+    }
+    if targets.is_empty() { return }
+
+    let reparsed = std.tasks.par_map_dynamic(targets.view_of(), 2u64, { item =>
+        let (idx, src, p) = item
+        (idx, reparse_file_for_cross_dup(src, p))
+    })
+    for i in 0u64..reparsed.len() {
+        let (idx, opt_fs) = reparsed[i]
+        if opt_fs is .Some(fs) {
+            upserts[idx].summary = fs.clone()
+        }
+    }
+}
+
+priv struct PromoteCandidate {
+    source: SourceKey
+    path: str
+}
+
+/// Persists cache upserts, deletes, and metadata cache updates in ONE fast SQLite transaction
+/// using reused prepared statements (zero per-req_id SQLite rows!).
+/// Returns a map of `source:path` -> newly promoted `FileSummary` for cross-scan ReqID collisions.
+priv fn persist_cache_delta(
+    cache_path: str,
+    prior_cached_files: u64,
+    mut upserts: Vec<CacheUpsert>,
+    deletes: [CacheDelete],
+    meta_upserts: [MetaCacheUpsert],
+) -> Map<str, FileSummary> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let promoted_map: Map<str, FileSummary> = Map.new()
+    detect_and_promote_batch_collisions(mut upserts)
+    for i in 0u64..upserts.len() {
+        if upserts[i].summary.has_cross_dup {
+            let k = "${upserts[i].source.code()}:${upserts[i].path}"
+            promoted_map.insert(k, upserts[i].summary.clone())
+        }
+    }
+
+    if cache_path.is_empty() {
+        return promoted_map
+    }
+    if upserts.is_empty() && deletes.len == 0u64 && meta_upserts.len == 0u64 {
+        return promoted_map
+    }
+
+    let .Some(db) = open_cache_db(cache_path) else { return promoted_map }
+    defer bsqlite.Database.close(move db)
+
+    // Incremental cross-scan collision check: ONLY runs when prior cached files already exist on disk
+    // AND this batch has new files with req_hashes. Single linear streaming scan of req_hashes blobs!
+    let need_promote_prior: Vec<PromoteCandidate> = []
+    let batch_req_to_indices: Map<i64, Vec<u64>> = Map.new()
+    let batch_req_set: Set<i64> = Set.new()
+    let batch_paths: Set<str> = Set.new()
+
+    if prior_cached_files > 0u64 && !upserts.is_empty() {
+        for i in 0u64..upserts.len() {
+            batch_paths.insert("${upserts[i].source.code()}:${upserts[i].path}")
+            let hs = upserts[i].req_hashes.view_of()
+            for j in 0u64..hs.len {
+                let h = hs[j]
+                batch_req_set.insert(h)
+                let list = match batch_req_to_indices.remove(h) {
+                    .Some(v) => v
+                    .None => []
+                }
+                list.push(i)
+                batch_req_to_indices.insert(h, list)
+            }
+        }
+    }
+
+    if batch_req_set.len() > 0u64 {
+        let deleted_keys: Set<str> = Set.new()
+        for di in 0u64..deletes.len {
+            deleted_keys.insert("${deletes[di].source.code()}:${deletes[di].path}")
+        }
+        let batch_collided_idx: Set<u64> = Set.new()
+
+        if (try db.prepare("SELECT source, path, has_cross_dup, req_hashes FROM file_cache WHERE has_reqs = 1")) is .Ok(stmt) {
+            while true {
+                match (try stmt.step(mut db)) {
+                    .Ok(.Row) => {
+                        let .Ok(c0) = (try stmt.column(0u32)) else { continue }
+                        let .Ok(c1) = (try stmt.column(1u32)) else { continue }
+                        let .Ok(c2) = (try stmt.column(2u32)) else { continue }
+                        let .Ok(c3) = (try stmt.column(3u32)) else { continue }
+                        let src_s = ov_str(c0)
+                        let p = ov_str(c1)
+                        let key = "${src_s}:${p}"
+                        if batch_paths.contains(key) || deleted_keys.contains(key) { continue }
+                        let blob = ov_blob(c3)
+                        if !req_hashes_blob_intersects(blob.view_of(), batch_req_set) { continue }
+
+                        if ov_i64(c2) == 0 {
+                            need_promote_prior.push(PromoteCandidate {
+                                source: source_from_code(src_s)
+                                path: p
+                            })
+                        }
+                        // Also mark every upsert index sharing any hash in this blob.
+                        let pos: u64 = 0u64
+                        let bv = blob.view_of()
+                        while pos + 8u64 <= bv.len {
+                            let lo = bv[pos].to_u64()
+                                | (bv[pos + 1u64].to_u64() << 8u64)
+                                | (bv[pos + 2u64].to_u64() << 16u64)
+                                | (bv[pos + 3u64].to_u64() << 24u64)
+                            let hi = bv[pos + 4u64].to_u64()
+                                | (bv[pos + 5u64].to_u64() << 8u64)
+                                | (bv[pos + 6u64].to_u64() << 16u64)
+                                | (bv[pos + 7u64].to_u64() << 24u64)
+                            let h = ((hi << 32u64) | lo).to_i64()
+                            if batch_req_to_indices.get_view(h) is .Some(idxs) {
+                                for ki in 0u64..idxs.len() {
+                                    batch_collided_idx.insert(idxs[ki])
+                                }
+                            }
+                            pos += 8u64
+                        }
+                    }
+                    .Ok(.Done) => break
+                    .Err(_) => break
+                }
+            }
+            finish_stmt(move stmt, mut db)
+        }
+
+        // Re-parse any newly collided batch items in parallel
+        let batch_promote_targets: Vec<(u64, SourceKey, str)> = []
+        let cidxs = batch_collided_idx.items_view()
+        for ci in 0u64..cidxs.len {
+            let idx = cidxs[ci]
+            if !upserts[idx].summary.has_cross_dup {
+                batch_promote_targets.push((idx, upserts[idx].source, upserts[idx].path.clone()))
+            }
+        }
+        if !batch_promote_targets.is_empty() {
+            let rep = std.tasks.par_map_dynamic(batch_promote_targets.view_of(), 2u64, { item =>
+                let (idx, src, p) = item
+                (idx, reparse_file_for_cross_dup(src, p))
+            })
+            for i in 0u64..rep.len() {
+                let (idx, opt_fs) = rep[i]
+                if opt_fs is .Some(fs) {
+                    upserts[idx].summary = fs.clone()
+                    promoted_map.insert("${upserts[idx].source.code()}:${upserts[idx].path}", fs.clone())
+                }
+            }
+        }
+    }
+
+    // Re-parse any prior-cached colliding files in parallel BEFORE opening the write transaction.
+    let promoted_prior: Vec<FileSummary> = []
+    if !need_promote_prior.is_empty() {
+        let rep = std.tasks.par_map_dynamic(need_promote_prior.view_of(), 2u64, { pc =>
+            reparse_file_for_cross_dup(pc.source, pc.path)
+        })
+        for i in 0u64..rep.len() {
+            if rep[i] is .Some(fs) {
+                promoted_map.insert("${fs.source.code()}:${fs.path}", fs.clone())
+                promoted_prior.push(fs.clone())
+            }
+        }
+    }
+
+    // Pre-encode blobs in parallel if large batch!
+    let encoded_upserts: Vec<(str, str, FileStamp, i64, i64, i64, i64, i64, i64, Vec<u8>, Vec<u8>)> = if upserts.len() >= 64u64 {
+        std.tasks.par_map_dynamic(upserts.view_of(), 16u64, { u =>
+            let fs = u.summary
+            (
+                u.source.code(),
+                u.path.clone(),
+                fs.stamp,
+                fs.decode_errors,
+                fs.unreported,
+                fs.internal_dedup,
+                if fs.has_events { 1 } else { 0 },
+                if fs.has_cross_dup { 1 } else { 0 },
+                if !u.req_hashes.is_empty() { 1 } else { 0 },
+                encode_file_summary(fs),
+                encode_req_hashes(u.req_hashes.view_of()),
+            )
+        })
+    } else {
+        let v: Vec<(str, str, FileStamp, i64, i64, i64, i64, i64, i64, Vec<u8>, Vec<u8>)> = Vec.with_capacity(upserts.len())
+        for i in 0u64..upserts.len() {
+            let fs = upserts[i].summary
+            v.push((
+                upserts[i].source.code(),
+                upserts[i].path.clone(),
+                fs.stamp,
+                fs.decode_errors,
+                fs.unreported,
+                fs.internal_dedup,
+                if fs.has_events { 1 } else { 0 },
+                if fs.has_cross_dup { 1 } else { 0 },
+                if !upserts[i].req_hashes.is_empty() { 1 } else { 0 },
+                encode_file_summary(fs),
+                encode_req_hashes(upserts[i].req_hashes.view_of()),
+            ))
+        }
+        v
+    }
+
+    let tx_ok = try {
+        db.transaction({ mut tx =>
+            // 1. Deletes (reused prepared statement)
+            if deletes.len > 0u64 {
+                let dstmt = tx.prepare("DELETE FROM file_cache WHERE source = ? AND path = ?")?
+                let del_err = for di in 0u64..deletes.len {
+                    let d = deletes[di]
+                    if (try dstmt.reset(mut tx)) is .Err(_) { break true }
+                    if (try dstmt.bind(1u32, bsqlite.OwnedVal.text(d.source.code()))) is .Err(_) { break true }
+                    if (try dstmt.bind(2u32, bsqlite.OwnedVal.text(d.path))) is .Err(_) { break true }
+                    if (try dstmt.step(mut tx)) is .Err(_) { break true }
+                } else { false }
+                finish_stmt(move dstmt, mut tx)
+                if del_err { fail bsqlite.Error.Io }
+            }
+
+            // 2. Upserts (single reused prepared INSERT OR REPLACE statement!)
+            if !encoded_upserts.is_empty() {
+                let ustmt = tx.prepare(
+                    "INSERT OR REPLACE INTO file_cache(source, path, db_mtime, db_size, wal_mtime, wal_size, decode_errs, unreported, internal_dedup, has_events, has_cross_dup, has_reqs, summary_blob, req_hashes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                )?
+                let ins_err = for i in 0u64..encoded_upserts.len() {
+                    let row = encoded_upserts[i]
+                    if (try ustmt.reset(mut tx)) is .Err(_) { break true }
+                    if (try ustmt.bind(1u32, bsqlite.OwnedVal.text(row.0))) is .Err(_) { break true }
+                    if (try ustmt.bind(2u32, bsqlite.OwnedVal.text(row.1))) is .Err(_) { break true }
+                    if (try ustmt.bind(3u32, .Int(row.2.mtime_nano))) is .Err(_) { break true }
+                    if (try ustmt.bind(4u32, .Int(row.2.size))) is .Err(_) { break true }
+                    if (try ustmt.bind(5u32, .Int(row.2.wal_mtime_nano))) is .Err(_) { break true }
+                    if (try ustmt.bind(6u32, .Int(row.2.wal_size))) is .Err(_) { break true }
+                    if (try ustmt.bind(7u32, .Int(row.3))) is .Err(_) { break true }
+                    if (try ustmt.bind(8u32, .Int(row.4))) is .Err(_) { break true }
+                    if (try ustmt.bind(9u32, .Int(row.5))) is .Err(_) { break true }
+                    if (try ustmt.bind(10u32, .Int(row.6))) is .Err(_) { break true }
+                    if (try ustmt.bind(11u32, .Int(row.7))) is .Err(_) { break true }
+                    if (try ustmt.bind(12u32, .Int(row.8))) is .Err(_) { break true }
+                    if (try ustmt.bind(13u32, bsqlite.OwnedVal.blob(row.9.view_of()))) is .Err(_) { break true }
+                    if (try ustmt.bind(14u32, bsqlite.OwnedVal.blob(row.10.view_of()))) is .Err(_) { break true }
+                    if (try ustmt.step(mut tx)) is .Err(_) { break true }
+                } else { false }
+                finish_stmt(move ustmt, mut tx)
+                if ins_err { fail bsqlite.Error.Io }
+            }
+
+            // 3. Promoted prior-cached files
+            if !promoted_prior.is_empty() {
+                let pstmt = tx.prepare(
+                    "UPDATE file_cache SET db_mtime = ?, db_size = ?, wal_mtime = ?, wal_size = ?, decode_errs = ?, unreported = 0, internal_dedup = 0, has_events = ?, has_cross_dup = 1, summary_blob = ? WHERE source = ? AND path = ?"
+                )?
+                let p_err = for i in 0u64..promoted_prior.len() {
+                    let fs = promoted_prior[i]
+                    let blob = encode_file_summary(fs)
+                    let has_ev_i: i64 = if fs.has_events { 1 } else { 0 }
+                    if (try pstmt.reset(mut tx)) is .Err(_) { break true }
+                    if (try pstmt.bind(1u32, .Int(fs.stamp.mtime_nano))) is .Err(_) { break true }
+                    if (try pstmt.bind(2u32, .Int(fs.stamp.size))) is .Err(_) { break true }
+                    if (try pstmt.bind(3u32, .Int(fs.stamp.wal_mtime_nano))) is .Err(_) { break true }
+                    if (try pstmt.bind(4u32, .Int(fs.stamp.wal_size))) is .Err(_) { break true }
+                    if (try pstmt.bind(5u32, .Int(fs.decode_errors))) is .Err(_) { break true }
+                    if (try pstmt.bind(6u32, .Int(has_ev_i))) is .Err(_) { break true }
+                    if (try pstmt.bind(7u32, bsqlite.OwnedVal.blob(blob.view_of()))) is .Err(_) { break true }
+                    if (try pstmt.bind(8u32, bsqlite.OwnedVal.text(fs.source.code()))) is .Err(_) { break true }
+                    if (try pstmt.bind(9u32, bsqlite.OwnedVal.text(fs.path))) is .Err(_) { break true }
+                    if (try pstmt.step(mut tx)) is .Err(_) { break true }
+                } else { false }
+                finish_stmt(move pstmt, mut tx)
+                if p_err { fail bsqlite.Error.Io }
+            }
+
+            // 4. Meta cache upserts
+            if meta_upserts.len > 0u64 {
+                let mstmt = tx.prepare(
+                    "INSERT OR REPLACE INTO meta_cache(kind, path, db_mtime, db_size, wal_mtime, wal_size, blob) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                )?
+                let m_err = for mi in 0u64..meta_upserts.len {
+                    let mu = meta_upserts[mi]
+                    if (try mstmt.reset(mut tx)) is .Err(_) { break true }
+                    if (try mstmt.bind(1u32, bsqlite.OwnedVal.text(mu.kind))) is .Err(_) { break true }
+                    if (try mstmt.bind(2u32, bsqlite.OwnedVal.text(mu.path))) is .Err(_) { break true }
+                    if (try mstmt.bind(3u32, .Int(mu.stamp.mtime_nano))) is .Err(_) { break true }
+                    if (try mstmt.bind(4u32, .Int(mu.stamp.size))) is .Err(_) { break true }
+                    if (try mstmt.bind(5u32, .Int(mu.stamp.wal_mtime_nano))) is .Err(_) { break true }
+                    if (try mstmt.bind(6u32, .Int(mu.stamp.wal_size))) is .Err(_) { break true }
+                    if (try mstmt.bind(7u32, bsqlite.OwnedVal.blob(mu.blob.view_of()))) is .Err(_) { break true }
+                    if (try mstmt.step(mut tx)) is .Err(_) { break true }
+                } else { false }
+                finish_stmt(move mstmt, mut tx)
+                if m_err { fail bsqlite.Error.Io }
+            }
+            true
+        })?
+    } catch {
+        err => {
+            let _ = bsqlite.error_text(err)
+            false
+        }
+    }
+    let _ = tx_ok
+
+    promoted_map
+}
+
+// ============================= Parallel Scan Job Dispatch =============================
+
+@derive(Copy, Eq)
+priv enum ScanJobKind {
+    AgyDb
+    CodexRollout
+    PiFile
+    ClaudeFile
+    OpenCodeDb
+    CursorStateDb
+    CursorStoreDb
+    CopilotFile
+    ZedDb
+    GeminiFile
+    ClineFile
+    QwenJsonl
+    DroidJsonl
+    AmpFile
+}
+
+priv struct ScanJob {
+    kind: ScanJobKind = .AgyDb
+    source: SourceKey = .Agy
+    path: str = ""
+    stamp: FileStamp = FileStamp {}
+    extra_id: str = ""
+    fallback_model: str = ""
+}
+
+priv fn execute_scan_job(job: ScanJob) -> CacheUpsert needs { std.sys.Fs } {
+    let evts: Vec<CachedEvent> = []
+    let metas: Vec<SessionMeta> = []
+    let errs: i64 = 0
+
+    match job.kind {
+        .AgyDb => {
+            let (e, de) = parse_agy_db(job.path)
+            evts = e
+            errs = de
+        }
+        .CodexRollout => {
+            let (e, ok) = parse_codex_rollout(job.path, job.extra_id, job.fallback_model)
+            evts = e
+            if !ok { errs = 1 }
+        }
+        .PiFile => {
+            let (e, m, ok) = parse_pi_session(job.path, job.source)
+            evts = e
+            if !ok { errs = 1 }
+            if !m.conv_key.is_empty() { metas.push(m) }
+        }
+        .ClaudeFile => {
+            let (e, m, ok) = parse_claude_session(job.path)
+            evts = e
+            if !ok { errs = 1 }
+            if !m.conv_key.is_empty() { metas.push(m) }
+        }
+        .OpenCodeDb => {
+            let (e, ms, de) = parse_opencode_db(job.path)
+            evts = e
+            metas = ms
+            errs = de
+        }
+        .CursorStateDb => {
+            let (e, ms, de) = parse_cursor_state_db(job.path)
+            evts = e
+            metas = ms
+            errs = de
+        }
+        .CursorStoreDb => {
+            let (e, ms, de) = parse_cursor_chat_store_db(job.path)
+            evts = e
+            metas = ms
+            errs = de
+        }
+        .CopilotFile => {
+            let (e, m, ok) = parse_copilot_session(job.path)
+            evts = e
+            if !ok { errs = 1 }
+            if !m.conv_key.is_empty() { metas.push(m) }
+        }
+        .ZedDb => {
+            let (e, ms, de) = parse_zed_db(job.path)
+            evts = e
+            metas = ms
+            errs = de
+        }
+        .GeminiFile => {
+            let (e, m, ok) = parse_gemini_session_file(job.source, job.path)
+            evts = e
+            if !ok { errs = 1 }
+            if !m.conv_key.is_empty() { metas.push(m) }
+        }
+        .ClineFile => {
+            let (e, m, ok) = parse_cline_task(job.source, job.path)
+            evts = e
+            if !ok { errs = 1 }
+            if !m.conv_key.is_empty() { metas.push(m) }
+        }
+        .QwenJsonl | .DroidJsonl => {
+            let (e, m, ok) = parse_generic_agent_jsonl(job.source, job.path)
+            evts = e
+            if !ok { errs = 1 }
+            if !m.conv_key.is_empty() { metas.push(m) }
+        }
+        .AmpFile => {
+            let (e, m, ok) = parse_amp_thread(job.path)
+            evts = e
+            if !ok { errs = 1 }
+            if !m.conv_key.is_empty() { metas.push(m) }
+        }
+    }
+
+    let (summary, req_hashes) = build_file_summary(
+        job.source, job.path, job.stamp, errs, evts.view_of(), metas.view_of(),
+    )
+    // Raw `evts` drops right here so workers never pin full event arrays in memory!
+    CacheUpsert {
+        source: job.source
+        path: job.path.clone()
+        summary
+        req_hashes
+    }
+}
+
+/// Unpacks up to `max_items` deferred Codex `.jsonl.zst` rollouts in parallel and persists
+/// their rollup summaries into `cache_path`. Returns the number of processed files.
 pub fn enrich_codex_zst_batch(jobs: [CodexZstJob], cache_path: str, max_items: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let _ = jobs
-    let _ = cache_path
-    let _ = max_items
-    0u64
+    if jobs.len == 0u64 || max_items == 0u64 { return 0u64 }
+    let count = min_u64(jobs.len, max_items)
+    let scan_jobs: Vec<ScanJob> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let j = jobs[i]
+        scan_jobs.push(ScanJob {
+            kind: .CodexRollout
+            source: .Codex
+            path: j.path.clone()
+            stamp: j.stamp
+            extra_id: j.thread_id.clone()
+            fallback_model: j.fallback_model.clone()
+        })
+    }
+
+    let upserts = std.tasks.par_map_dynamic(scan_jobs.view_of(), 1u64, { job =>
+        execute_scan_job(job)
+    })
+    let processed = upserts.len()
+    if processed > 0u64 && !cache_path.is_empty() {
+        let _ = persist_cache_delta(cache_path, 0u64, mut upserts, [], [])
+    }
+    processed
+}
+
+// ============================= Local Calendar & Aggregation =============================
+
+priv fn weekday_index(w: std.time.Weekday) -> u64 {
+    match w {
+        .Mon => 0u64
+        .Tue => 1u64
+        .Wed => 2u64
+        .Thu => 3u64
+        .Fri => 4u64
+        .Sat => 5u64
+        .Sun => 6u64
+    }
+}
+
+priv fn resolve_local_dt(ts_sec: i64) -> std.time.DateTime needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ts_sec * 1_000_000_000 }
+    match (try std.time.local(t)) {
+        .Ok(dt) => dt
+        .Err(_) => std.time.utc(t)
+    }
+}
+
+priv struct LocalDayInfo {
+    start_ts: i64 = 0
+    end_ts: i64 = 0
+    day_str: str = ""
+    wday: u64 = 0u64
+    normal: bool = false
+}
+
+priv struct LocalDayCache {
+    last: LocalDayInfo = LocalDayInfo {}
+    by_bucket: Map<i64, LocalDayInfo> = Map.new()
+}
+
+priv fn resolve_local_day(mut cache: LocalDayCache, ts: i64) -> (str, u64, u64) needs { std.sys.Clock } {
+    if !cache.last.day_str.is_empty() && ts >= cache.last.start_ts && ts < cache.last.end_ts {
+        if cache.last.normal {
+            return (cache.last.day_str.clone(), cache.last.wday, ((ts - cache.last.start_ts) / 3600).to_u64())
+        }
+        let dt = resolve_local_dt(ts)
+        return (cache.last.day_str.clone(), cache.last.wday, dt.time.hour.to_u64())
+    }
+
+    let b = ts / 86400
+    let probes = [b, b - 1, b + 1]
+    for pi in 0u64..3u64 {
+        if cache.by_bucket.get_view(probes[pi]) is .Some(dv) {
+            if ts >= dv.start_ts && ts < dv.end_ts {
+                let d = dv.to_owned()
+                let ds = d.day_str.clone()
+                let wd = d.wday
+                let hr: u64 = if d.normal {
+                    ((ts - d.start_ts) / 3600).to_u64()
+                } else {
+                    resolve_local_dt(ts).time.hour.to_u64()
+                }
+                cache.last = d
+                return (ds, wd, hr)
+            }
+        }
+    }
+
+    let dt = resolve_local_dt(ts)
+    let day_str = std.time.format_date(dt.date)
+    let wday = weekday_index(std.time.weekday(dt.date))
+    let hr = dt.time.hour.to_u64()
+    let sec_of_day = dt.time.hour.to_i64() * 3600 + dt.time.minute.to_i64() * 60 + dt.time.second.to_i64()
+    let start_ts = ts - sec_of_day
+
+    let off_start = (try std.sys.Clock.zone_offset(std.time.Timestamp { ns: start_ts * 1_000_000_000 })).ok() ?? 0
+    let off_end = (try std.sys.Clock.zone_offset(std.time.Timestamp { ns: (start_ts + 86399) * 1_000_000_000 })).ok() ?? 0
+    let normal = off_start == off_end
+    let end_ts = if normal { start_ts + 86400 } else { start_ts + 86400 + (off_start - off_end) }
+
+    let info = LocalDayInfo {
+        start_ts
+        end_ts
+        day_str: day_str.clone()
+        wday
+        normal
+    }
+    cache.by_bucket.insert(start_ts / 86400, info.clone())
+    cache.last = info
+    (day_str, wday, hr)
+}
+
+priv fn shift_day(day: str, offset: i64) -> str {
+    let .Ok(d) = (try std.time.parse_date(day)) else { return day.clone() }
+    std.time.format_date(std.time.add_days(d, offset))
+}
+
+priv fn compute_streaks(from: str, to: str, active: Set<str>) -> (i64, i64) {
+    let .Ok(start_d) = (try std.time.parse_date(from)) else { return (0, 0) }
+    let .Ok(end_d) = (try std.time.parse_date(to)) else { return (0, 0) }
+    let start_n = std.time.days_from_civil(start_d)
+    let end_n = std.time.days_from_civil(end_d)
+    if end_n < start_n { return (0, 0) }
+
+    let longest: i64 = 0
+    let run: i64 = 0
+    let cur = start_n
+    while cur <= end_n {
+        if cur >= std.time.CIVIL_MIN_DAY && cur <= std.time.CIVIL_MAX_DAY {
+            let ds = std.time.format_date(std.time.civil_from_days(cur))
+            if active.contains(ds) {
+                run += 1
+                if run > longest { longest = run }
+            } else {
+                run = 0
+            }
+        }
+        cur += 1
+    }
+
+    let current: i64 = 0
+    let cursor = end_n
+    if cursor >= std.time.CIVIL_MIN_DAY && cursor <= std.time.CIVIL_MAX_DAY {
+        let end_s = std.time.format_date(std.time.civil_from_days(cursor))
+        if !active.contains(end_s) {
+            cursor -= 1
+        }
+    }
+    while cursor >= start_n {
+        if cursor < std.time.CIVIL_MIN_DAY || cursor > std.time.CIVIL_MAX_DAY { break }
+        let ds = std.time.format_date(std.time.civil_from_days(cursor))
+        if !active.contains(ds) { break }
+        current += 1
+        cursor -= 1
+    }
+    (longest, current)
+}
+
+priv struct DayAgg {
+    stats: DayStats = DayStats {}
+    wday: u64 = 0u64
+    sessions: Set<str> = Set.new()
+    hour_cells: Vec<HeatCell> = Vec.filled(24u64, HeatCell {})
+}
+
+priv struct SourceAgg {
+    days: Map<str, DayAgg> = Map.new()
+}
+
+priv fn add_metrics_to_source_agg(
+    mut sa: SourceAgg,
+    ts: i64,
+    conv_key: str,
+    model: str,
+    src: SourceKey,
+    responses: i64,
+    input: i64,
+    output: i64,
+    thinking: i64,
+    cache_read: i64,
+    cache_write: i64,
+    total_only: i64,
+    longest_ms: i64,
+    mut day_cache: LocalDayCache,
+) needs { std.sys.Clock } {
+    let (day_str, wday, hour) = resolve_local_day(mut day_cache, ts)
+    let da = match sa.days.remove(day_str.clone()) {
+        .Some(existing) => existing
+        .None => DayAgg {
+            stats: DayStats { day: day_str.clone() }
+            wday
+            sessions: Set.new()
+            hour_cells: Vec.filled(24u64, HeatCell {})
+        }
+    }
+    if !conv_key.is_empty() {
+        da.sessions.insert(conv_key.clone())
+    }
+
+    da.stats.responses += responses
+    da.stats.input += input
+    da.stats.output += output
+    da.stats.thinking += thinking
+    da.stats.cache_read += cache_read
+    da.stats.cache_write += cache_write
+    da.stats.total_only += total_only
+    if longest_ms > da.stats.longest_ms {
+        da.stats.longest_ms = longest_ms
+    }
+
+    let mu = match da.stats.models.remove(model.clone()) {
+        .Some(existing) => existing
+        .None => ModelUsage { model: model.clone(), source: src }
+    }
+    if mu.source is .All { mu.source = src }
+    mu.responses += responses
+    mu.input += input
+    mu.output += output
+    mu.thinking += thinking
+    mu.cache_read += cache_read
+    mu.cache_write += cache_write
+    mu.total_only += total_only
+    da.stats.models.insert(model.clone(), mu)
+
+    if hour < 24u64 {
+        let cell = da.hour_cells[hour]
+        let tot = input + output + cache_read + cache_write + total_only
+        da.hour_cells[hour] = HeatCell {
+            tokens: cell.tokens + tot
+            responses: cell.responses + responses
+        }
+    }
+
+    sa.days.insert(day_str, da)
+}
+
+priv fn merge_source_aggs(parts: [SourceAgg]) -> SourceAgg {
+    let all = SourceAgg {}
+    for pi in 0u64..parts.len {
+        let p = parts[pi]
+        let dkeys = p.days.keys_view()
+        for di in 0u64..dkeys.len {
+            let day_str = dkeys[di].clone()
+            let .Some(src_v) = p.days.get_view(day_str) else { continue }
+            let src = src_v.to_owned()
+            let dst = match all.days.remove(day_str.clone()) {
+                .Some(existing) => existing
+                .None => DayAgg {
+                    stats: DayStats { day: day_str.clone() }
+                    wday: src.wday
+                    sessions: Set.new()
+                    hour_cells: Vec.filled(24u64, HeatCell {})
+                }
+            }
+            let s_items = src.sessions.items_view()
+            for si in 0u64..s_items.len {
+                dst.sessions.insert(s_items[si].clone())
+            }
+            dst.stats.responses += src.stats.responses
+            dst.stats.input += src.stats.input
+            dst.stats.output += src.stats.output
+            dst.stats.thinking += src.stats.thinking
+            dst.stats.cache_read += src.stats.cache_read
+            dst.stats.cache_write += src.stats.cache_write
+            dst.stats.total_only += src.stats.total_only
+            if src.stats.longest_ms > dst.stats.longest_ms {
+                dst.stats.longest_ms = src.stats.longest_ms
+            }
+
+            let mkeys = src.stats.models.keys_view()
+            for mi in 0u64..mkeys.len {
+                let mname = mkeys[mi].clone()
+                let .Some(sm_v) = src.stats.models.get_view(mname) else { continue }
+                let sm = sm_v.to_owned()
+                let dm = match dst.stats.models.remove(mname.clone()) {
+                    .Some(existing) => existing
+                    .None => ModelUsage { model: mname.clone(), source: sm.source }
+                }
+                if dm.source is .All { dm.source = sm.source }
+                dm.responses += sm.responses
+                dm.input += sm.input
+                dm.output += sm.output
+                dm.thinking += sm.thinking
+                dm.cache_read += sm.cache_read
+                dm.cache_write += sm.cache_write
+                dm.total_only += sm.total_only
+                dst.stats.models.insert(mname, dm)
+            }
+
+            for h in 0u64..24u64 {
+                let dc = dst.hour_cells[h]
+                let sc = src.hour_cells[h]
+                dst.hour_cells[h] = HeatCell {
+                    tokens: dc.tokens + sc.tokens
+                    responses: dc.responses + sc.responses
+                }
+            }
+            all.days.insert(day_str, dst)
+        }
+    }
+    all
+}
+
+priv fn finalize_source_agg(sa: SourceAgg, today_str: str, cutoffs: [str; 5]) -> SourceSnapshot {
+    let range_keys = all_range_keys()
+    if sa.days.len() == 0u64 {
+        let ranges: Map<RangeKey, RangeSummary> = Map.new()
+        for i in 0u64..range_keys.len() {
+            let rk = range_keys[i]
+            let from = if rk is .All { today_str.clone() } else { cutoffs[i].clone() }
+            ranges.insert(rk, RangeSummary {
+                from
+                to: today_str.clone()
+                weekday_hour: empty_weekday_hour()
+            })
+        }
+        return SourceSnapshot {
+            first_date: today_str.clone()
+            last_date: today_str.clone()
+            active_sessions: 0
+            all_days: Map.new()
+            ranges
+        }
+    }
+
+    let sorted_days = sa.days.keys_view().to_vec()
+    let _ = std.sort.sort_by_key(mut sorted_days, { x => x.clone() })
+
+    let final_days: Map<str, DayStats> = Map.new()
+    let range_sessions: Vec<Set<str>> = [Set.new(), Set.new(), Set.new(), Set.new(), Set.new()]
+    let weekday_hour: Vec<Vec<HeatCell>> = [
+        empty_weekday_hour(),
+        empty_weekday_hour(),
+        empty_weekday_hour(),
+        empty_weekday_hour(),
+        empty_weekday_hour(),
+    ]
+
+    for di in 0u64..sorted_days.len() {
+        let day_str = sorted_days[di].clone()
+        let .Some(da_v) = sa.days.get_view(day_str) else { continue }
+        let da = da_v.to_owned()
+        let stats = da.stats
+        stats.sessions = da.sessions.len().to_i64()
+        final_days.insert(day_str.clone(), stats)
+
+        let s_items = da.sessions.items_view()
+        let w = da.wday
+        for ri in 0u64..5u64 {
+            if day_str >= cutoffs[ri] {
+                for si in 0u64..s_items.len {
+                    range_sessions[ri].insert(s_items[si].clone())
+                }
+                for h in 0u64..24u64 {
+                    let hc = da.hour_cells[h]
+                    if hc.responses > 0 || hc.tokens > 0 {
+                        let ix = w * 24u64 + h
+                        let prev = weekday_hour[ri][ix]
+                        weekday_hour[ri][ix] = HeatCell {
+                            tokens: prev.tokens + hc.tokens
+                            responses: prev.responses + hc.responses
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let first_date = sorted_days[0u64].clone()
+    let last_date = sorted_days[sorted_days.len() - 1u64].clone()
+
+    let ranges: Map<RangeKey, RangeSummary> = Map.new()
+    for ri in 0u64..range_keys.len() {
+        let rk = range_keys[ri]
+        let from = cutoffs[ri].clone()
+        let to = today_str.clone()
+        if rk is .All {
+            from = first_date.clone()
+            if last_date > to { to = last_date.clone() }
+        }
+
+        let sum = RangeSummary {
+            from: from.clone()
+            to: to.clone()
+            sessions: range_sessions[ri].len().to_i64()
+            weekday_hour: weekday_hour[ri].clone()
+        }
+
+        let model_agg: Map<str, ModelUsage> = Map.new()
+        let active_set: Set<str> = Set.new()
+
+        for di in 0u64..sorted_days.len() {
+            let day_str = sorted_days[di].clone()
+            if day_str < from || day_str > to { continue }
+            let .Some(ds_v) = final_days.get_view(day_str) else { continue }
+            let ds = ds_v.to_owned()
+            active_set.insert(day_str.clone())
+            sum.responses += ds.responses
+            sum.input += ds.input
+            sum.output += ds.output
+            sum.thinking += ds.thinking
+            sum.cache_read += ds.cache_read
+            sum.cache_write += ds.cache_write
+            sum.total_only += ds.total_only
+            if ds.longest_ms > sum.longest_ms {
+                sum.longest_ms = ds.longest_ms
+            }
+            let dtok = ds.total()
+            if dtok > sum.busiest_tokens {
+                sum.busiest_tokens = dtok
+                sum.busiest_day = day_str
+            }
+
+            let mkeys = ds.models.keys_view()
+            for mi in 0u64..mkeys.len {
+                let mname = mkeys[mi].clone()
+                let .Some(mu_v) = ds.models.get_view(mname) else { continue }
+                let mu = mu_v.to_owned()
+                let agg = match model_agg.remove(mname.clone()) {
+                    .Some(existing) => existing
+                    .None => ModelUsage { model: mname.clone(), source: mu.source }
+                }
+                if agg.source is .All { agg.source = mu.source }
+                agg.responses += mu.responses
+                agg.input += mu.input
+                agg.output += mu.output
+                agg.thinking += mu.thinking
+                agg.cache_read += mu.cache_read
+                agg.cache_write += mu.cache_write
+                agg.total_only += mu.total_only
+                model_agg.insert(mname, agg)
+            }
+            sum.days.push(ds)
+        }
+
+        sum.total = sum.input + sum.output + sum.cache_read + sum.cache_write + sum.total_only
+        if sum.input + sum.cache_read > 0 {
+            sum.cache_hit_rate = sum.cache_read.to_f64() / (sum.input + sum.cache_read).to_f64() * 100.0
+        }
+        sum.active_days = sum.days.len().to_i64()
+
+        let models: Vec<ModelUsage> = Vec.with_capacity(model_agg.len())
+        let mkeys = model_agg.keys_view()
+        for mi in 0u64..mkeys.len {
+            if model_agg.get_view(mkeys[mi]) is .Some(mv) {
+                models.push(mv.to_owned())
+            }
+        }
+        models.sort_by({ a, b =>
+            let ta = a.total()
+            let tb = b.total()
+            if ta != tb {
+                if ta > tb { .Less } else { .Greater }
+            } else {
+                std.text.cmp(a.model, b.model)
+            }
+        })
+        sum.models = models
+
+        let (ls, cs) = compute_streaks(from, to, active_set)
+        sum.longest_streak = ls
+        sum.current_streak = cs
+        ranges.insert(rk, sum)
+    }
+
+    SourceSnapshot {
+        first_date
+        last_date
+        active_sessions: range_sessions[4u64].len().to_i64()
+        all_days: final_days
+        ranges
+    }
+}
+
+// ============================= Session Aggregator =============================
+
+priv fn derive_session_id_from_conv_key(src: SourceKey, conv_key: str) -> (str, str) {
+    let prefix = "${src.code()}:"
+    let rest = if conv_key.starts_with(prefix) {
+        strip_prefix_or(conv_key, prefix)
+    } else if (try conv_key.find(":")) is .Ok(idx) {
+        conv_key[(idx + 1u64)..conv_key.len()].clone()
+    } else {
+        conv_key.clone()
+    }
+    if src is .Agy {
+        let sid = strip_suffix_or(path_base(rest), ".db")
+        return (sid, rest)
+    }
+    (rest, "")
+}
+
+priv struct SessAgg {
+    info: SessionInfo = SessionInfo {}
+    model_tokens: Map<str, i64> = Map.new()
+}
+
+priv struct SessionAggregator {
+    by_key: Map<str, SessAgg> = Map.new()
+}
+
+priv fn update_session_source_stamp(mut info: SessionInfo, src_path: str, st: FileStamp) {
+    if !src_path.is_empty() {
+        if info.source_path.is_empty() || (is_subagent_path(info.source_path) && !is_subagent_path(src_path)) {
+            info.source_path = src_path.clone()
+            if st.mtime_nano != 0 || st.size != 0 {
+                info.source_mtime_nano = st.mtime_nano
+                info.source_size = st.size
+            }
+            return
+        }
+    }
+    if src_path.is_empty() || src_path == info.source_path {
+        if st.mtime_nano != 0 || st.size != 0 {
+            info.source_mtime_nano = st.mtime_nano
+            info.source_size = st.size
+        }
+    }
+}
+
+priv fn sess_agg_add_event(mut sa: SessionAggregator, ev: CachedEvent, src_path: str, st: FileStamp) {
+    if ev.conv_key.is_empty() { return }
+    let ag = match sa.by_key.remove(ev.conv_key.clone()) {
+        .Some(existing) => existing
+        .None => {
+            let (sid, sp) = derive_session_id_from_conv_key(ev.source, ev.conv_key)
+            SessAgg {
+                info: SessionInfo {
+                    conv_key: ev.conv_key.clone()
+                    source: ev.source
+                    session_id: sid
+                    source_path: sp
+                    first_ts: ev.timestamp
+                    last_ts: ev.timestamp
+                }
+            }
+        }
+    }
+    let tot = ev.total()
+    ag.info.responses += 1
+    ag.info.input += ev.input
+    ag.info.output += ev.output
+    ag.info.cache_read += ev.cache_read
+    ag.info.cache_write += ev.cache_write
+    ag.info.total_only += ev.total_only
+    ag.info.total_tokens += tot
+    if ev.timestamp > 0 && (ag.info.first_ts == 0 || ev.timestamp < ag.info.first_ts) {
+        ag.info.first_ts = ev.timestamp
+    }
+    if ev.timestamp > ag.info.last_ts {
+        ag.info.last_ts = ev.timestamp
+    }
+    update_session_source_stamp(mut ag.info, src_path, st)
+    if !ev.model.is_empty() {
+        let prev = ag.model_tokens.get_view(ev.model) ?? 0
+        ag.model_tokens.insert(ev.model.clone(), prev + tot)
+    }
+    sa.by_key.insert(ev.conv_key.clone(), ag)
+}
+
+priv fn sess_agg_add_rollup(mut sa: SessionAggregator, src: SourceKey, rs: RollupSession, src_path: str, st: FileStamp) {
+    if rs.conv_key.is_empty() { return }
+    let ag = match sa.by_key.remove(rs.conv_key.clone()) {
+        .Some(existing) => existing
+        .None => {
+            let (sid, sp) = derive_session_id_from_conv_key(src, rs.conv_key)
+            SessAgg {
+                info: SessionInfo {
+                    conv_key: rs.conv_key.clone()
+                    source: src
+                    session_id: sid
+                    source_path: sp
+                    first_ts: rs.first_ts
+                    last_ts: rs.last_ts
+                }
+            }
+        }
+    }
+    ag.info.responses += rs.responses
+    ag.info.input += rs.input
+    ag.info.output += rs.output
+    ag.info.cache_read += rs.cache_read
+    ag.info.cache_write += rs.cache_write
+    ag.info.total_only += rs.total_only
+    ag.info.total_tokens += rs.input + rs.output + rs.cache_read + rs.cache_write + rs.total_only
+    if rs.first_ts > 0 && (ag.info.first_ts == 0 || rs.first_ts < ag.info.first_ts) {
+        ag.info.first_ts = rs.first_ts
+    }
+    if rs.last_ts > ag.info.last_ts {
+        ag.info.last_ts = rs.last_ts
+    }
+    update_session_source_stamp(mut ag.info, src_path, st)
+    for i in 0u64..rs.model_tokens.len() {
+        let mt = rs.model_tokens[i]
+        if mt.model.is_empty() { continue }
+        let prev = ag.model_tokens.get_view(mt.model) ?? 0
+        ag.model_tokens.insert(mt.model.clone(), prev + mt.tokens)
+    }
+    sa.by_key.insert(rs.conv_key.clone(), ag)
+}
+
+priv fn apply_session_meta(mut s: SessionInfo, m: SessionMeta) {
+    if !m.session_id.is_empty() { s.session_id = m.session_id.clone() }
+    if !m.title.is_empty() && s.title.is_empty() { s.title = m.title.clone() }
+    if !m.preview.is_empty() && s.preview.is_empty() { s.preview = m.preview.clone() }
+    if !m.cwd.is_empty() && s.cwd.is_empty() { s.cwd = m.cwd.clone() }
+    if !m.source_path.is_empty() && s.source_path.is_empty() { s.source_path = m.source_path.clone() }
+}
+
+priv fn sess_agg_finish(sa: SessionAggregator, meta_map: Map<str, SessionMeta>) -> Vec<SessionInfo> {
+    let out: Vec<SessionInfo> = Vec.with_capacity(sa.by_key.len())
+    let keys = sa.by_key.keys_view()
+    for i in 0u64..keys.len {
+        let .Some(ag_v) = sa.by_key.get_view(keys[i]) else { continue }
+        let ag = ag_v.to_owned()
+        let best_model = ""
+        let best_tok: i64 = -1
+        let mkeys = ag.model_tokens.keys_view()
+        for mi in 0u64..mkeys.len {
+            let m = mkeys[mi]
+            let tok = ag.model_tokens.get_view(m) ?? 0
+            if tok > best_tok || (tok == best_tok && m < best_model) {
+                best_tok = tok
+                best_model = m.clone()
+            }
+        }
+        ag.info.model = best_model
+
+        if meta_map.get_view(ag.info.conv_key) is .Some(mv) {
+            apply_session_meta(mut ag.info, mv.to_owned())
+        } else if (ag.info.source is .Agy) && !ag.info.session_id.is_empty() {
+            if meta_map.get_view("agy-id:${ag.info.session_id}") is .Some(mv) {
+                apply_session_meta(mut ag.info, mv.to_owned())
+            }
+        }
+        out.push(ag.info)
+    }
+
+    out.sort_by({ a, b =>
+        if a.last_ts != b.last_ts {
+            if a.last_ts > b.last_ts { .Less } else { .Greater }
+        } else if a.total_tokens != b.total_tokens {
+            if a.total_tokens > b.total_tokens { .Less } else { .Greater }
+        } else {
+            std.text.cmp(a.conv_key, b.conv_key)
+        }
+    })
+    out
+}
+
+priv fn put_session_meta(mut meta_map: Map<str, SessionMeta>, m: SessionMeta) {
+    if m.conv_key.is_empty() { return }
+    let prev = match meta_map.remove(m.conv_key.clone()) {
+        .Some(existing) => existing
+        .None => {
+            meta_map.insert(m.conv_key.clone(), m.clone())
+            return
+        }
+    }
+    let main_replaces_subagent = !m.source_path.is_empty()
+        && is_subagent_path(prev.source_path)
+        && !is_subagent_path(m.source_path)
+
+    if prev.session_id.is_empty() && !m.session_id.is_empty() {
+        prev.session_id = m.session_id.clone()
+    }
+    if !m.title.is_empty() && (prev.title.is_empty() || main_replaces_subagent) {
+        prev.title = m.title.clone()
+    }
+    if !m.preview.is_empty() && (prev.preview.is_empty() || main_replaces_subagent) {
+        prev.preview = m.preview.clone()
+    }
+    if !m.cwd.is_empty() && (prev.cwd.is_empty() || main_replaces_subagent) {
+        prev.cwd = m.cwd.clone()
+    }
+    if !m.source_path.is_empty() && (prev.source_path.is_empty() || main_replaces_subagent) {
+        prev.source_path = m.source_path.clone()
+    }
+    meta_map.insert(m.conv_key.clone(), prev)
+}
+
+// ============================= Main Scanner Orchestrator =============================
+
+priv fn drain_remaining_deletes(
+    src: SourceKey,
+    remaining_cached: Map<str, FileSummary>,
+    mut deletes: Vec<CacheDelete>,
+) {
+    let keys = remaining_cached.keys_view()
+    for i in 0u64..keys.len {
+        deletes.push(CacheDelete { source: src, path: keys[i].clone() })
+    }
+}
+
+priv fn take_cached_source_map(mut loaded: LoadedCache, src: SourceKey) -> Map<str, FileSummary> {
+    match loaded.files.remove(src) {
+        .Some(m) => m
+        .None => Map.new()
+    }
+}
+
+priv fn queue_files_for_source(
+    src: SourceKey,
+    kind: ScanJobKind,
+    files: [FileEntry],
+    mut loaded: LoadedCache,
+    mut summaries: Vec<FileSummary>,
+    mut jobs: Vec<ScanJob>,
+    mut deletes: Vec<CacheDelete>,
+) {
+    let cached_src = take_cached_source_map(mut loaded, src)
+    for i in 0u64..files.len {
+        let p = files[i].path.clone()
+        let st = files[i].stamp
+        if cached_src.remove(p.clone()) is .Some(entry) {
+            if entry.stamp == st {
+                summaries.push(entry)
+                continue
+            }
+        }
+        jobs.push(ScanJob { kind, source: src, path: p, stamp: st })
+    }
+    drain_remaining_deletes(src, cached_src, mut deletes)
+}
+
+/// Scans all configured local AI agent sources using the persistent SQLite cache and
+/// parallel work-stealing workers, returning a complete immutable `Snapshot`.
+pub fn scan_with_options(opts: ScanOptions) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    let now_sec = if opts.now_sec > 0 { opts.now_sec } else { std.time.wall_ns() / 1_000_000_000 }
+    let local_now = resolve_local_dt(now_sec)
+    let today_str = std.time.format_date(local_now.date)
+    let cutoffs: [str; 5] = [
+        today_str.clone(),
+        shift_day(today_str, -6),
+        shift_day(today_str, -29),
+        shift_day(today_str, -89),
+        "0000-00-00",
+    ]
+
+    let loaded = load_cache_from_disk(opts.cache_path)
+    let prior_cached_files = loaded.total_files
+    let summaries: Vec<FileSummary> = Vec.with_capacity(prior_cached_files + 64u64)
+    let jobs: Vec<ScanJob> = []
+    let deletes: Vec<CacheDelete> = []
+    let meta_upserts: Vec<MetaCacheUpsert> = []
+    let extra_meta: Vec<SessionMeta> = []
+    let fallback_events: Vec<CachedEvent> = []
+
+    // 1. Antigravity conversation DBs
+    let agy_paths = collect_agy_db_paths(opts.agy_dirs.view_of())
+    let agy_db_count = agy_paths.len().to_i64()
+    let agy_files: Vec<FileEntry> = Vec.with_capacity(agy_paths.len())
+    for i in 0u64..agy_paths.len() {
+        let p = agy_paths[i].clone()
+        if stat_db(p) is .Some(st) {
+            agy_files.push(FileEntry { path: p, stamp: st })
+        }
+    }
+    queue_files_for_source(.Agy, .AgyDb, agy_files.view_of(), mut loaded, mut summaries, mut jobs, mut deletes)
+
+    // 1b. Antigravity conversation_summaries.db (cached in meta_cache by FileStamp!)
+    let agy_sum_dbs = discover_agy_summary_dbs(opts.agy_dirs.view_of())
+    for i in 0u64..agy_sum_dbs.len() {
+        let db_path = agy_sum_dbs[i].clone()
+        let .Some(st) = stat_db(db_path) else { continue }
+        let mkey = "agy_sum:$db_path"
+        let hit = false
+        if loaded.meta.get_view(mkey) is .Some(mc) {
+            if mc.stamp == st {
+                if decode_session_metas(mc.blob.view_of()) is .Some(ms) {
+                    for mi in 0u64..ms.len() { extra_meta.push(ms[mi].clone()) }
+                    hit = true
+                }
+            }
+        }
+        if !hit {
+            let ms = read_one_agy_summary_db(db_path)
+            let blob = encode_session_metas(ms.view_of())
+            meta_upserts.push(MetaCacheUpsert { kind: "agy_sum", path: db_path, stamp: st, blob })
+            for mi in 0u64..ms.len() { extra_meta.push(ms[mi].clone()) }
+        }
+    }
+
+    // 2. Codex (state_5.sqlite cached in meta_cache + plain rollouts + deferred .zst)
+    let codex_threads_count: i64 = 0
+    let codex_cached_zst: i64 = 0
+    let codex_total_zst: i64 = 0
+    let pending_zst: Vec<CodexZstJob> = []
+    let codex_state_threads: Vec<CodexStateThread> = []
+    let codex_covered_threads: Set<str> = Set.new()
+    let codex_covered_paths: Set<str> = Set.new()
+
+    if !opts.codex_dir.is_empty() && is_dir_path(opts.codex_dir) {
+        let state_db = std.path.join(opts.codex_dir, "state_5.sqlite")
+        if stat_db(state_db) is .Some(st) {
+            let mkey = "codex_state:$state_db"
+            let hit = false
+            if loaded.meta.get_view(mkey) is .Some(mc) {
+                if mc.stamp == st {
+                    if decode_codex_threads(mc.blob.view_of()) is .Some(ths) {
+                        codex_state_threads = ths
+                        hit = true
+                    }
+                }
+            }
+            if !hit {
+                let ths = read_codex_state_threads(state_db)
+                let blob = encode_codex_threads(ths.view_of())
+                meta_upserts.push(MetaCacheUpsert { kind: "codex_state", path: state_db, stamp: st, blob })
+                codex_state_threads = ths
+            }
+        }
+        codex_threads_count = codex_state_threads.len().to_i64()
+
+        let thread_model_map: Map<str, str> = Map.new()
+        for i in 0u64..codex_state_threads.len() {
+            let th = codex_state_threads[i]
+            if !th.model.is_empty() {
+                thread_model_map.insert(th.id.clone(), th.model.clone())
+            }
+        }
+
+        let rollouts = discover_codex_rollouts(opts.codex_dir)
+        let rollout_by_thread: Map<str, str> = Map.new()
+        for i in 0u64..rollouts.len() {
+            let rf = rollouts[i]
+            if !rf.thread_id.is_empty() {
+                rollout_by_thread.insert(rf.thread_id.clone(), rf.path.clone())
+            }
+        }
+        for i in 0u64..codex_state_threads.len() {
+            let th = codex_state_threads[i]
+            let src_path = match rollout_by_thread.get_view(th.id) {
+                .Some(p) => p.to_owned()
+                .None => th.rollout_path.clone()
+            }
+            extra_meta.push(SessionMeta {
+                conv_key: "codex:${th.id}"
+                session_id: th.id.clone()
+                title: th.title.trim()
+                preview: th.first_user_message.trim()
+                cwd: th.cwd.trim()
+                source_path: src_path
+            })
+        }
+
+        let codex_cached = take_cached_source_map(mut loaded, .Codex)
+        let uncached_zst: Vec<CodexRolloutFile> = []
+
+        for i in 0u64..rollouts.len() {
+            let rf_path = rollouts[i].path.clone()
+            let rf_tid = rollouts[i].thread_id.clone()
+            let rf_zst = rollouts[i].is_zst
+            let rf_stamp = rollouts[i].stamp
+
+            if rf_zst {
+                codex_total_zst += 1
+                let hit = false
+                if codex_cached.remove(rf_path.clone()) is .Some(entry) {
+                    if entry.stamp == rf_stamp {
+                        hit = true
+                        codex_cached_zst += 1
+                        if entry.has_events {
+                            if !rf_tid.is_empty() { codex_covered_threads.insert(rf_tid.clone()) }
+                            codex_covered_paths.insert(rf_path.clone())
+                        }
+                        summaries.push(entry)
+                    } else {
+                        deletes.push(CacheDelete { source: .Codex, path: rf_path.clone() })
+                    }
+                }
+                if !hit {
+                    uncached_zst.push(CodexRolloutFile {
+                        path: rf_path
+                        thread_id: rf_tid
+                        is_zst: true
+                        stamp: rf_stamp
+                    })
+                }
+                continue
+            }
+
+            if codex_cached.remove(rf_path.clone()) is .Some(entry) {
+                if entry.stamp == rf_stamp {
+                    if entry.has_events {
+                        if !rf_tid.is_empty() { codex_covered_threads.insert(rf_tid.clone()) }
+                        codex_covered_paths.insert(rf_path.clone())
+                    }
+                    summaries.push(entry)
+                    continue
+                }
+            }
+            let fb_model = match thread_model_map.get_view(rf_tid) {
+                .Some(m) => m.to_owned()
+                .None => ""
+            }
+            jobs.push(ScanJob {
+                kind: .CodexRollout
+                source: .Codex
+                path: rf_path
+                stamp: rf_stamp
+                extra_id: rf_tid
+                fallback_model: fb_model
+            })
+        }
+        drain_remaining_deletes(.Codex, codex_cached, mut deletes)
+
+        uncached_zst.sort_by({ a, b =>
+            if a.stamp.mtime_nano > b.stamp.mtime_nano {
+                .Less
+            } else if a.stamp.mtime_nano < b.stamp.mtime_nano {
+                .Greater
+            } else {
+                std.text.cmp(a.path, b.path)
+            }
+        })
+        for i in 0u64..uncached_zst.len() {
+            let rf = uncached_zst[i]
+            let fb_model = match thread_model_map.get_view(rf.thread_id) {
+                .Some(m) => m.to_owned()
+                .None => ""
+            }
+            pending_zst.push(CodexZstJob {
+                path: rf.path.clone()
+                thread_id: rf.thread_id.clone()
+                fallback_model: fb_model
+                stamp: rf.stamp
+            })
+        }
+    } else {
+        let codex_cached = take_cached_source_map(mut loaded, .Codex)
+        drain_remaining_deletes(.Codex, codex_cached, mut deletes)
+    }
+
+    // 3. OMP & Pi
+    let omp_files = if opts.omp_dirs.is_empty() { [] } else { discover_jsonl_recursive(opts.omp_dirs.view_of()) }
+    queue_files_for_source(.OMP, .PiFile, omp_files.view_of(), mut loaded, mut summaries, mut jobs, mut deletes)
+
+    let pi_files = if opts.pi_dirs.is_empty() { [] } else { discover_jsonl_recursive(opts.pi_dirs.view_of()) }
+    queue_files_for_source(.Pi, .PiFile, pi_files.view_of(), mut loaded, mut summaries, mut jobs, mut deletes)
+    let pi_file_count = (omp_files.len() + pi_files.len()).to_i64()
+
+    // 4. Claude
+    let claude_files = if opts.claude_dirs.is_empty() { [] } else { discover_jsonl_recursive(opts.claude_dirs.view_of()) }
+    queue_files_for_source(.Claude, .ClaudeFile, claude_files.view_of(), mut loaded, mut summaries, mut jobs, mut deletes)
+
+    // 5. OpenCode
+    let oc_files: Vec<FileEntry> = []
+    if !opts.opencode_db.is_empty() {
+        if stat_db(opts.opencode_db) is .Some(st) {
+            oc_files.push(FileEntry { path: opts.opencode_db.clone(), stamp: st })
+        }
+    }
+    queue_files_for_source(.OpenCode, .OpenCodeDb, oc_files.view_of(), mut loaded, mut summaries, mut jobs, mut deletes)
+
+    // 6. Cursor (state.vscdb + ~/.cursor/chats/*/*/store.db)
+    let cursor_cached = take_cached_source_map(mut loaded, .Cursor)
+    if !opts.cursor_state_db.is_empty() {
+        if stat_db(opts.cursor_state_db) is .Some(st) {
+            let hit = false
+            if cursor_cached.remove(opts.cursor_state_db.clone()) is .Some(entry) {
+                if entry.stamp == st {
+                    summaries.push(entry)
+                    hit = true
+                }
+            }
+            if !hit {
+                jobs.push(ScanJob { kind: .CursorStateDb, source: .Cursor, path: opts.cursor_state_db.clone(), stamp: st })
+            }
+        }
+    }
+    let cursor_stores = if opts.cursor_chat_dirs.is_empty() { [] } else { discover_cursor_chat_stores(opts.cursor_chat_dirs.view_of()) }
+    for i in 0u64..cursor_stores.len() {
+        let p = cursor_stores[i].path.clone()
+        let st = cursor_stores[i].stamp
+        if cursor_cached.remove(p.clone()) is .Some(entry) {
+            if entry.stamp == st {
+                summaries.push(entry)
+                continue
+            }
+        }
+        jobs.push(ScanJob { kind: .CursorStoreDb, source: .Cursor, path: p, stamp: st })
+    }
+    drain_remaining_deletes(.Cursor, cursor_cached, mut deletes)
+
+    // 7. Copilot
+    let copilot_files = if opts.copilot_dirs.is_empty() { [] } else { discover_copilot_files(opts.copilot_dirs.view_of()) }
+    queue_files_for_source(.Copilot, .CopilotFile, copilot_files.view_of(), mut loaded, mut summaries, mut jobs, mut deletes)
+
+    // 8. Zed
+    let zed_files: Vec<FileEntry> = []
+    if !opts.zed_db.is_empty() {
+        if stat_db(opts.zed_db) is .Some(st) {
+            zed_files.push(FileEntry { path: opts.zed_db.clone(), stamp: st })
+        }
+    }
+    queue_files_for_source(.Zed, .ZedDb, zed_files.view_of(), mut loaded, mut summaries, mut jobs, mut deletes)
+
+    // 9. Gemini CLI
+    let gemini_files = if opts.gemini_dirs.is_empty() { [] } else { discover_gemini_files(opts.gemini_dirs.view_of()) }
+    queue_files_for_source(.Gemini, .GeminiFile, gemini_files.view_of(), mut loaded, mut summaries, mut jobs, mut deletes)
+
+    // 10. Cline & Roo
+    let cline_files = if opts.cline_dirs.is_empty() { [] } else { discover_cline_files(opts.cline_dirs.view_of()) }
+    queue_files_for_source(.Cline, .ClineFile, cline_files.view_of(), mut loaded, mut summaries, mut jobs, mut deletes)
+
+    let roo_files = if opts.roo_dirs.is_empty() { [] } else { discover_cline_files(opts.roo_dirs.view_of()) }
+    queue_files_for_source(.Roo, .ClineFile, roo_files.view_of(), mut loaded, mut summaries, mut jobs, mut deletes)
+
+    // 11. Qwen (.json vs .jsonl)
+    let qwen_cached = take_cached_source_map(mut loaded, .Qwen)
+    let qwen_files = if opts.qwen_dirs.is_empty() { [] } else { discover_qwen_files(opts.qwen_dirs.view_of()) }
+    for i in 0u64..qwen_files.len() {
+        let p = qwen_files[i].path.clone()
+        let st = qwen_files[i].stamp
+        if qwen_cached.remove(p.clone()) is .Some(entry) {
+            if entry.stamp == st {
+                summaries.push(entry)
+                continue
+            }
+        }
+        let kind: ScanJobKind = if p.ends_with(".json") { .GeminiFile } else { .QwenJsonl }
+        jobs.push(ScanJob { kind, source: .Qwen, path: p, stamp: st })
+    }
+    drain_remaining_deletes(.Qwen, qwen_cached, mut deletes)
+
+    // 12. Droid
+    let droid_files = if opts.droid_dirs.is_empty() { [] } else { discover_droid_files(opts.droid_dirs.view_of()) }
+    queue_files_for_source(.Droid, .DroidJsonl, droid_files.view_of(), mut loaded, mut summaries, mut jobs, mut deletes)
+
+    // 13. Amp
+    let amp_files = if opts.amp_dirs.is_empty() { [] } else { discover_amp_files(opts.amp_dirs.view_of()) }
+    queue_files_for_source(.Amp, .AmpFile, amp_files.view_of(), mut loaded, mut summaries, mut jobs, mut deletes)
+
+    // ============================= Parallel Parse Phase =============================
+    let upserts: Vec<CacheUpsert> = if !jobs.is_empty() {
+        let chunk: u64 = if jobs.len() >= 32u64 { 4u64 } else { 1u64 }
+        std.tasks.par_map_dynamic(jobs.view_of(), chunk, { job =>
+            execute_scan_job(job)
+        })
+    } else {
+        []
+    }
+
+    // Track newly parsed Codex plain rollouts as covered before building state_5 fallback!
+    for i in 0u64..upserts.len() {
+        if upserts[i].source is .Codex {
+            if upserts[i].summary.has_events {
+                codex_covered_paths.insert(upserts[i].path.clone())
+                let tid = extract_codex_thread_id(path_base(upserts[i].path))
+                if !tid.is_empty() { codex_covered_threads.insert(tid) }
+            }
+        }
+    }
+
+    // Build instant Codex state_5 fallback events for uncovered threads (uncached .zst).
+    for i in 0u64..codex_state_threads.len() {
+        let th = codex_state_threads[i]
+        if th.tokens_used <= 0 { continue }
+        if codex_covered_threads.contains(th.id) { continue }
+        if !th.rollout_path.is_empty() && codex_covered_paths.contains(th.rollout_path) { continue }
+        let model = th.model.trim()
+        if model.is_empty() { model = "codex" }
+        fallback_events.push(CachedEvent {
+            source: .Codex
+            conv_key: "codex:${th.id}"
+            timestamp: th.updated_at
+            model
+            req_id: ""
+            input: 0
+            output: 0
+            thinking: 0
+            cache_read: 0
+            cache_write: 0
+            total_only: th.tokens_used
+            duration_ms: 0
+            unreported: false
+        })
+    }
+
+    // Persist cache delta & handle cross-file ReqID collision promotion.
+    let promoted_map = if !upserts.is_empty() || !deletes.is_empty() || !meta_upserts.is_empty() {
+        let pmap = persist_cache_delta(opts.cache_path, prior_cached_files, mut upserts, deletes.view_of(), meta_upserts.view_of())
+        for i in 0u64..upserts.len() {
+            summaries.push(upserts[i].summary.clone())
+        }
+        pmap
+    } else {
+        Map.new()
+    }
+
+    // Refresh any summaries promoted to has_cross_dup.
+    if promoted_map.len() > 0u64 {
+        for i in 0u64..summaries.len() {
+            let k = "${summaries[i].source.code()}:${summaries[i].path}"
+            if promoted_map.get_view(k) is .Some(updated) {
+                summaries[i] = updated.to_owned()
+            }
+        }
+    }
+
+    // Deterministic order by (source, path) so cross-file ReqID dedup keeps the first file consistently.
+    summaries.sort_by({ a, b =>
+        let ca = a.source.code()
+        let cb = b.source.code()
+        if ca != cb {
+            std.text.cmp(ca, cb)
+        } else {
+            std.text.cmp(a.path, b.path)
+        }
+    })
+
+    // ============================= Snapshot Aggregation =============================
+    let meta_map: Map<str, SessionMeta> = Map.new()
+    for i in 0u64..extra_meta.len() {
+        put_session_meta(mut meta_map, extra_meta[i].clone())
+    }
+    for i in 0u64..summaries.len() {
+        for mi in 0u64..summaries[i].meta.len() {
+            put_session_meta(mut meta_map, summaries[i].meta[mi].clone())
+        }
+    }
+
+    let source_aggs: Map<SourceKey, SourceAgg> = Map.new()
+    let day_cache = LocalDayCache {}
+    let sess_agg = SessionAggregator {}
+    let seen_req: Set<str> = Set.new()
+    let decode_errors: i64 = 0
+    let deduped_count: i64 = 0
+    let unreported_count: i64 = 0
+
+    for i in 0u64..summaries.len() {
+        let fs = summaries[i]
+        decode_errors += fs.decode_errors
+        let src = if fs.source is .All { SourceKey.Agy } else { fs.source }
+
+        let sa = match source_aggs.remove(src) {
+            .Some(existing) => existing
+            .None => SourceAgg {}
+        }
+
+        if !fs.has_cross_dup {
+            deduped_count += fs.internal_dedup
+            unreported_count += fs.unreported
+            for bi in 0u64..fs.buckets.len() {
+                let b = fs.buckets[bi]
+                add_metrics_to_source_agg(
+                    mut sa,
+                    b.bucket_ts, b.conv_key, b.model, src,
+                    b.responses, b.input, b.output, b.thinking,
+                    b.cache_read, b.cache_write, b.total_only, b.longest_ms,
+                    mut day_cache,
+                )
+            }
+            for si in 0u64..fs.sessions.len() {
+                sess_agg_add_rollup(mut sess_agg, src, fs.sessions[si].clone(), fs.path, fs.stamp)
+            }
+        } else {
+            for ei in 0u64..fs.raw_events.len() {
+                let ev = fs.raw_events[ei].clone()
+                if ev.source is .All { ev.source = src }
+                if !ev.req_id.is_empty() {
+                    if seen_req.contains(ev.req_id) {
+                        deduped_count += 1
+                        continue
+                    }
+                    seen_req.insert(ev.req_id.clone())
+                }
+                if ev.unreported || ev.total() == 0 {
+                    unreported_count += 1
+                    continue
+                }
+                add_metrics_to_source_agg(
+                    mut sa,
+                    ev.timestamp, ev.conv_key, ev.model, ev.source,
+                    1, ev.input, ev.output, ev.thinking,
+                    ev.cache_read, ev.cache_write, ev.total_only, ev.duration_ms,
+                    mut day_cache,
+                )
+                sess_agg_add_event(mut sess_agg, ev, fs.path, fs.stamp)
+            }
+        }
+
+        source_aggs.insert(src, sa)
+    }
+
+    for i in 0u64..fallback_events.len() {
+        let ev = fallback_events[i].clone()
+        let src = if ev.source is .All { SourceKey.Codex } else { ev.source }
+        ev.source = src
+        if ev.unreported || ev.total() == 0 {
+            unreported_count += 1
+            continue
+        }
+        let sa = match source_aggs.remove(src) {
+            .Some(existing) => existing
+            .None => SourceAgg {}
+        }
+        add_metrics_to_source_agg(
+            mut sa,
+            ev.timestamp, ev.conv_key, ev.model, src,
+            1, ev.input, ev.output, ev.thinking,
+            ev.cache_read, ev.cache_write, ev.total_only, ev.duration_ms,
+            mut day_cache,
+        )
+        source_aggs.insert(src, sa)
+        sess_agg_add_event(mut sess_agg, ev, "", FileStamp {})
+    }
+
+    let concrete = concrete_source_keys()
+    let by_source: Map<SourceKey, SourceSnapshot> = Map.new()
+    let non_empty_aggs: Vec<SourceAgg> = []
+    for i in 0u64..concrete.len() {
+        let sk = concrete[i]
+        let sa = match source_aggs.remove(sk) {
+            .Some(existing) => existing
+            .None => SourceAgg {}
+        }
+        if sa.days.len() > 0u64 {
+            non_empty_aggs.push(sa.clone())
+        }
+        by_source.insert(sk, finalize_source_agg(sa, today_str, cutoffs))
+    }
+    let merged_all = merge_source_aggs(non_empty_aggs.view_of())
+    let all_snap = finalize_source_agg(merged_all, today_str, cutoffs)
+    by_source.insert(.All, all_snap.clone())
+
+    let all_keys = all_source_keys()
+    let src_counts: Map<SourceKey, i64> = Map.new()
+    for i in 0u64..all_keys.len() {
+        let sk = all_keys[i]
+        let cnt = match by_source.get_view(sk) {
+            .Some(ss) => ss.active_sessions
+            .None => 0
+        }
+        src_counts.insert(sk, cnt)
+    }
+
+    let sessions = sess_agg_finish(sess_agg, meta_map)
+    for i in 0u64..sessions.len() {
+        if sessions[i].source_path.is_empty() {
+            match sessions[i].source {
+                .OpenCode => sessions[i].source_path = opts.opencode_db.clone()
+                .Zed => sessions[i].source_path = opts.zed_db.clone()
+                .Cursor => sessions[i].source_path = opts.cursor_state_db.clone()
+                _ => ()
+            }
+        }
+    }
+
+    let agy_active = src_counts.get_view(.Agy) ?? 0
+    let pi_active = src_counts.get_view(.Pi) ?? 0
+
+    Snapshot {
+        data_version: std.sync.next_unique_id()
+        generated_at_sec: now_sec
+        first_date: all_snap.first_date
+        last_date: all_snap.last_date
+        today: today_str
+        db_count: agy_db_count
+        active_db_count: all_snap.active_sessions
+        agy_db_count
+        agy_active_count: agy_active
+        codex_threads: codex_threads_count
+        codex_cached_zst
+        codex_total_zst
+        pending_zst
+        pi_file_count
+        pi_active_count: pi_active
+        source_active_counts: src_counts
+        deduped_count
+        unreported_count
+        decode_errors
+        scan_duration_ms: timer.elapsed_ms().to_i64()
+        all_days: all_snap.all_days
+        ranges: all_snap.ranges
+        by_source
+        sessions
+    }
 }
